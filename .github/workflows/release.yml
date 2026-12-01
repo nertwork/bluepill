@@ -5,18 +5,67 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "Full semver release tag to verify and publish (e.g. v1.2.18)"
+        required: false
+        default: ""
+        type: string
+      allow_rerelease:
+        description: "Allow retrying an already-tagged release (workflow_dispatch only)"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: write
 
 jobs:
+  verify-release-version:
+    name: Verify Full-Version Release Gate
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.gate.outputs.tag }}
+      version: ${{ steps.gate.outputs.version }}
+    steps:
+      - name: Checkout Release Target
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ (github.event_name == 'workflow_dispatch' && inputs.tag != '') && format('refs/tags/{0}', inputs.tag) || github.ref }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Fetch Main Branch & Tags
+        run: |
+          git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
+          git fetch origin --tags --force
+
+      - name: Run Release Version & Ancestry Gate
+        id: gate
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_ALLOW_RERELEASE: ${{ inputs.allow_rerelease }}
+          GITHUB_EVENT_CREATED: ${{ github.event.created }}
+        run: |
+          args=(--main-ref origin/main)
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+            if [ -n "${INPUT_TAG}" ]; then
+              args+=(--tag "${INPUT_TAG}")
+            fi
+            if [ "${INPUT_ALLOW_RERELEASE}" = "true" ]; then
+              args+=(--allow-rerelease)
+            fi
+          fi
+          python3 .github/scripts/verify_release_version.py "${args[@]}"
+
   build-arch-and-bottle:
     name: Arch Linux Package & Homebrew Bottle
+    needs: verify-release-version
     runs-on: ubuntu-latest
     container:
       image: archlinux:latest
     outputs:
-      version: ${{ steps.vars.outputs.version }}
+      version: ${{ needs.verify-release-version.outputs.version }}
     steps:
       - name: Install Arch Linux Dependencies
         run: |
@@ -25,18 +74,15 @@ jobs:
       - name: Checkout Tag
         uses: actions/checkout@v7
         with:
+          ref: refs/tags/${{ needs.verify-release-version.outputs.tag }}
           fetch-depth: 0
           persist-credentials: false
 
       - name: Extract Version
         id: vars
         run: |
-          if [ -n "${GITHUB_REF_NAME}" ] && [[ "${GITHUB_REF_NAME}" == v* ]]; then
-            VER="${GITHUB_REF_NAME#v}"
-          else
-            VER=$(grep -m1 "project(bluepill VERSION" CMakeLists.txt | sed -E 's/.*VERSION ([0-9.]+).*/\1/')
-          fi
-          echo "version=${VER}" >> $GITHUB_OUTPUT
+          VER="${{ needs.verify-release-version.outputs.version }}"
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
           echo "Building BluePill version: ${VER}"
 
       - name: Build & Run Unit Tests (makepkg)
@@ -98,6 +144,7 @@ jobs:
 
   build-deb:
     name: Debian/Ubuntu (.deb) Package
+    needs: verify-release-version
     runs-on: ubuntu-24.04
     steps:
       - name: Install Ubuntu 24.04 Dependencies
@@ -108,6 +155,7 @@ jobs:
       - name: Checkout Tag
         uses: actions/checkout@v7
         with:
+          ref: refs/tags/${{ needs.verify-release-version.outputs.tag }}
           fetch-depth: 0
           persist-credentials: false
 
@@ -122,6 +170,7 @@ jobs:
 
   build-rpm:
     name: Fedora (.rpm) Package
+    needs: verify-release-version
     runs-on: ubuntu-latest
     container:
       image: fedora:41
@@ -133,6 +182,7 @@ jobs:
       - name: Checkout Tag
         uses: actions/checkout@v7
         with:
+          ref: refs/tags/${{ needs.verify-release-version.outputs.tag }}
           fetch-depth: 0
           persist-credentials: false
 
@@ -147,11 +197,13 @@ jobs:
 
   build-windows:
     name: Windows Installer (.exe)
+    needs: verify-release-version
     runs-on: windows-latest
     steps:
       - name: Checkout Tag
         uses: actions/checkout@v7
         with:
+          ref: refs/tags/${{ needs.verify-release-version.outputs.tag }}
           fetch-depth: 0
           persist-credentials: false
 
@@ -198,11 +250,7 @@ jobs:
       - name: Deploy Qt6 Runtime & Build Inno Setup Installer
         shell: pwsh
         run: |
-          if ($env:GITHUB_REF_NAME -and $env:GITHUB_REF_NAME.StartsWith("v")) {
-              $ver = $env:GITHUB_REF_NAME.Substring(1)
-          } else {
-              $ver = (Select-String -Path CMakeLists.txt -Pattern 'project\(bluepill VERSION ([0-9.]+)').Matches[0].Groups[1].Value
-          }
+          $ver = "${{ needs.verify-release-version.outputs.version }}"
           New-Item -ItemType Directory -Force -Path build-win-dist | Out-Null
           Copy-Item build\bluepill.exe build-win-dist\bluepill.exe
           $windeploy = Join-Path $env:QT_ROOT_DIR "bin\windeployqt6.exe"
@@ -251,12 +299,13 @@ jobs:
 
   publish-release:
     name: Publish GitHub Release & Sync Package Managers
-    needs: [build-arch-and-bottle, build-deb, build-rpm, build-windows]
+    needs: [verify-release-version, build-arch-and-bottle, build-deb, build-rpm, build-windows]
     runs-on: ubuntu-latest
     steps:
       - name: Checkout Tag
         uses: actions/checkout@v7
         with:
+          ref: refs/tags/${{ needs.verify-release-version.outputs.tag }}
           fetch-depth: 0
           persist-credentials: false
 
@@ -276,7 +325,7 @@ jobs:
       - name: Upload Release Assets
         uses: softprops/action-gh-release@v3
         with:
-          tag_name: v${{ needs.build-arch-and-bottle.outputs.version }}
+          tag_name: ${{ needs.verify-release-version.outputs.tag }}
           files: |
             dist/*
           generate_release_notes: true
@@ -289,7 +338,7 @@ jobs:
             echo "::notice ::HOMEBREW_TAP_TOKEN not configured. Skipping automated Homebrew Tap commit."
             exit 0
           fi
-          VER="${{ needs.build-arch-and-bottle.outputs.version }}"
+          VER="${{ needs.verify-release-version.outputs.version }}"
           SRC_URL="https://github.com/nertwork/bluepill/archive/refs/tags/v${VER}.tar.gz"
           SRC_TMP="/tmp/bluepill-v${VER}.tar.gz"
           curl -fsSL "${SRC_URL}" -o "${SRC_TMP}"
@@ -335,7 +384,7 @@ jobs:
 
       - name: Refresh Cloud Updates Feed
         run: |
-          VER="${{ needs.build-arch-and-bottle.outputs.version }}"
+          VER="${{ needs.verify-release-version.outputs.version }}"
           for i in 1 2 3 4 5; do
             FEED=$(curl -fsSL --max-time 10 "https://api.bluepill.app/api/v1/updates/latest" || true)
             echo "Updates feed attempt ${i}: ${FEED}"
@@ -347,7 +396,7 @@ jobs:
 
   sync-aur:
     name: Sync AUR Packages (bluepill & bluepill-bin)
-    needs: [build-arch-and-bottle, publish-release]
+    needs: [verify-release-version, build-arch-and-bottle, publish-release]
     runs-on: ubuntu-latest
     container:
       image: archlinux:latest
@@ -373,6 +422,7 @@ jobs:
         if: steps.check.outputs.enabled == 'true'
         uses: actions/checkout@v7
         with:
+          ref: refs/tags/${{ needs.verify-release-version.outputs.tag }}
           fetch-depth: 0
           persist-credentials: false
 
@@ -382,7 +432,7 @@ jobs:
           AUR_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
         run: |
           set -euo pipefail
-          VER="${{ needs.build-arch-and-bottle.outputs.version }}"
+          VER="${{ needs.verify-release-version.outputs.version }}"
           SRC_URL="https://github.com/nertwork/bluepill/archive/refs/tags/v${VER}.tar.gz"
           SRC_TMP="/tmp/bluepill-aur-v${VER}.tar.gz"
           curl -fsSL "${SRC_URL}" -o "${SRC_TMP}"
