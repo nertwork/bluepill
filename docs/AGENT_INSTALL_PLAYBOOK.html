@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Autonomous AI Agent Install Playbook — BluePill Documentation</title>
     <meta name="description" content="BluePill documentation: Autonomous AI Agent Install Playbook. High-performance native Qt6 iMessage client for Linux and zero-Electron macOS relay.">
-    <link rel="canonical" href="https://bluepill.app/docs">
+    <link rel="canonical" href="https://nertwork.github.io/bluepill/AGENT_INSTALL_PLAYBOOK.html">
     <link rel="icon" type="image/png" href="logo.png">
 
     <!-- Open Graph / Twitter -->
@@ -455,12 +455,10 @@ span.linenos.special { color: #000000; background-color: #ffffc0; padding-left: 
 <li><a href="#step-34-verify-client-test-suite-if-source-tree-present">Step 3.4: Verify Client Test Suite (If Source Tree Present)</a></li>
 </ul>
 </li>
-<li><a href="#phase-4-end-to-end-verification-checklist">Phase 4: End-to-End Verification Checklist</a></li>
+<li><a href="#phase-4-end-to-end-verification-checklist">Phase 4: End-to-End Verification Checklist</a><ul>
+<li><a href="#5-icloud-hub-preflight-optional-module-configuration">5. iCloud Hub Preflight &amp; Optional Module Configuration</a></li>
 </ul>
 </li>
-<li><a href="#5-icloud-hub-preflight-optional-module-configuration">5. iCloud Hub Preflight &amp; Optional Module Configuration</a></li>
-<li><a href="#optional-module-toggles-all-enabled-by-default">Optional module toggles (all enabled by default):</a></li>
-<li><a href="#bluepill-server-enable-notes-enable-calendar-enable-photos-preflight-no-fix">bluepill-server --enable-notes --enable-calendar --enable-photos preflight --no-fix</a></li>
 </ul>
 </div>
 
@@ -785,10 +783,11 @@ fi
 
 echo &quot;=== Verification Completed ===&quot;
 </code></pre>
-<h1 id="5-icloud-hub-preflight-optional-module-configuration">5. iCloud Hub Preflight &amp; Optional Module Configuration</h1>
-<p>timeout 10s bluepill-server preflight --json &lt;/dev/null</p>
-<h1 id="optional-module-toggles-all-enabled-by-default">Optional module toggles (all enabled by default):</h1>
-<h1 id="bluepill-server-enable-notes-enable-calendar-enable-photos-preflight-no-fix">bluepill-server --enable-notes --enable-calendar --enable-photos preflight --no-fix</h1>
+<h3 id="5-icloud-hub-preflight-optional-module-configuration">5. iCloud Hub Preflight &amp; Optional Module Configuration</h3>
+<pre><code class="language-bash">timeout 10s bluepill-server preflight --json &lt;/dev/null
+# Optional module toggles (all enabled by default):
+# bluepill-server --enable-notes --enable-calendar --enable-photos preflight --no-fix
+</code></pre>
         </main>
     </div>
 

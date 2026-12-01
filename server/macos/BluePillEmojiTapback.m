@@ -117,7 +117,7 @@ static void bps_handle_emoji_reaction(NSDictionary *data, NSString *txId) {
             ? ((id (*)(id, SEL, id))objc_msgSend)(registry, selExisting, chatGuid)
             : nil;
         if (!chat) {
-            os_log_error(bps_log(), "BLUEPILL_EMOJI: Chat does not exist: %{public}@", chatGuid);
+            os_log_error(bps_log(), "BLUEPILL_EMOJI: Chat does not exist: %{private}@", chatGuid);
             bps_send_reply(txId, nil, @"Chat does not exist!");
             return;
         }
@@ -135,7 +135,7 @@ static void bps_handle_emoji_reaction(NSDictionary *data, NSString *txId) {
         void (^completion)(id) = ^(id msg) {
             dispatch_async(dispatch_get_main_queue(), ^{
                 if (!msg) {
-                    os_log_error(bps_log(), "BLUEPILL_EMOJI: Message does not exist: %{public}@", msgGuid);
+                    os_log_error(bps_log(), "BLUEPILL_EMOJI: Message does not exist: %{private}@", msgGuid);
                     bps_send_reply(txId, nil, @"Message does not exist!");
                     return;
                 }
@@ -154,13 +154,16 @@ static void bps_handle_emoji_reaction(NSDictionary *data, NSString *txId) {
                             for (id ci in chatItems) {
                                 NSString *cname = NSStringFromClass([ci class]);
                                 if ([cname isEqualToString:@"IMAggregateAttachmentMessagePartChatItem"] && [ci respondsToSelector:selAgg]) {
-                                    NSArray *agg = ((id (*)(id, SEL))objc_msgSend)(ci, selAgg);
-                                    for (id sub in agg) {
-                                        if ([sub respondsToSelector:selIdx]) {
-                                            NSInteger idx = ((NSInteger (*)(id, SEL))objc_msgSend)(sub, selIdx);
-                                            if (idx == partIndex) {
-                                                partItem = sub;
-                                                break;
+                                    id aggObj = ((id (*)(id, SEL))objc_msgSend)(ci, selAgg);
+                                    if ([aggObj isKindOfClass:[NSArray class]]) {
+                                        NSArray *agg = (NSArray *)aggObj;
+                                        for (id sub in agg) {
+                                            if ([sub respondsToSelector:selIdx]) {
+                                                NSInteger idx = ((NSInteger (*)(id, SEL))objc_msgSend)(sub, selIdx);
+                                                if (idx == partIndex) {
+                                                    partItem = sub;
+                                                    break;
+                                                }
                                             }
                                         }
                                     }
@@ -231,10 +234,10 @@ static void bps_handle_emoji_reaction(NSDictionary *data, NSString *txId) {
                     return;
                 }
 
-                os_log_info(bps_log(), "BLUEPILL_EMOJI: Sending %{public}@ (removed=%d) to %{public}@ in %{public}@",
+                os_log_info(bps_log(), "BLUEPILL_EMOJI: Sending %{private}@ (removed=%d) to %{private}@ in %{private}@",
                             emoji, isRemoved ? 1 : 0, msgGuid, chatGuid);
-                fprintf(stderr, "[BluePillEmojiTapback] Sending %s (removed=%d) to %s in %s\n",
-                        emoji.UTF8String ?: "", isRemoved ? 1 : 0, msgGuid.UTF8String ?: "", chatGuid.UTF8String ?: "");
+                fprintf(stderr, "[BluePillEmojiTapback] Sending reaction (removed=%d) to %s\n",
+                        isRemoved ? 1 : 0, msgGuid.UTF8String ?: "");
                 fflush(stderr);
                 ((void (*)(id, SEL))objc_msgSend)(sender, selSend);
                 bps_send_reply(txId, msgGuid, nil);
@@ -249,6 +252,7 @@ static IMP orig_handleMessage_imp = NULL;
 
 static void bps_swizzled_handleMessage(id self, SEL _cmd, id socket, NSString *rawMessage) {
     if ([rawMessage isKindOfClass:[NSString class]]) {
+        BOOL hasTrailingNewline = ([rawMessage hasSuffix:@"\n"] || [rawMessage hasSuffix:@"\r"]);
         NSArray<NSString *> *lines = [rawMessage componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]];
         NSMutableArray<NSString *> *passthrough = [NSMutableArray array];
         BOOL handledAny = NO;
@@ -281,12 +285,13 @@ static void bps_swizzled_handleMessage(id self, SEL _cmd, id socket, NSString *r
                     }
                 }
             }
-            [passthrough addObject:trimmed];
+            [passthrough addObject:line];
         }
 
         if (handledAny) {
             if (passthrough.count > 0 && orig_handleMessage_imp) {
-                NSString *remaining = [[passthrough componentsJoinedByString:@"\n"] stringByAppendingString:@"\n"];
+                NSString *joined = [passthrough componentsJoinedByString:@"\n"];
+                NSString *remaining = hasTrailingNewline ? [joined stringByAppendingString:@"\n"] : joined;
                 ((void (*)(id, SEL, id, NSString *))orig_handleMessage_imp)(self, _cmd, socket, remaining);
             }
             return;

@@ -14,6 +14,7 @@
 #include <QQuickWindow>
 #include <QRegularExpression>
 #include <QScopeGuard>
+#include <QStandardPaths>
 #include <QStringList>
 #include <QDir>
 #include <QFileInfo>
@@ -197,7 +198,17 @@ int main(int argc, char *argv[]) {
     if (userPart.isEmpty()) userPart = qEnvironmentVariable("USERNAME").trimmed();
     if (userPart.isEmpty()) userPart = QStringLiteral("default");
     userPart.replace(QRegularExpression(QStringLiteral("[^A-Za-z0-9_-]")), QStringLiteral("_"));
+#ifdef Q_OS_WIN
     const QString singleInstanceName = QStringLiteral("bluepill-single-instance-") + userPart;
+#else
+    QString runtimeDir = QStandardPaths::writableLocation(QStandardPaths::RuntimeLocation).trimmed();
+    if (runtimeDir.isEmpty()) {
+        runtimeDir = QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation).trimmed();
+    }
+    const QString singleInstanceName = runtimeDir.isEmpty()
+        ? (QStringLiteral("bluepill-single-instance-") + userPart)
+        : (runtimeDir + QStringLiteral("/bluepill-single-instance-") + userPart + QStringLiteral(".sock"));
+#endif
 
     if (enableSingleInstanceAndTray && Backend::notifyExistingInstance(singleInstanceName)) {
         return 0;

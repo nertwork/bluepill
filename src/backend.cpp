@@ -23,6 +23,7 @@
 #include <QProcessEnvironment>
 #include <QScopeGuard>
 #include <QTemporaryDir>
+#include <QTemporaryFile>
 #include <QWindow>
 #ifdef BLUEPILL_HAS_DBUS
 #include <QDBusConnection>
@@ -133,10 +134,49 @@ static QString sanitizeCacheComponent(const QString &raw, int maxLen = 64) {
     return s.isEmpty() ? QStringLiteral("item") : s;
 }
 
+static QString canonicalizeWithExistingAncestor(const QString &rawPath) {
+    if (rawPath.trimmed().isEmpty()) return QString();
+    const QFileInfo fi(rawPath);
+    const QString abs = QDir::cleanPath(fi.absoluteFilePath());
+    if (fi.exists()) {
+        const QString canon = fi.canonicalFilePath();
+        if (!canon.isEmpty()) return QDir::cleanPath(canon);
+    }
+    QStringList tail;
+    QDir cur(abs);
+    while (true) {
+        const QFileInfo cfi(cur.path());
+        if (cfi.exists()) {
+            const QString canonBase = cfi.canonicalFilePath();
+            if (canonBase.isEmpty()) break;
+            QString res = QDir::cleanPath(canonBase);
+            for (int i = tail.size() - 1; i >= 0; --i) {
+                if (!res.endsWith(QLatin1Char('/'))) res += QLatin1Char('/');
+                res += tail.at(i);
+            }
+            return QDir::cleanPath(res);
+        }
+        const QString name = cfi.fileName();
+        if (name.isEmpty()) break;
+        tail.append(name);
+        if (!cur.cdUp()) break;
+    }
+    return abs;
+}
+
 static bool isPathWithinDir(const QString &path, const QString &dir) {
-    const QString cleanDir = QDir::cleanPath(dir);
-    const QString cleanPath = QDir::cleanPath(path);
-    return !cleanDir.isEmpty() && cleanPath.startsWith(cleanDir + QLatin1Char('/'));
+    if (path.trimmed().isEmpty() || dir.trimmed().isEmpty()) return false;
+    const QFileInfo pathFi(path);
+    if (pathFi.isSymLink()) return false;
+    const QString canonDir = canonicalizeWithExistingAncestor(dir);
+    const QString canonPath = canonicalizeWithExistingAncestor(path);
+    if (canonDir.isEmpty() || canonPath.isEmpty()) return false;
+    const QString prefix = canonDir.endsWith(QLatin1Char('/')) ? canonDir : (canonDir + QLatin1Char('/'));
+#ifdef Q_OS_WIN
+    return canonPath.startsWith(prefix, Qt::CaseInsensitive);
+#else
+    return canonPath.startsWith(prefix, Qt::CaseSensitive);
+#endif
 }
 
 static QString lookupCachedAttachmentPath(const QHash<QString, QString> &cache, const QString &guid) {
@@ -266,6 +306,8 @@ static bool writeWindowsCredential(const QString &targetName, const QString &sec
 
 static void startImageConvertProcess(QObject *parent, const QString &srcPath, const QString &outTarget,
                                      std::function<void()> onFinished) {
+    auto sharedCb = std::make_shared<std::function<void()>>(std::move(onFinished));
+    auto done = std::make_shared<bool>(false);
 #ifdef Q_OS_WIN
     const QString magick = Backend::findBundledOrSystemExecutable(QStringLiteral("magick"));
     const QString ffmpeg = magick.isEmpty() ? Backend::findBundledOrSystemExecutable(QStringLiteral("ffmpeg")) : QString();
@@ -285,30 +327,71 @@ static void startImageConvertProcess(QObject *parent, const QString &srcPath, co
              << QStringLiteral("-c:v") << QStringLiteral("mjpeg")
              << outTarget;
     } else {
-        QTimer::singleShot(0, parent, std::move(onFinished));
+        QTimer::singleShot(0, parent, [sharedCb]() {
+            if (*sharedCb) (*sharedCb)();
+        });
         return;
     }
     QProcess *proc = new QProcess(parent);
+    QTimer *killTimer = new QTimer(proc);
+    killTimer->setSingleShot(true);
+    QObject::connect(killTimer, &QTimer::timeout, proc, [proc]() {
+        if (proc->state() != QProcess::NotRunning) {
+            proc->kill();
+        }
+    });
     QObject::connect(proc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), parent,
-                     [proc, cb = std::move(onFinished)](int, QProcess::ExitStatus) mutable {
+                     [proc, killTimer, sharedCb, done](int, QProcess::ExitStatus) {
+                         killTimer->stop();
                          proc->deleteLater();
-                         cb();
-                     });
-    QObject::connect(proc, &QProcess::errorOccurred, parent,
-                     [proc](QProcess::ProcessError) {
-                         // finished() won't fire on FailedToStart
-                         if (proc->state() == QProcess::NotRunning) {
-                             proc->deleteLater();
+                         if (!*done) {
+                             *done = true;
+                             if (*sharedCb) (*sharedCb)();
                          }
                      });
+    QObject::connect(proc, &QProcess::errorOccurred, parent,
+                     [proc, killTimer, sharedCb, done](QProcess::ProcessError err) {
+                         if (proc->state() == QProcess::NotRunning || err == QProcess::FailedToStart) {
+                             killTimer->stop();
+                             proc->deleteLater();
+                             if (!*done) {
+                                 *done = true;
+                                 if (*sharedCb) (*sharedCb)();
+                             }
+                         }
+                     });
+    killTimer->start(15000);
     proc->start(bin, args);
 #else
     QProcess *proc = new QProcess(parent);
+    QTimer *killTimer = new QTimer(proc);
+    killTimer->setSingleShot(true);
+    QObject::connect(killTimer, &QTimer::timeout, proc, [proc]() {
+        if (proc->state() != QProcess::NotRunning) {
+            proc->kill();
+        }
+    });
     QObject::connect(proc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), parent,
-                     [proc, cb = std::move(onFinished)](int, QProcess::ExitStatus) mutable {
+                     [proc, killTimer, sharedCb, done](int, QProcess::ExitStatus) {
+                         killTimer->stop();
                          proc->deleteLater();
-                         cb();
+                         if (!*done) {
+                             *done = true;
+                             if (*sharedCb) (*sharedCb)();
+                         }
                      });
+    QObject::connect(proc, &QProcess::errorOccurred, parent,
+                     [proc, killTimer, sharedCb, done](QProcess::ProcessError err) {
+                         if (proc->state() == QProcess::NotRunning || err == QProcess::FailedToStart) {
+                             killTimer->stop();
+                             proc->deleteLater();
+                             if (!*done) {
+                                 *done = true;
+                                 if (*sharedCb) (*sharedCb)();
+                             }
+                         }
+                     });
+    killTimer->start(15000);
     proc->start(QStringLiteral("sh"), QStringList{
         QStringLiteral("-c"),
         QStringLiteral("umask 077; heif-convert -q 90 \"$1\" \"$2\" >/dev/null 2>&1 || magick \"$1[0]\" -auto-orient -quality 90 \"$2\" >/dev/null 2>&1 || ffmpeg -y -loglevel error -i \"$1\" -frames:v 1 -update 1 -f image2 -c:v mjpeg \"$2\" >/dev/null 2>&1"),
@@ -374,6 +457,49 @@ static bool writeConfigAtomicallyImpl(const QString &targetPath, const QJsonObje
 
 static bool writeConfigAtomically(const QString &targetPath, const QJsonObject &obj) {
     return writeConfigAtomicallyImpl(targetPath, obj);
+}
+
+static bool writePrivateFileAtomically(const QString &destPath, const QByteArray &bytes) {
+    if (destPath.isEmpty()) return false;
+    const QFileInfo targetFi(destPath);
+    if (targetFi.isSymLink() || (targetFi.exists() && targetFi.isDir())) return false;
+    QDir().mkpath(targetFi.absolutePath());
+#ifndef Q_OS_WIN
+    ::chmod(QFile::encodeName(targetFi.absolutePath()).constData(), 0700);
+#endif
+    QSaveFile outFile(destPath);
+    if (!outFile.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        return false;
+    }
+    const QFileDevice::Permissions ownerRw = QFileDevice::ReadOwner | QFileDevice::WriteOwner;
+    const QFileDevice::Permissions groupOtherMask =
+        QFileDevice::ReadGroup | QFileDevice::WriteGroup | QFileDevice::ExeGroup |
+        QFileDevice::ReadOther | QFileDevice::WriteOther | QFileDevice::ExeOther;
+#ifndef Q_OS_WIN
+    if (!outFile.setPermissions(ownerRw)) {
+        outFile.cancelWriting();
+        return false;
+    }
+#else
+    Q_UNUSED(ownerRw);
+    Q_UNUSED(groupOtherMask);
+#endif
+    if (outFile.write(bytes) != bytes.size() || !outFile.flush()) {
+        outFile.cancelWriting();
+        return false;
+    }
+#ifndef Q_OS_WIN
+    const QFileDevice::Permissions stagedPerms = outFile.permissions();
+    if ((stagedPerms & groupOtherMask) != 0 || (stagedPerms & ownerRw) != ownerRw) {
+        outFile.cancelWriting();
+        return false;
+    }
+#endif
+    return outFile.commit();
+}
+
+bool Backend::isPathWithinDirForTest(const QString &path, const QString &dir) {
+    return isPathWithinDir(path, dir);
 }
 
 bool Backend::writeConfigAtomicallyForTest(const QString &targetPath, const QJsonObject &obj,
@@ -825,6 +951,7 @@ Backend::~Backend() {
     {
         std::lock_guard<std::mutex> lk(m_cacheFlushState->lifecycleMutex);
         m_cacheFlushState->owner = nullptr;
+        m_cacheFlushState->pending.store(false);
     }
     if (m_singleInstanceServer) {
         m_singleInstanceServer->close();
@@ -859,6 +986,12 @@ Backend::~Backend() {
     if (m_saveCacheTimer.isActive()) {
         m_saveCacheTimer.stop();
         flushMessagesCacheNow(false);
+    }
+    {
+        std::unique_lock<std::mutex> lk(m_cacheFlushState->lifecycleMutex);
+        m_cacheFlushState->flushCv.wait(lk, [this]() {
+            return !m_cacheFlushState->inFlight.load();
+        });
     }
 }
 
@@ -1499,6 +1632,7 @@ void Backend::flushMessagesCacheNow(bool async) const {
         }
     }
 
+    const uint64_t mySeq = ++m_cacheFlushState->latestSeq;
     const auto cacheSnapshot = m_chatMessagesCache;
     const auto chatsSnapshot = m_chats;
     const int historySyncDays = m_historySyncDays;
@@ -1506,7 +1640,25 @@ void Backend::flushMessagesCacheNow(bool async) const {
     const qint64 cutoffMs = nowMs - (static_cast<qint64>(historySyncDays) * 86400LL * 1000LL);
     auto flushState = m_cacheFlushState;
 
-    auto buildAndWriteFn = [flushState, async, cachePath, cacheSnapshot, chatsSnapshot, historySyncDays, nowMs, cutoffMs]() {
+    auto buildAndWriteFn = [flushState, async, mySeq, cachePath, cacheSnapshot, chatsSnapshot, historySyncDays, nowMs, cutoffMs]() {
+        auto finishAsyncGuard = qScopeGuard([flushState, async]() {
+            if (!async) return;
+            const bool hadPending = flushState->pending.exchange(false);
+            {
+                std::lock_guard<std::mutex> lk(flushState->lifecycleMutex);
+                flushState->inFlight.store(false);
+                if (hadPending && flushState->owner) {
+                    Backend *owner = flushState->owner;
+                    QMetaObject::invokeMethod(owner, [flushState]() {
+                        std::lock_guard<std::mutex> guiLk(flushState->lifecycleMutex);
+                        if (flushState->owner) {
+                            flushState->owner->saveMessagesCache();
+                        }
+                    }, Qt::QueuedConnection);
+                }
+            }
+            flushState->flushCv.notify_all();
+        });
         QHash<QString, QJsonObject> chatMetaMap;
         chatMetaMap.reserve(chatsSnapshot.size());
         for (const ChatEntry &ce : chatsSnapshot) {
@@ -1620,31 +1772,23 @@ void Backend::flushMessagesCacheNow(bool async) const {
         root.insert(QStringLiteral("messages"), allMessages);
 
         const QByteArray payload = QJsonDocument(root).toJson(QJsonDocument::Compact);
-        QFileInfo fi(cachePath);
-        QDir().mkpath(fi.absolutePath());
-        QSaveFile f(cachePath);
-        if (f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-            if (f.write(payload) == payload.size()) {
+        {
+            std::lock_guard<std::mutex> writeLk(flushState->writeMutex);
+            if (mySeq >= flushState->latestSeq.load() && mySeq > flushState->writtenSeq.load()) {
+                QFileInfo fi(cachePath);
+                QDir().mkpath(fi.absolutePath());
+                QSaveFile f(cachePath);
+                if (f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+                    if (f.write(payload) == payload.size()) {
 #ifndef Q_OS_WIN
-                f.setPermissions(QFile::ReadOwner | QFile::WriteOwner);
+                        f.setPermissions(QFile::ReadOwner | QFile::WriteOwner);
 #endif
-                f.commit();
-            } else {
-                f.cancelWriting();
-            }
-        }
-        if (async) {
-            flushState->inFlight.store(false);
-            if (flushState->pending.exchange(false)) {
-                std::lock_guard<std::mutex> lk(flushState->lifecycleMutex);
-                if (flushState->owner) {
-                    Backend *owner = flushState->owner;
-                    QMetaObject::invokeMethod(owner, [flushState]() {
-                        std::lock_guard<std::mutex> guiLk(flushState->lifecycleMutex);
-                        if (flushState->owner) {
-                            flushState->owner->saveMessagesCache();
+                        if (f.commit()) {
+                            flushState->writtenSeq.store(mySeq);
                         }
-                    }, Qt::QueuedConnection);
+                    } else {
+                        f.cancelWriting();
+                    }
                 }
             }
         }
@@ -1799,16 +1943,66 @@ void Backend::setupSystemTray() {
     }
 }
 
+static QString resolveSingleInstanceSocketName(const QString &serverName, bool createDir) {
+    const QString trimmed = serverName.trimmed();
+    if (trimmed.isEmpty()) return QString();
+#ifdef Q_OS_WIN
+    Q_UNUSED(createDir);
+    return trimmed;
+#else
+    auto ensurePrivateDir = [createDir](const QString &dirPath) -> bool {
+        if (dirPath.isEmpty()) return false;
+        const QFileInfo dfi(dirPath);
+        if (dfi.isSymLink()) return false;
+        if (!dfi.exists()) {
+            if (!createDir || !QDir().mkpath(dirPath)) return false;
+        }
+        const QFileInfo afterFi(dirPath);
+        if (!afterFi.exists() || !afterFi.isDir() || afterFi.isSymLink()) return false;
+        struct stat st{};
+        if (::lstat(QFile::encodeName(dirPath).constData(), &st) != 0) return false;
+        if (st.st_uid != ::geteuid()) return false;
+        if ((st.st_mode & 0777) != 0700) {
+            if (::chmod(QFile::encodeName(dirPath).constData(), 0700) != 0) return false;
+        }
+        return true;
+    };
+
+    if (QDir::isAbsolutePath(trimmed)) {
+        const QString clean = QDir::cleanPath(trimmed);
+        const QString parentDir = QFileInfo(clean).absolutePath();
+        if (!ensurePrivateDir(parentDir)) return QString();
+        return clean;
+    }
+
+    QString runtimeDir = QStandardPaths::writableLocation(QStandardPaths::RuntimeLocation).trimmed();
+    if (runtimeDir.isEmpty() || QDir::cleanPath(runtimeDir) == QStringLiteral("/tmp")) {
+        runtimeDir = QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation).trimmed();
+    }
+    if (runtimeDir.isEmpty()) {
+        runtimeDir = effectiveHomePath() + QStringLiteral("/.local/state/bluepill");
+    }
+    if (!ensurePrivateDir(runtimeDir)) return QString();
+    return QDir::cleanPath(runtimeDir + QLatin1Char('/') + sanitizeCacheComponent(trimmed, 80) + QStringLiteral(".sock"));
+#endif
+}
+
+QString Backend::resolveSingleInstanceSocketNameForTest(const QString &serverName) {
+    return resolveSingleInstanceSocketName(serverName, true);
+}
+
 bool Backend::startSingleInstanceServer(const QString &serverName) {
-    if (serverName.trimmed().isEmpty()) return false;
+    const QString resolvedName = resolveSingleInstanceSocketName(serverName, true);
+    if (resolvedName.isEmpty()) return false;
     if (m_singleInstanceServer) {
         m_singleInstanceServer->close();
         m_singleInstanceServer->deleteLater();
         m_singleInstanceServer.clear();
     }
-    QLocalServer::removeServer(serverName);
+    QLocalServer::removeServer(resolvedName);
     auto *srv = new QLocalServer(this);
-    if (!srv->listen(serverName)) {
+    srv->setSocketOptions(QLocalServer::UserAccessOption);
+    if (!srv->listen(resolvedName)) {
         srv->deleteLater();
         return false;
     }
@@ -1852,9 +2046,20 @@ bool Backend::startSingleInstanceServer(const QString &serverName) {
 }
 
 bool Backend::notifyExistingInstance(const QString &serverName, int timeoutMs) {
-    if (serverName.trimmed().isEmpty()) return false;
+    const QString resolvedName = resolveSingleInstanceSocketName(serverName, false);
+    if (resolvedName.isEmpty()) return false;
+#ifndef Q_OS_WIN
+    if (QDir::isAbsolutePath(resolvedName)) {
+        const QFileInfo sfi(resolvedName);
+        if (!sfi.exists() || sfi.isSymLink()) return false;
+        struct stat st{};
+        if (::lstat(QFile::encodeName(resolvedName).constData(), &st) != 0 || st.st_uid != ::geteuid()) {
+            return false;
+        }
+    }
+#endif
     QLocalSocket sock;
-    sock.connectToServer(serverName);
+    sock.connectToServer(resolvedName);
     if (!sock.waitForConnected(qMax(50, timeoutMs))) {
         return false;
     }
@@ -2077,7 +2282,7 @@ void Backend::togglePinChat(const QString &chatGuid) {
                 emit chatsChanged();
                 const QString errText = reply->errorString().isEmpty()
                                             ? QStringLiteral("HTTP %1").arg(httpStatus)
-                                            : reply->errorString();
+                                            : sanitizeNetworkErrorString(reply->errorString(), m_password);
                 emit toastMessage(QStringLiteral("Failed to %1 conversation: %2")
                                       .arg(wantPinned ? QStringLiteral("pin") : QStringLiteral("unpin"), errText));
                 return;
@@ -2296,11 +2501,18 @@ QString Backend::configFilePath() const {
     const QString legacyCfg = home + QStringLiteral("/.config/imsg/config.json");
 #endif
     if (!QFileInfo::exists(bpCfg) && QFileInfo::exists(legacyCfg)) {
-        QDir().mkpath(QFileInfo(bpCfg).absolutePath());
-        QFile::copy(legacyCfg, bpCfg);
-#ifndef Q_OS_WIN
-        QFile::setPermissions(bpCfg, QFileDevice::ReadOwner | QFileDevice::WriteOwner);
-#endif
+        QFile legacyFile(legacyCfg);
+        if (legacyFile.open(QIODevice::ReadOnly)) {
+            const QByteArray rawLegacy = legacyFile.readAll();
+            legacyFile.close();
+            QJsonParseError jerr{};
+            const QJsonDocument doc = QJsonDocument::fromJson(rawLegacy, &jerr);
+            if (jerr.error == QJsonParseError::NoError && doc.isObject()) {
+                writeConfigAtomically(bpCfg, doc.object());
+            } else {
+                writePrivateFileAtomically(bpCfg, rawLegacy);
+            }
+        }
     }
 #ifdef Q_OS_WIN
     return bpCfg;
@@ -2641,18 +2853,30 @@ void Backend::handleCloudAuthConnection() {
     while (m_cloudAuthServer && m_cloudAuthServer->hasPendingConnections()) {
         QTcpSocket *sock = m_cloudAuthServer->nextPendingConnection();
         if (!sock) continue;
-        sock->setParent(this);
+        sock->setParent(m_cloudAuthServer);
         connect(sock, &QTcpSocket::disconnected, sock, &QObject::deleteLater);
 
         auto buf = std::make_shared<QByteArray>();
         auto handled = std::make_shared<bool>(false);
-        connect(sock, &QTcpSocket::readyRead, this, [this, sock, buf, handled]() {
-            if (*handled) return;
-            buf->append(sock->readAll());
+        auto *idleTimer = new QTimer(sock);
+        idleTimer->setSingleShot(true);
+        QPointer<QTcpSocket> safeSock(sock);
+        connect(idleTimer, &QTimer::timeout, sock, [safeSock, handled]() {
+            if (!*handled && safeSock) {
+                *handled = true;
+                safeSock->abort();
+            }
+        });
+        idleTimer->start(10000);
+
+        connect(sock, &QTcpSocket::readyRead, this, [this, safeSock, idleTimer, buf, handled]() {
+            if (!safeSock || *handled) return;
+            buf->append(safeSock->readAll());
             if (buf->size() > 32768) {
                 *handled = true;
+                idleTimer->stop();
                 sendCloudHttpResponse(
-                    sock, 400, QByteArrayLiteral("Bad Request"),
+                    safeSock, 400, QByteArrayLiteral("Bad Request"),
                     QByteArrayLiteral("<!doctype html><html><body><h1>Invalid Request</h1></body></html>"));
                 return;
             }
@@ -2660,7 +2884,8 @@ void Backend::handleCloudAuthConnection() {
                 return;
             }
             *handled = true;
-            processCloudCallbackRequest(sock, *buf);
+            idleTimer->stop();
+            processCloudCallbackRequest(safeSock, *buf);
         });
     }
 }
@@ -2710,6 +2935,13 @@ void Backend::processCloudCallbackRequest(QTcpSocket *sock, const QByteArray &ra
     const QString code = query.queryItemValue(QStringLiteral("code"), QUrl::FullyDecoded).trimmed();
     const QString state = query.queryItemValue(QStringLiteral("state"), QUrl::FullyDecoded).trimmed();
 
+    if (state.isEmpty() && code.isEmpty()) {
+        // Stray browser prefetch or empty /callback hit: reject without tearing down the active listener.
+        sendCloudHttpResponse(
+            sock, 400, QByteArrayLiteral("Bad Request"),
+            QByteArrayLiteral("<!doctype html><html><body style=\"font-family:system-ui,sans-serif;padding:40px;text-align:center;\"><h2>Invalid callback request</h2><p>Missing authorization parameters.</p></body></html>"));
+        return;
+    }
     if (m_cloudSignInExpectedState.isEmpty() || state != m_cloudSignInExpectedState || code.isEmpty()) {
         sendCloudHttpResponse(
             sock, 400, QByteArrayLiteral("Bad Request"),
@@ -2750,6 +2982,7 @@ void Backend::exchangeCloudAuthCode(const QString &code, const QString &state) {
 
     const QUrl exchangeUrl(apiBase + QStringLiteral("/api/v1/auth/desktop/exchange"));
     QNetworkRequest req(exchangeUrl);
+    req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::ManualRedirectPolicy);
     req.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
     req.setTransferTimeout(20000);
 
@@ -2773,7 +3006,7 @@ void Backend::exchangeCloudAuthCode(const QString &code, const QString &state) {
         const QByteArray body = reply->readAll();
         const int httpStatus = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
         const QNetworkReply::NetworkError netErr = reply->error();
-        const QString errStr = reply->errorString();
+        const QString errStr = sanitizeNetworkErrorString(reply->errorString(), m_password);
         reply->deleteLater();
 
         if (netErr == QNetworkReply::OperationCanceledError && !m_cloudSignInPending) {
@@ -2907,8 +3140,17 @@ void Backend::checkForCloudUpdates(bool manual) {
     const QString feedUrlStr = m_updatesFeedUrlOverride.isEmpty()
                                    ? QStringLiteral("https://api.bluepill.app/api/v1/updates/latest")
                                    : m_updatesFeedUrlOverride;
+    const bool allowLocalFeed = m_allowLocalhostUpdatesForTest ||
+                                (!m_updatesFeedUrlOverride.isEmpty() && m_allowLocalhostCloudForTest);
     QNetworkRequest feedReq{QUrl(feedUrlStr)};
+    if (!isTrustedUpdateUrl(feedReq.url(), allowLocalFeed)) {
+        m_updateChecking = false;
+        m_updateStatusText = QStringLiteral("Invalid or untrusted update feed URL.");
+        emit updateStateChanged();
+        return;
+    }
     feedReq.setTransferTimeout(8000);
+    feedReq.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::UserVerifiedRedirectPolicy);
     feedReq.setRawHeader("Accept", "application/json");
     if (feedReq.url().scheme().compare(QStringLiteral("https"), Qt::CaseInsensitive) == 0) {
         QSslConfiguration ssl = QSslConfiguration::defaultConfiguration();
@@ -2916,19 +3158,31 @@ void Backend::checkForCloudUpdates(bool manual) {
         feedReq.setSslConfiguration(ssl);
     }
     QNetworkReply *feedReply = m_nam.get(feedReq);
-    connect(feedReply, &QNetworkReply::finished, this, [this, feedReply, epGen, manual]() {
+    auto feedRedirectRejected = std::make_shared<bool>(false);
+    connect(feedReply, &QNetworkReply::redirected, this, [feedReply, feedRedirectRejected, allowLocalFeed](const QUrl &target) {
+        const bool isDowngrade = (feedReply->url().scheme().compare(QStringLiteral("https"), Qt::CaseInsensitive) == 0 &&
+                                  target.scheme().compare(QStringLiteral("https"), Qt::CaseInsensitive) != 0);
+        if (isDowngrade || !isTrustedUpdateUrl(target, allowLocalFeed)) {
+            *feedRedirectRejected = true;
+            feedReply->abort();
+            return;
+        }
+        emit feedReply->redirectAllowed();
+    });
+    connect(feedReply, &QNetworkReply::finished, this, [this, feedReply, feedRedirectRejected, allowLocalFeed, epGen, manual]() {
         feedReply->deleteLater();
         if (epGen != m_serverEndpointGeneration || !cloudLoggedIn()) {
             m_updateChecking = false;
             emit updateStateChanged();
             return;
         }
-        if (feedReply->error() == QNetworkReply::NoError) {
+        if (!*feedRedirectRejected && isTrustedUpdateUrl(feedReply->url(), allowLocalFeed) &&
+            feedReply->error() == QNetworkReply::NoError) {
             const QJsonObject obj = QJsonDocument::fromJson(feedReply->readAll()).object();
             const QString latest = obj.value(QStringLiteral("version")).toString().trimmed();
             const QString relUrl = obj.value(QStringLiteral("release_url")).toString().trimmed();
             const QJsonObject assets = obj.value(QStringLiteral("assets")).toObject();
-            if (!latest.isEmpty()) {
+            if (isValidSemverVersion(latest)) {
                 m_clientLatestVersion = latest;
                 const QString fallbackRelUrl = QStringLiteral("https://github.com/nertwork/bluepill/releases/tag/v%1").arg(latest);
                 if (!relUrl.isEmpty() && isTrustedUpdateUrl(QUrl(relUrl), m_allowLocalhostUpdatesForTest)) {
@@ -3229,6 +3483,30 @@ QString Backend::clientUpdateMethod() const {
     return detectClientUpdateStrategy(currentClientUpdateEnv()).methodLabel;
 }
 
+bool Backend::isValidSemverVersion(const QString &version) {
+    static const QRegularExpression reSemver(
+        QStringLiteral(R"(^\d+\.\d+\.\d+(?:[-.][A-Za-z0-9.]+)?$)")
+    );
+    const QString trimmed = version.trimmed();
+    return !trimmed.isEmpty() && !trimmed.contains(QStringLiteral("..")) && reSemver.match(trimmed).hasMatch();
+}
+
+QString Backend::sanitizeNetworkErrorString(const QString &rawError, const QString &secret) {
+    QString out = rawError;
+    if (!secret.isEmpty()) {
+        out.replace(secret, QStringLiteral("[REDACTED]"));
+        const QString pct = QString::fromUtf8(QUrl::toPercentEncoding(secret));
+        if (!pct.isEmpty() && pct != secret) {
+            out.replace(pct, QStringLiteral("[REDACTED]"));
+        }
+    }
+    static const QRegularExpression reSecretQuery(
+        QStringLiteral(R"(([?&](?:password|token|secret|auth)=)[^&\s"'<>]+)"),
+        QRegularExpression::CaseInsensitiveOption);
+    out.replace(reSecretQuery, QStringLiteral("\\1[REDACTED]"));
+    return out;
+}
+
 bool Backend::isTrustedUpdateUrl(const QUrl &url, bool allowLocalhostForTest) {
     if (!url.isValid()) {
         return false;
@@ -3246,8 +3524,21 @@ bool Backend::isTrustedUpdateUrl(const QUrl &url, bool allowLocalhostForTest) {
     if (scheme != QStringLiteral("https")) {
         return false;
     }
-    if (host == QStringLiteral("github.com") ||
-        host == QStringLiteral("objects.githubusercontent.com") ||
+    if (host == QStringLiteral("github.com")) {
+        const QString decodedPath = url.path();
+        const QString encodedPath = url.path(QUrl::FullyEncoded);
+        if (decodedPath.contains(QStringLiteral("..")) ||
+            encodedPath.contains(QStringLiteral("..")) ||
+            decodedPath.contains(QLatin1Char('\\')) ||
+            encodedPath.contains(QStringLiteral("%2e"), Qt::CaseInsensitive) ||
+            encodedPath.contains(QStringLiteral("%2f"), Qt::CaseInsensitive) ||
+            encodedPath.contains(QStringLiteral("%5c"), Qt::CaseInsensitive)) {
+            return false;
+        }
+        return decodedPath == QStringLiteral("/nertwork/bluepill/releases") ||
+               decodedPath.startsWith(QStringLiteral("/nertwork/bluepill/releases/"));
+    }
+    if (host == QStringLiteral("objects.githubusercontent.com") ||
         host == QStringLiteral("release-assets.githubusercontent.com") ||
         host == QStringLiteral("bluepill.app") ||
         host == QStringLiteral("bluepill.nertwork.com")) {
@@ -3274,16 +3565,27 @@ void Backend::downloadVerifiedClientPackage(
         return;
     }
 
+    auto isValidPkgFileName = [](const QString &name) {
+        static const QRegularExpression rePkgName(QStringLiteral(R"(^[A-Za-z0-9][A-Za-z0-9._-]*$)"));
+        return !name.isEmpty() && name != QStringLiteral(".") && name != QStringLiteral("..") &&
+               !name.contains(QStringLiteral("..")) && !name.contains(QLatin1Char('/')) &&
+               !name.contains(QLatin1Char('\\')) && rePkgName.match(name).hasMatch();
+    };
     QString fileName = QFileInfo(u.path()).fileName().trimmed();
-    if (fileName.isEmpty() || fileName == QStringLiteral(".") || fileName == QStringLiteral("..") ||
-        fileName.contains(QLatin1Char('/')) || fileName.contains(QLatin1Char('\\'))) {
-        fileName = fallbackFileName;
+    if (!isValidPkgFileName(fileName)) {
+        fileName = fallbackFileName.trimmed();
+    }
+    if (!isValidPkgFileName(fileName)) {
+        m_clientUpdateApplying = false;
+        m_updateStatusText = QStringLiteral("Invalid update package filename.");
+        emit updateStateChanged();
+        return;
     }
 
     QString chkUrl = checksumsUrl.trimmed();
     if (chkUrl.isEmpty() &&
         assetUrl.startsWith(QStringLiteral("https://github.com/nertwork/bluepill/releases/download/"), Qt::CaseInsensitive) &&
-        !m_clientLatestVersion.isEmpty()) {
+        isValidSemverVersion(m_clientLatestVersion)) {
         chkUrl = QStringLiteral("https://github.com/nertwork/bluepill/releases/download/v%1/SHA256SUMS.txt").arg(m_clientLatestVersion);
     }
 
@@ -3305,6 +3607,76 @@ void Backend::downloadVerifiedClientPackage(
             emit updateStateChanged();
             return;
         }
+        const QString expectedHash = sums.value(fileName);
+        if (expectedHash.isEmpty() && requireChecksum) {
+            failDownload(QStringLiteral("SHA256 checksum missing for %1.").arg(fileName));
+            return;
+        }
+
+        auto tempDir = std::make_shared<QTemporaryDir>(QDir::tempPath() + QStringLiteral("/bluepill-upd-XXXXXX"));
+        if (!tempDir->isValid()) {
+            failDownload(QStringLiteral("Failed to create secure temporary directory for %1.").arg(fileName));
+            return;
+        }
+#ifndef Q_OS_WIN
+        ::chmod(QFile::encodeName(tempDir->path()).constData(), allowAptRead ? 0755 : 0700);
+#endif
+        const QString outPath = tempDir->filePath(fileName);
+        if (!isPathWithinDir(outPath, tempDir->path())) {
+            tempDir->remove();
+            failDownload(QStringLiteral("Invalid update package destination path."));
+            return;
+        }
+
+        struct StreamState {
+#ifndef Q_OS_WIN
+            int fd = -1;
+            QByteArray nativePath;
+#else
+            QFile file;
+#endif
+            qint64 bytesWritten = 0;
+            bool writeError = false;
+            bool sizeExceeded = false;
+            bool closed = false;
+            QCryptographicHash hash{QCryptographicHash::Sha256};
+
+            void closeHandle() {
+                if (closed) return;
+                closed = true;
+#ifndef Q_OS_WIN
+                if (fd >= 0) {
+                    if (::close(fd) != 0) writeError = true;
+                    fd = -1;
+                }
+#else
+                if (file.isOpen()) {
+                    if (!file.flush()) writeError = true;
+                    file.close();
+                }
+#endif
+            }
+            ~StreamState() { closeHandle(); }
+        };
+        auto stream = std::make_shared<StreamState>();
+#ifndef Q_OS_WIN
+        stream->nativePath = QFile::encodeName(outPath);
+        const mode_t fileMode = allowAptRead ? 0644 : 0600;
+        stream->fd = ::open(stream->nativePath.constData(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, fileMode);
+        if (stream->fd < 0) {
+            tempDir->remove();
+            failDownload(QStringLiteral("Failed to create %1 in private temp directory.").arg(fileName));
+            return;
+        }
+#else
+        stream->file.setFileName(outPath);
+        if (!stream->file.open(QIODevice::WriteOnly | QIODevice::NewOnly)) {
+            tempDir->remove();
+            failDownload(QStringLiteral("Failed to create %1 in private temp directory.").arg(fileName));
+            return;
+        }
+#endif
+
         m_updateStatusText = QStringLiteral("Downloading %1...").arg(fileName);
         emit updateStateChanged();
 
@@ -3318,6 +3690,43 @@ void Backend::downloadVerifiedClientPackage(
         }
         QNetworkReply *reply = m_nam.get(req);
         auto redirectRejected = std::make_shared<bool>(false);
+        constexpr qint64 kMaxUpdatePackageBytes = 512LL * 1024LL * 1024LL;
+
+        auto drainToStream = [stream, kMaxUpdatePackageBytes](QNetworkReply *r) {
+            while (r->bytesAvailable() > 0) {
+                const QByteArray chunk = r->read(65536);
+                if (chunk.isEmpty()) break;
+                if (stream->bytesWritten + chunk.size() > kMaxUpdatePackageBytes) {
+                    stream->sizeExceeded = true;
+                    r->abort();
+                    return;
+                }
+                stream->hash.addData(chunk);
+#ifndef Q_OS_WIN
+                const char *ptr = chunk.constData();
+                qsizetype remaining = chunk.size();
+                while (remaining > 0) {
+                    const ssize_t n = ::write(stream->fd, ptr, static_cast<size_t>(remaining));
+                    if (n < 0) {
+                        if (errno == EINTR) continue;
+                        stream->writeError = true;
+                        r->abort();
+                        return;
+                    }
+                    ptr += n;
+                    remaining -= n;
+                }
+#else
+                if (stream->file.write(chunk) != chunk.size()) {
+                    stream->writeError = true;
+                    r->abort();
+                    return;
+                }
+#endif
+                stream->bytesWritten += chunk.size();
+            }
+        };
+
         connect(reply, &QNetworkReply::redirected, this, [this, reply, redirectRejected](const QUrl &target) {
             const bool isDowngrade = (reply->url().scheme().compare(QStringLiteral("https"), Qt::CaseInsensitive) == 0 &&
                                       target.scheme().compare(QStringLiteral("https"), Qt::CaseInsensitive) != 0);
@@ -3328,85 +3737,57 @@ void Backend::downloadVerifiedClientPackage(
             }
             emit reply->redirectAllowed();
         });
+        connect(reply, &QNetworkReply::readyRead, this, [reply, stream, drainToStream]() {
+            if (!stream->writeError && !stream->sizeExceeded && !stream->closed) {
+                drainToStream(reply);
+            }
+        });
         connect(reply, &QNetworkReply::finished, this,
-                [this, reply, redirectRejected, fileName, sums, requireChecksum, allowAptRead, updGen, epGen, failDownload, onReady]() {
+                [this, reply, redirectRejected, stream, drainToStream, tempDir, outPath, fileName, expectedHash, updGen, epGen, failDownload, onReady]() {
+            if (!stream->writeError && !stream->sizeExceeded && !stream->closed && reply->error() == QNetworkReply::NoError) {
+                drainToStream(reply);
+            }
+            stream->closeHandle();
             reply->deleteLater();
+
             if (updGen != m_clientUpdateGen || epGen != m_serverEndpointGeneration || !cloudLoggedIn()) {
+                tempDir->remove();
                 m_clientUpdateApplying = false;
                 emit updateStateChanged();
                 return;
             }
             if (*redirectRejected || !isTrustedUpdateUrl(reply->url(), m_allowLocalhostUpdatesForTest)) {
+                tempDir->remove();
                 failDownload(QStringLiteral("Update download redirected to an untrusted host."));
                 return;
             }
-            if (reply->error() != QNetworkReply::NoError) {
-                failDownload(QStringLiteral("Download failed: %1").arg(reply->errorString()));
+            if (stream->sizeExceeded) {
+                tempDir->remove();
+                failDownload(QStringLiteral("Update package %1 exceeded maximum allowed size.").arg(fileName));
                 return;
             }
-            const QByteArray bytes = reply->readAll();
-            if (bytes.size() < 1024) {
-                failDownload(QStringLiteral("Downloaded package %1 was invalid.").arg(fileName));
-                return;
-            }
-            const QString expectedHash = sums.value(fileName);
-            if (expectedHash.isEmpty()) {
-                if (requireChecksum) {
-                    failDownload(QStringLiteral("SHA256 checksum missing for %1.").arg(fileName));
-                    return;
-                }
-            } else {
-                const QString actualHash = QString::fromLatin1(
-                    QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex()).toLower();
-                if (actualHash != expectedHash) {
-                    failDownload(QStringLiteral("SHA256 verification failed for %1.").arg(fileName));
-                    return;
-                }
-            }
-
-            auto tempDir = std::make_shared<QTemporaryDir>(QDir::tempPath() + QStringLiteral("/bluepill-upd-XXXXXX"));
-            if (!tempDir->isValid()) {
-                failDownload(QStringLiteral("Failed to create secure temporary directory for %1.").arg(fileName));
-                return;
-            }
-#ifndef Q_OS_WIN
-            ::chmod(QFile::encodeName(tempDir->path()).constData(), allowAptRead ? 0755 : 0700);
-#endif
-            const QString outPath = tempDir->filePath(fileName);
-            bool writeOk = false;
-#ifndef Q_OS_WIN
-            const QByteArray nativePath = QFile::encodeName(outPath);
-            const mode_t fileMode = allowAptRead ? 0644 : 0600;
-            const int fd = ::open(nativePath.constData(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, fileMode);
-            if (fd >= 0) {
-                const char *ptr = bytes.constData();
-                qsizetype remaining = bytes.size();
-                writeOk = true;
-                while (remaining > 0) {
-                    const ssize_t n = ::write(fd, ptr, static_cast<size_t>(remaining));
-                    if (n < 0) {
-                        if (errno == EINTR) continue;
-                        writeOk = false;
-                        break;
-                    }
-                    ptr += n;
-                    remaining -= n;
-                }
-                if (::close(fd) != 0) {
-                    writeOk = false;
-                }
-            }
-#else
-            QFile f(outPath);
-            if (f.open(QIODevice::WriteOnly | QIODevice::NewOnly)) {
-                writeOk = (f.write(bytes) == bytes.size()) && f.flush();
-                f.close();
-            }
-#endif
-            if (!writeOk) {
+            if (stream->writeError) {
                 tempDir->remove();
                 failDownload(QStringLiteral("Failed to write %1 to private temp directory.").arg(fileName));
                 return;
+            }
+            if (reply->error() != QNetworkReply::NoError) {
+                tempDir->remove();
+                failDownload(QStringLiteral("Download failed: %1").arg(sanitizeNetworkErrorString(reply->errorString(), m_password)));
+                return;
+            }
+            if (stream->bytesWritten < 1024) {
+                tempDir->remove();
+                failDownload(QStringLiteral("Downloaded package %1 was invalid.").arg(fileName));
+                return;
+            }
+            if (!expectedHash.isEmpty()) {
+                const QString actualHash = QString::fromLatin1(stream->hash.result().toHex()).toLower();
+                if (actualHash != expectedHash) {
+                    tempDir->remove();
+                    failDownload(QStringLiteral("SHA256 verification failed for %1.").arg(fileName));
+                    return;
+                }
             }
 
             // Re-read written bytes from disk (without following symlinks) and verify SHA256
@@ -3414,7 +3795,7 @@ void Backend::downloadVerifiedClientPackage(
             bool readBackOk = false;
             qint64 readTotal = 0;
 #ifndef Q_OS_WIN
-            const int rfd = ::open(nativePath.constData(), O_RDONLY | O_NOFOLLOW);
+            const int rfd = ::open(stream->nativePath.constData(), O_RDONLY | O_NOFOLLOW);
             if (rfd >= 0) {
                 char buf[65536];
                 readBackOk = true;
@@ -3439,7 +3820,7 @@ void Backend::downloadVerifiedClientPackage(
                 rf.close();
             }
 #endif
-            if (!readBackOk || readTotal != bytes.size()) {
+            if (!readBackOk || readTotal != stream->bytesWritten) {
                 tempDir->remove();
                 failDownload(QStringLiteral("Failed to verify written bytes for %1.").arg(fileName));
                 return;
@@ -3513,7 +3894,7 @@ void Backend::downloadVerifiedClientPackage(
             }
             if (chkReply->error() != QNetworkReply::NoError) {
                 if (requireChecksum) {
-                    failDownload(QStringLiteral("Failed to fetch SHA256SUMS.txt: %1").arg(chkReply->errorString()));
+                    failDownload(QStringLiteral("Failed to fetch SHA256SUMS.txt: %1").arg(sanitizeNetworkErrorString(chkReply->errorString(), m_password)));
                     return;
                 }
                 startAssetDownload({});
@@ -3781,6 +4162,11 @@ void Backend::confirmClientUpdate() {
     if (!cloudLoggedIn() || !m_clientUpdateAvailable || updateApplying()) {
         return;
     }
+    if (!isValidSemverVersion(m_clientLatestVersion)) {
+        m_updateStatusText = QStringLiteral("Invalid update version format.");
+        emit updateStateChanged();
+        return;
+    }
     const ClientUpdateStrategy strategy = detectClientUpdateStrategy(currentClientUpdateEnv());
 
     if (strategy.kind == QStringLiteral("windows-silent") ||
@@ -3907,8 +4293,27 @@ void Backend::confirmClientUpdate() {
     if (QFileInfo::exists(QStringLiteral("/etc/debian_version")) &&
         !m_clientDebUrl.isEmpty() &&
         isTrustedUpdateUrl(QUrl(m_clientDebUrl), m_allowLocalhostUpdatesForTest)) {
-        cmd = QStringLiteral("curl -fsSL %1 -o /tmp/bluepill.deb && sudo apt install -y /tmp/bluepill.deb")
-                  .arg(shellSingleQuote(m_clientDebUrl));
+        QString chkUrl = m_clientChecksumsUrl.trimmed();
+        if (chkUrl.isEmpty() &&
+            m_clientDebUrl.startsWith(QStringLiteral("https://github.com/nertwork/bluepill/releases/download/"), Qt::CaseInsensitive) &&
+            isValidSemverVersion(m_clientLatestVersion)) {
+            chkUrl = QStringLiteral("https://github.com/nertwork/bluepill/releases/download/v%1/SHA256SUMS.txt").arg(m_clientLatestVersion);
+        }
+        const QString debName = QFileInfo(QUrl(m_clientDebUrl).path()).fileName().trimmed();
+        if (!chkUrl.isEmpty() && isTrustedUpdateUrl(QUrl(chkUrl), m_allowLocalhostUpdatesForTest) &&
+            !debName.isEmpty() && !debName.contains(QLatin1Char('/')) && !debName.contains(QStringLiteral(".."))) {
+            cmd = QStringLiteral("d=$(mktemp -d) && trap 'rm -rf \"$d\"' EXIT && "
+                                 "curl -fsSL %1 -o \"$d\"/%2 && "
+                                 "curl -fsSL %3 -o \"$d/SHA256SUMS.txt\" && "
+                                 "(cd \"$d\" && sha256sum --ignore-missing -c SHA256SUMS.txt) && "
+                                 "sudo apt install -y \"$d\"/%2")
+                      .arg(shellSingleQuote(m_clientDebUrl), shellSingleQuote(debName), shellSingleQuote(chkUrl));
+        } else {
+            cmd = QStringLiteral("d=$(mktemp -d) && trap 'rm -rf \"$d\"' EXIT && "
+                                 "curl -fsSL %1 -o \"$d/bluepill.deb\" && "
+                                 "sudo apt install -y \"$d/bluepill.deb\"")
+                      .arg(shellSingleQuote(m_clientDebUrl));
+        }
     } else if (QFileInfo::exists(QStringLiteral("/etc/fedora-release")) &&
                !m_clientRpmUrl.isEmpty() &&
                isTrustedUpdateUrl(QUrl(m_clientRpmUrl), m_allowLocalhostUpdatesForTest)) {
@@ -3958,7 +4363,7 @@ bool Backend::confirmServerUpdate(bool confirmed) {
             const QString msg = root.value(QStringLiteral("message")).toString().trimmed();
             m_serverUpdateApplying = false;
             m_updateStatusText = QStringLiteral("Mac server update request failed: %1")
-                                     .arg(msg.isEmpty() ? reply->errorString() : msg);
+                                     .arg(msg.isEmpty() ? sanitizeNetworkErrorString(reply->errorString(), m_password) : msg);
             emit updateStateChanged();
             return;
         }
@@ -4007,7 +4412,7 @@ void Backend::pollServerUpdateStatus() {
                 m_serverUpdatePollTimer.start(m_serverUpdatePollIntervalMs);
             } else {
                 m_serverUpdateApplying = false;
-                m_updateStatusText = QStringLiteral("Mac server update timed out: %1").arg(reply->errorString());
+                m_updateStatusText = QStringLiteral("Mac server update timed out: %1").arg(sanitizeNetworkErrorString(reply->errorString(), m_password));
                 emit updateStateChanged();
             }
             return;
@@ -4123,8 +4528,13 @@ QVariantList Backend::parseTailscaleMacPeers(const QByteArray &statusJson, QStri
     return out;
 }
 
-static QSet<QString> &verifiedTailnetHostSet() {
-    static QSet<QString> hosts;
+static std::mutex &verifiedTailnetHostMutex() {
+    static std::mutex mtx;
+    return mtx;
+}
+
+static QHash<QString, qint64> &verifiedTailnetHostCache() {
+    static QHash<QString, qint64> hosts;
     return hosts;
 }
 
@@ -4172,12 +4582,29 @@ bool Backend::addressesAreTailnetNodes(const QList<QHostAddress> &addresses, con
 }
 
 bool Backend::isVerifiedTailnetHost(const QString &host) {
-    return verifiedTailnetHostSet().contains(host.trimmed().toLower());
+    const QString h = host.trimmed().toLower();
+    if (h.isEmpty()) return false;
+    std::lock_guard<std::mutex> lk(verifiedTailnetHostMutex());
+    auto &cache = verifiedTailnetHostCache();
+    auto it = cache.find(h);
+    if (it == cache.end()) return false;
+    if (QDateTime::currentMSecsSinceEpoch() > it.value()) {
+        cache.erase(it);
+        return false;
+    }
+    return true;
 }
 
 void Backend::markVerifiedTailnetHost(const QString &host) {
     const QString h = host.trimmed().toLower();
-    if (!h.isEmpty()) verifiedTailnetHostSet().insert(h);
+    if (h.isEmpty()) return;
+    std::lock_guard<std::mutex> lk(verifiedTailnetHostMutex());
+    verifiedTailnetHostCache().insert(h, QDateTime::currentMSecsSinceEpoch() + (5LL * 60LL * 1000LL));
+}
+
+void Backend::clearVerifiedTailnetHostsForTest() {
+    std::lock_guard<std::mutex> lk(verifiedTailnetHostMutex());
+    verifiedTailnetHostCache().clear();
 }
 
 QStringList Backend::hostsNeedingTailnetVerification() const {
@@ -4511,6 +4938,11 @@ void Backend::saveServerConfig(const QString &serverUrl, const QString &secondar
         }
     }
     m_lastConfiguredBaseUrl = normPrimary;
+    {
+        std::lock_guard<std::mutex> lk(verifiedTailnetHostMutex());
+        verifiedTailnetHostCache().clear();
+    }
+    m_tailnetHostsChecked.clear();
     for (const QString &u : {normPrimary, normSecondary}) {
         m_tailnetHostsChecked.remove(QUrl(u).host().toLower());  // re-check edited hosts
     }
@@ -4913,12 +5345,8 @@ void Backend::pumpContactAvatarQueue() {
             bool ok = false;
             QImage probe;
             if (reply->error() == QNetworkReply::NoError && probe.loadFromData(bytes)) {
-                QDir().mkpath(dir);
-                QFile f(file);
-                if (f.open(QIODevice::WriteOnly | QIODevice::Truncate) && f.write(bytes) == bytes.size()) {
-                    f.close();
-                    ok = true;
-                }
+                Q_UNUSED(dir);
+                ok = writePrivateFileAtomically(file, bytes);
             }
             if (ok) {
                 m_contactAvatarFailures.remove(key);
@@ -5095,12 +5523,28 @@ static QString normalizeExtractedHrefUrl(const QString &rawUrl) {
     const QString trimmed = rawUrl.trimmed();
     if (trimmed.isEmpty()) return QString();
     if (trimmed.startsWith(QStringLiteral("http://"), Qt::CaseInsensitive) ||
-        trimmed.startsWith(QStringLiteral("https://"), Qt::CaseInsensitive) ||
-        trimmed.startsWith(QStringLiteral("mailto:"), Qt::CaseInsensitive) ||
-        trimmed.startsWith(QStringLiteral("file://"), Qt::CaseInsensitive)) {
-        return trimmed;
+        trimmed.startsWith(QStringLiteral("https://"), Qt::CaseInsensitive)) {
+        const QUrl u(trimmed);
+        return (u.isValid() && !u.host().isEmpty()) ? trimmed : QString();
     }
-    return QStringLiteral("https://") + trimmed;
+    if (trimmed.startsWith(QStringLiteral("mailto:"), Qt::CaseInsensitive)) {
+        const QUrl u(trimmed);
+        return (u.isValid() && !u.path().isEmpty()) ? trimmed : QString();
+    }
+    if (trimmed.contains(QStringLiteral("://"))) {
+        return QString();
+    }
+    static const QRegularExpression reNonHttpScheme(QStringLiteral(R"(^[A-Za-z][A-Za-z0-9+-]*:(?!//|\d))"));
+    if (reNonHttpScheme.match(trimmed).hasMatch()) {
+        return QString();
+    }
+    const QString candidate = QStringLiteral("https://") + trimmed;
+    const QUrl u(candidate);
+    return (u.isValid() && !u.host().isEmpty()) ? candidate : QString();
+}
+
+QString Backend::normalizeExtractedHrefUrlForTest(const QString &rawUrl) {
+    return normalizeExtractedHrefUrl(rawUrl);
 }
 
 QString Backend::extractFirstUrl(const QString &text) {
@@ -5561,6 +6005,7 @@ QNetworkRequest Backend::makeRequest(const QString &pathAndQuery) const {
     url.setQuery(q);
 
     QNetworkRequest req(url);
+    req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::ManualRedirectPolicy);
     req.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
     req.setTransferTimeout(20000);
     req.setAttribute(QNetworkRequest::Http2AllowedAttribute, false);
@@ -5739,6 +6184,7 @@ QNetworkRequest Backend::makeSocketIoRequest(const QList<QPair<QString, QString>
     const QUrl url = buildApiUrl(QStringLiteral("/socket.io/"), queryItems);
 
     QNetworkRequest req(url);
+    req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::ManualRedirectPolicy);
     req.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("text/plain;charset=UTF-8"));
     req.setTransferTimeout(timeoutMs);
     req.setAttribute(QNetworkRequest::Http2AllowedAttribute, false);
@@ -6063,17 +6509,9 @@ void Backend::fetchContactsRemote() {
         parseContactsJson(bytes);
         m_lastContactsFetchMs = QDateTime::currentMSecsSinceEpoch();
 
-        // Cache contacts with strict 0600 permissions
+        // Cache contacts atomically with strict 0600 permissions
         const QString configPath = effectiveHomePath() + QStringLiteral("/.config/imsg/contacts.json");
-        QDir().mkpath(QFileInfo(configPath).absolutePath());
-        QFile f(configPath);
-        if (f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-            f.write(bytes);
-#ifndef Q_OS_WIN
-            f.setPermissions(QFile::ReadOwner | QFile::WriteOwner);
-#endif
-            f.close();
-        }
+        writePrivateFileAtomically(configPath, bytes);
 
         for (ChatEntry &c : m_chats) {
             rebuildChatPresentation(c);
@@ -8822,23 +9260,25 @@ void Backend::saveContact(const QString &firstName, const QString &lastName, con
     // Persist to local config cache ~/.config/imsg/contacts.json (only in live mode)
     if (!m_demoMode) {
         const QString cfgPath = effectiveHomePath() + QStringLiteral("/.config/imsg/contacts.json");
-        QJsonArray existingContacts;
+        QJsonDocument existingDoc;
         QFile rf(cfgPath);
         if (rf.open(QIODevice::ReadOnly)) {
-            existingContacts = QJsonDocument::fromJson(rf.readAll()).array();
+            existingDoc = QJsonDocument::fromJson(rf.readAll());
             rf.close();
         }
-        existingContacts.append(contactObj);
-
-        QDir().mkpath(QFileInfo(cfgPath).absolutePath());
-        QFile wf(cfgPath);
-        if (wf.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-            wf.write(QJsonDocument(existingContacts).toJson(QJsonDocument::Indented));
-#ifndef Q_OS_WIN
-            wf.setPermissions(QFile::ReadOwner | QFile::WriteOwner);
-#endif
-            wf.close();
+        QByteArray outPayload;
+        if (existingDoc.isObject()) {
+            QJsonObject rootObj = existingDoc.object();
+            QJsonArray dataArr = rootObj.value(QStringLiteral("data")).toArray();
+            dataArr.append(contactObj);
+            rootObj.insert(QStringLiteral("data"), dataArr);
+            outPayload = QJsonDocument(rootObj).toJson(QJsonDocument::Indented);
+        } else {
+            QJsonArray existingContacts = existingDoc.isArray() ? existingDoc.array() : QJsonArray();
+            existingContacts.append(contactObj);
+            outPayload = QJsonDocument(existingContacts).toJson(QJsonDocument::Indented);
         }
+        writePrivateFileAtomically(cfgPath, outPayload);
     }
 
     // Rebuild chats and messages immediately
@@ -8864,7 +9304,7 @@ void Backend::saveContact(const QString &firstName, const QString &lastName, con
             if (!ok) {
                 const QString errText = reply->errorString().isEmpty()
                                             ? QStringLiteral("HTTP %1").arg(httpStatus)
-                                            : reply->errorString();
+                                            : sanitizeNetworkErrorString(reply->errorString(), m_password);
                 emit toastMessage(QStringLiteral("Failed to sync contact to Mac: %1").arg(errText));
                 return;
             }
@@ -9385,7 +9825,8 @@ QVariantList Backend::buildMessageListFromApi(
                 attEntry.insert(QStringLiteral("isAudio"), isAudio);
                 attEntry.insert(QStringLiteral("durationSeconds"), durationSeconds);
                 attEntry.insert(QStringLiteral("waveformBars"), waveformBars);
-                attEntry.insert(QStringLiteral("sourceUrl"), localUrl.isEmpty() ? (aGuid.isEmpty() ? QString() : QStringLiteral("/api/v1/attachment/") + aGuid + QStringLiteral("/download")) : localUrl);
+                const QString encodedAttGuid = aGuid.isEmpty() ? QString() : QString::fromUtf8(QUrl::toPercentEncoding(aGuid));
+                attEntry.insert(QStringLiteral("sourceUrl"), localUrl.isEmpty() ? (encodedAttGuid.isEmpty() ? QString() : QStringLiteral("/api/v1/attachment/") + encodedAttGuid + QStringLiteral("/download")) : localUrl);
                 allAttachments.append(attEntry);
 
                 if (isImg) {
@@ -10802,13 +11243,7 @@ void Backend::downloadAttachment(const QString &attachmentGuid, const QString &t
             return;
         }
 
-        const QString tmpDest = destPath + QStringLiteral(".tmp");
-        QFile f(tmpDest);
-        if (f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-            f.write(bytes);
-            f.close();
-            QFile::remove(destPath);
-            QFile::rename(tmpDest, destPath);
+        if (writePrivateFileAtomically(destPath, bytes)) {
             resolveOrConvertAsync(attachmentGuid, destPath);
         }
         pumpAttachmentDownloadQueue();
@@ -10836,15 +11271,221 @@ bool Backend::isDecodableImageFile(const QString &path) {
     return isDecodableImageData(f.readAll());
 }
 
+bool Backend::isPublicLinkPreviewAddress(const QHostAddress &raw) {
+    if (raw.isNull()) return false;
+    const QHostAddress addr = unmapIPv4(raw);
+    if (addr.isLoopback() || addr.isLinkLocal() || addr.isMulticast() || addr.isBroadcast()) {
+        return false;
+    }
+    if (addr.protocol() == QAbstractSocket::IPv4Protocol) {
+        static const QList<QPair<QHostAddress, int>> kBlockedV4 = {
+            QHostAddress::parseSubnet(QStringLiteral("0.0.0.0/8")),
+            QHostAddress::parseSubnet(QStringLiteral("10.0.0.0/8")),
+            QHostAddress::parseSubnet(QStringLiteral("100.64.0.0/10")),
+            QHostAddress::parseSubnet(QStringLiteral("127.0.0.0/8")),
+            QHostAddress::parseSubnet(QStringLiteral("169.254.0.0/16")),
+            QHostAddress::parseSubnet(QStringLiteral("172.16.0.0/12")),
+            QHostAddress::parseSubnet(QStringLiteral("192.0.0.0/24")),
+            QHostAddress::parseSubnet(QStringLiteral("192.168.0.0/16")),
+            QHostAddress::parseSubnet(QStringLiteral("198.18.0.0/15")),
+            QHostAddress::parseSubnet(QStringLiteral("224.0.0.0/4")),
+            QHostAddress::parseSubnet(QStringLiteral("240.0.0.0/4")),
+        };
+        for (const auto &subnet : kBlockedV4) {
+            if (addr.isInSubnet(subnet)) return false;
+        }
+        return true;
+    }
+    if (addr.protocol() == QAbstractSocket::IPv6Protocol) {
+        static const QList<QPair<QHostAddress, int>> kBlockedV6 = {
+            QHostAddress::parseSubnet(QStringLiteral("::/128")),
+            QHostAddress::parseSubnet(QStringLiteral("::1/128")),
+            QHostAddress::parseSubnet(QStringLiteral("fc00::/7")),
+            QHostAddress::parseSubnet(QStringLiteral("fe80::/10")),
+            QHostAddress::parseSubnet(QStringLiteral("ff00::/8")),
+        };
+        for (const auto &subnet : kBlockedV6) {
+            if (addr.isInSubnet(subnet)) return false;
+        }
+        return true;
+    }
+    return false;
+}
+
+static QString cleanUrlHost(const QUrl &url) {
+    QString host = url.host().trimmed().toLower();
+    if (host.startsWith(QLatin1Char('[')) && host.endsWith(QLatin1Char(']'))) {
+        host = host.mid(1, host.size() - 2);
+    }
+    return host;
+}
+
+bool Backend::isSafeLinkPreviewUrl(const QUrl &url, bool allowLocalhostForTest) {
+    if (!url.isValid() || url.isEmpty()) return false;
+    const QString scheme = url.scheme().trimmed().toLower();
+    if (scheme != QStringLiteral("https") && scheme != QStringLiteral("http")) {
+        return false;
+    }
+    const QString host = cleanUrlHost(url);
+    if (host.isEmpty()) return false;
+    if (allowLocalhostForTest &&
+        (host == QStringLiteral("127.0.0.1") || host == QStringLiteral("localhost") || host == QStringLiteral("::1"))) {
+        return true;
+    }
+    if (host == QStringLiteral("localhost") ||
+        host.endsWith(QStringLiteral(".localhost")) ||
+        host.endsWith(QStringLiteral(".local")) ||
+        host.endsWith(QStringLiteral(".ts.net")) ||
+        host.endsWith(QStringLiteral(".internal")) ||
+        host.endsWith(QStringLiteral(".home.arpa"))) {
+        return false;
+    }
+    QHostAddress ip;
+    if (ip.setAddress(host)) {
+        return isPublicLinkPreviewAddress(ip);
+    }
+    return true;
+}
+
+static void fetchSafeLinkPreviewResource(
+    QNetworkAccessManager &nam,
+    const QUrl &url,
+    qint64 maxBytes,
+    bool allowLocalhostForTest,
+    const QString &userAgent,
+    QObject *ctx,
+    std::function<void(bool ok, const QByteArray &body)> onDone) {
+
+    if (!Backend::isSafeLinkPreviewUrl(url, allowLocalhostForTest)) {
+        onDone(false, QByteArray());
+        return;
+    }
+
+    QNetworkAccessManager *namPtr = &nam;
+    auto issueGet = [namPtr, url, maxBytes, allowLocalhostForTest, userAgent, ctx, onDone]() {
+        QNetworkRequest req(url);
+        if (!userAgent.isEmpty()) {
+            req.setHeader(QNetworkRequest::UserAgentHeader, userAgent);
+        }
+        req.setTransferTimeout(8000);
+        req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::UserVerifiedRedirectPolicy);
+        if (url.scheme().compare(QStringLiteral("https"), Qt::CaseInsensitive) == 0) {
+            QSslConfiguration ssl = QSslConfiguration::defaultConfiguration();
+            ssl.setPeerVerifyMode(QSslSocket::VerifyPeer);
+            req.setSslConfiguration(ssl);
+        }
+
+        QNetworkReply *reply = namPtr->get(req);
+        reply->setReadBufferSize(maxBytes + 4096);
+        auto bodyBuf = std::make_shared<QByteArray>();
+        auto sizeExceeded = std::make_shared<bool>(false);
+        auto redirectRejected = std::make_shared<bool>(false);
+
+        QObject::connect(reply, &QNetworkReply::redirected, ctx,
+                         [reply, allowLocalhostForTest, ctx, redirectRejected](const QUrl &target) {
+            const bool isDowngrade = (reply->url().scheme().compare(QStringLiteral("https"), Qt::CaseInsensitive) == 0 &&
+                                      target.scheme().compare(QStringLiteral("https"), Qt::CaseInsensitive) != 0);
+            if (isDowngrade || !Backend::isSafeLinkPreviewUrl(target, allowLocalhostForTest)) {
+                *redirectRejected = true;
+                reply->abort();
+                return;
+            }
+            const QString targetHost = cleanUrlHost(target);
+            QHostAddress ip;
+            if (ip.setAddress(targetHost) ||
+                (allowLocalhostForTest && targetHost == QStringLiteral("localhost"))) {
+                emit reply->redirectAllowed();
+                return;
+            }
+            QPointer<QNetworkReply> safeReply(reply);
+            QHostInfo::lookupHost(targetHost, ctx, [safeReply, redirectRejected](const QHostInfo &info) {
+                if (!safeReply) return;
+                if (info.error() != QHostInfo::NoError || info.addresses().isEmpty()) {
+                    *redirectRejected = true;
+                    safeReply->abort();
+                    return;
+                }
+                for (const QHostAddress &addr : info.addresses()) {
+                    if (!Backend::isPublicLinkPreviewAddress(addr)) {
+                        *redirectRejected = true;
+                        safeReply->abort();
+                        return;
+                    }
+                }
+                emit safeReply->redirectAllowed();
+            });
+        });
+
+        QObject::connect(reply, &QNetworkReply::readyRead, ctx, [reply, bodyBuf, sizeExceeded, maxBytes]() {
+            if (*sizeExceeded) return;
+            const QByteArray chunk = reply->read(maxBytes - bodyBuf->size() + 1);
+            if (chunk.isEmpty()) return;
+            if (bodyBuf->size() + chunk.size() > maxBytes) {
+                *sizeExceeded = true;
+                bodyBuf->clear();
+                reply->abort();
+                return;
+            }
+            bodyBuf->append(chunk);
+        });
+
+        QObject::connect(reply, &QNetworkReply::finished, ctx,
+                         [reply, bodyBuf, sizeExceeded, redirectRejected, maxBytes, allowLocalhostForTest, onDone]() {
+            if (!*sizeExceeded && !*redirectRejected && reply->error() == QNetworkReply::NoError && reply->bytesAvailable() > 0) {
+                const QByteArray tail = reply->read(maxBytes - bodyBuf->size() + 1);
+                if (bodyBuf->size() + tail.size() > maxBytes) {
+                    *sizeExceeded = true;
+                    bodyBuf->clear();
+                } else {
+                    bodyBuf->append(tail);
+                }
+            }
+            const bool ok = !*sizeExceeded && !*redirectRejected &&
+                            Backend::isSafeLinkPreviewUrl(reply->url(), allowLocalhostForTest) &&
+                            reply->error() == QNetworkReply::NoError;
+            reply->deleteLater();
+            onDone(ok, ok ? *bodyBuf : QByteArray());
+        });
+    };
+
+    const QString host = cleanUrlHost(url);
+    QHostAddress ip;
+    if (ip.setAddress(host) || (allowLocalhostForTest && host == QStringLiteral("localhost"))) {
+        issueGet();
+        return;
+    }
+    QPointer<QObject> safeCtx(ctx);
+    QHostInfo::lookupHost(host, ctx, [safeCtx, issueGet, onDone](const QHostInfo &info) {
+        if (!safeCtx) return;
+        if (info.error() != QHostInfo::NoError || info.addresses().isEmpty()) {
+            onDone(false, QByteArray());
+            return;
+        }
+        for (const QHostAddress &addr : info.addresses()) {
+            if (!Backend::isPublicLinkPreviewAddress(addr)) {
+                onDone(false, QByteArray());
+                return;
+            }
+        }
+        issueGet();
+    });
+}
+
 void Backend::fetchLinkPreview(const QString &msgGuid, const QString &url) {
     if (url.isEmpty()) return;
 
     const QString previewDir = effectiveHomePath() + QStringLiteral("/.cache/imsg/previews");
     QDir().mkpath(previewDir);
+#ifndef Q_OS_WIN
+    ::chmod(QFile::encodeName(previewDir).constData(), 0700);
+#endif
 
     const QString urlHash = QString::fromUtf8(QCryptographicHash::hash(url.toUtf8(), QCryptographicHash::Sha1).toHex());
     const QString jsonPath = previewDir + QLatin1Char('/') + urlHash + QStringLiteral(".json");
     const QString thumbPath = previewDir + QLatin1Char('/') + urlHash + QStringLiteral("_thumb.jpg");
+    if (!isPathWithinDir(jsonPath, previewDir) || !isPathWithinDir(thumbPath, previewDir)) {
+        return;
+    }
 
     auto applyPreview = [this, msgGuid, url](const QVariantMap &previewData) {
         m_linkPreviewCache.insert(url, previewData);
@@ -10859,13 +11500,13 @@ void Backend::fetchLinkPreview(const QString &msgGuid, const QString &url) {
         emit linkPreviewUpdated(msgGuid, previewData);
     };
 
-    if (QFileInfo::exists(jsonPath)) {
+    if (QFileInfo::exists(jsonPath) && !QFileInfo(jsonPath).isSymLink()) {
         QFile jf(jsonPath);
         if (jf.open(QIODevice::ReadOnly)) {
             QJsonObject obj = QJsonDocument::fromJson(jf.readAll()).object();
             jf.close();
             QVariantMap previewData = obj.toVariantMap();
-            if (isDecodableImageFile(thumbPath)) {
+            if (!QFileInfo(thumbPath).isSymLink() && isDecodableImageFile(thumbPath)) {
                 previewData.insert(QStringLiteral("thumbnail"), QUrl::fromLocalFile(thumbPath).toString());
             }
             applyPreview(previewData);
@@ -10877,148 +11518,119 @@ void Backend::fetchLinkPreview(const QString &msgGuid, const QString &url) {
     m_attemptedLinkPreviews.insert(url);
 
     const QUrl parsedUrl(url);
+    if (!isSafeLinkPreviewUrl(parsedUrl, m_allowLocalhostLinkPreviewForTest)) {
+        return;
+    }
     const QString host = parsedUrl.host().toLower();
     const bool isYt = isYouTubeUrl(url);
+    const bool allowLocal = m_allowLocalhostLinkPreviewForTest;
+    constexpr qint64 kMaxPreviewHtmlBytes = 512LL * 1024LL;
+    constexpr qint64 kMaxPreviewJsonBytes = 256LL * 1024LL;
+    constexpr qint64 kMaxPreviewImageBytes = 5LL * 1024LL * 1024LL;
 
     if (isYt) {
-        const QString oembedUrl = QStringLiteral("https://www.youtube.com/oembed?url=%1&format=json").arg(QString::fromUtf8(QUrl::toPercentEncoding(url)));
-        QNetworkRequest req((QUrl(oembedUrl)));
-        req.setTransferTimeout(8000);
-        QNetworkReply *reply = m_mediaNam.get(req);
-        connect(reply, &QNetworkReply::finished, this, [this, reply, msgGuid, url, host, jsonPath, thumbPath, applyPreview]() {
-            reply->deleteLater();
-            if (reply->error() != QNetworkReply::NoError) return;
-            const QJsonObject oembed = QJsonDocument::fromJson(reply->readAll()).object();
-            const QString title = oembed.value(QStringLiteral("title")).toString();
-            const QString author = oembed.value(QStringLiteral("author_name")).toString();
-            const QString remoteThumb = oembed.value(QStringLiteral("thumbnail_url")).toString();
+        QUrl oembedUrl(QStringLiteral("https://www.youtube.com/oembed"));
+        QUrlQuery oq;
+        oq.addQueryItem(QStringLiteral("url"), url);
+        oq.addQueryItem(QStringLiteral("format"), QStringLiteral("json"));
+        oembedUrl.setQuery(oq);
+        fetchSafeLinkPreviewResource(
+            m_mediaNam, oembedUrl, kMaxPreviewJsonBytes, allowLocal, QString(), this,
+            [this, url, host, jsonPath, thumbPath, allowLocal, applyPreview, kMaxPreviewImageBytes](bool ok, const QByteArray &bytes) {
+                if (!ok) return;
+                const QJsonObject oembed = QJsonDocument::fromJson(bytes).object();
+                const QString title = oembed.value(QStringLiteral("title")).toString();
+                const QString author = oembed.value(QStringLiteral("author_name")).toString();
+                const QString remoteThumb = oembed.value(QStringLiteral("thumbnail_url")).toString().trimmed();
 
-            QJsonObject cacheObj;
-            cacheObj.insert(QStringLiteral("url"), url);
-            cacheObj.insert(QStringLiteral("title"), title);
-            cacheObj.insert(QStringLiteral("description"), author);
-            cacheObj.insert(QStringLiteral("domain"), host.isEmpty() ? QStringLiteral("youtube.com") : host);
-            cacheObj.insert(QStringLiteral("isYouTube"), true);
+                QJsonObject cacheObj;
+                cacheObj.insert(QStringLiteral("url"), url);
+                cacheObj.insert(QStringLiteral("title"), title);
+                cacheObj.insert(QStringLiteral("description"), author);
+                cacheObj.insert(QStringLiteral("domain"), host.isEmpty() ? QStringLiteral("youtube.com") : host);
+                cacheObj.insert(QStringLiteral("isYouTube"), true);
 
-            QVariantMap previewData = cacheObj.toVariantMap();
-
-            if (!remoteThumb.isEmpty()) {
-                QNetworkRequest thumbReq((QUrl(remoteThumb)));
-                thumbReq.setTransferTimeout(8000);
-                QNetworkReply *thumbReply = m_mediaNam.get(thumbReq);
-                connect(thumbReply, &QNetworkReply::finished, this, [this, thumbReply, jsonPath, thumbPath, cacheObj, previewData, applyPreview]() mutable {
-                    thumbReply->deleteLater();
-                    if (thumbReply->error() == QNetworkReply::NoError) {
-                        const QByteArray tb = thumbReply->readAll();
-                        if (isDecodableImageData(tb)) {
-                            QFile tf(thumbPath);
-                            if (tf.open(QIODevice::WriteOnly)) {
-                                tf.write(tb);
-                                tf.close();
+                QVariantMap previewData = cacheObj.toVariantMap();
+                const QUrl thumbUrl(remoteThumb);
+                if (!remoteThumb.isEmpty() && isSafeLinkPreviewUrl(thumbUrl, allowLocal)) {
+                    fetchSafeLinkPreviewResource(
+                        m_mediaNam, thumbUrl, kMaxPreviewImageBytes, allowLocal, QString(), this,
+                        [jsonPath, thumbPath, cacheObj, previewData, applyPreview](bool imgOk, const QByteArray &tb) mutable {
+                            if (imgOk && isDecodableImageData(tb) && writePrivateFileAtomically(thumbPath, tb)) {
                                 previewData.insert(QStringLiteral("thumbnail"), QUrl::fromLocalFile(thumbPath).toString());
                             }
-                        }
-                    }
-                    QFile jf(jsonPath);
-                    if (jf.open(QIODevice::WriteOnly)) {
-                        jf.write(QJsonDocument(cacheObj).toJson(QJsonDocument::Compact));
-                        jf.close();
-                    }
+                            writePrivateFileAtomically(jsonPath, QJsonDocument(cacheObj).toJson(QJsonDocument::Compact));
+                            applyPreview(previewData);
+                        });
+                } else {
+                    writePrivateFileAtomically(jsonPath, QJsonDocument(cacheObj).toJson(QJsonDocument::Compact));
                     applyPreview(previewData);
-                });
-            } else {
-                QFile jf(jsonPath);
-                if (jf.open(QIODevice::WriteOnly)) {
-                    jf.write(QJsonDocument(cacheObj).toJson(QJsonDocument::Compact));
-                    jf.close();
                 }
-                applyPreview(previewData);
-            }
-        });
+            });
     } else {
-        QNetworkRequest req(parsedUrl);
-        req.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("Mozilla/5.0 (compatible; bluepill/1.1.0; +https://github.com/nertwork/bluepill)"));
-        req.setTransferTimeout(8000);
-        QNetworkReply *reply = m_mediaNam.get(req);
-        connect(reply, &QNetworkReply::finished, this, [this, reply, msgGuid, url, host, jsonPath, thumbPath, applyPreview]() {
-            reply->deleteLater();
-            if (reply->error() != QNetworkReply::NoError) return;
-            const QString html = QString::fromUtf8(reply->read(262144));
+        const QString ua = QStringLiteral("Mozilla/5.0 (compatible; bluepill/1.1.0; +https://github.com/nertwork/bluepill)");
+        fetchSafeLinkPreviewResource(
+            m_mediaNam, parsedUrl, kMaxPreviewHtmlBytes, allowLocal, ua, this,
+            [this, parsedUrl, url, host, jsonPath, thumbPath, allowLocal, applyPreview, kMaxPreviewImageBytes](bool ok, const QByteArray &bytes) {
+                if (!ok || bytes.isEmpty()) return;
+                const QString html = QString::fromUtf8(bytes);
 
-            auto extractMeta = [&html](const QString &property) -> QString {
-                QRegularExpression re(QStringLiteral(R"(<meta\s+[^>]*(?:property|name)=["']%1["'][^>]*content=["']([^"']*)["'])").arg(QRegularExpression::escape(property)), QRegularExpression::CaseInsensitiveOption);
-                auto m = re.match(html);
-                if (m.hasMatch()) return m.captured(1).trimmed();
-                QRegularExpression re2(QStringLiteral(R"(<meta\s+[^>]*content=["']([^"']*)["'][^>]*(?:property|name)=["']%1["'])").arg(QRegularExpression::escape(property)), QRegularExpression::CaseInsensitiveOption);
-                auto m2 = re2.match(html);
-                if (m2.hasMatch()) return m2.captured(1).trimmed();
-                return QString();
-            };
+                auto extractMeta = [&html](const QString &property) -> QString {
+                    QRegularExpression re(QStringLiteral(R"(<meta\s+[^>]*(?:property|name)=["']%1["'][^>]*content=["']([^"']*)["'])").arg(QRegularExpression::escape(property)), QRegularExpression::CaseInsensitiveOption);
+                    auto m = re.match(html);
+                    if (m.hasMatch()) return m.captured(1).trimmed();
+                    QRegularExpression re2(QStringLiteral(R"(<meta\s+[^>]*content=["']([^"']*)["'][^>]*(?:property|name)=["']%1["'])").arg(QRegularExpression::escape(property)), QRegularExpression::CaseInsensitiveOption);
+                    auto m2 = re2.match(html);
+                    if (m2.hasMatch()) return m2.captured(1).trimmed();
+                    return QString();
+                };
 
-            QString title = extractMeta(QStringLiteral("og:title"));
-            if (title.isEmpty()) title = extractMeta(QStringLiteral("twitter:title"));
-            if (title.isEmpty()) {
-                QRegularExpression titleTag(QStringLiteral(R"(<title[^>]*>([^<]*)</title>)"), QRegularExpression::CaseInsensitiveOption);
-                auto tm = titleTag.match(html);
-                if (tm.hasMatch()) title = tm.captured(1).trimmed();
-            }
+                QString title = extractMeta(QStringLiteral("og:title"));
+                if (title.isEmpty()) title = extractMeta(QStringLiteral("twitter:title"));
+                if (title.isEmpty()) {
+                    QRegularExpression titleTag(QStringLiteral(R"(<title[^>]*>([^<]*)</title>)"), QRegularExpression::CaseInsensitiveOption);
+                    auto tm = titleTag.match(html);
+                    if (tm.hasMatch()) title = tm.captured(1).trimmed();
+                }
 
-            QString desc = extractMeta(QStringLiteral("og:description"));
-            if (desc.isEmpty()) desc = extractMeta(QStringLiteral("description"));
-            if (desc.isEmpty()) desc = extractMeta(QStringLiteral("twitter:description"));
+                QString desc = extractMeta(QStringLiteral("og:description"));
+                if (desc.isEmpty()) desc = extractMeta(QStringLiteral("description"));
+                if (desc.isEmpty()) desc = extractMeta(QStringLiteral("twitter:description"));
 
-            QString siteName = extractMeta(QStringLiteral("og:site_name"));
-            if (siteName.isEmpty()) siteName = host;
+                QString siteName = extractMeta(QStringLiteral("og:site_name"));
+                if (siteName.isEmpty()) siteName = host;
 
-            QString ogImage = extractMeta(QStringLiteral("og:image"));
-            if (ogImage.isEmpty()) ogImage = extractMeta(QStringLiteral("twitter:image"));
+                QString ogImage = extractMeta(QStringLiteral("og:image"));
+                if (ogImage.isEmpty()) ogImage = extractMeta(QStringLiteral("twitter:image"));
 
-            if (title.isEmpty() && desc.isEmpty()) return;
+                if (title.isEmpty() && desc.isEmpty()) return;
 
-            QJsonObject cacheObj;
-            cacheObj.insert(QStringLiteral("url"), url);
-            cacheObj.insert(QStringLiteral("title"), title);
-            cacheObj.insert(QStringLiteral("description"), desc);
-            cacheObj.insert(QStringLiteral("domain"), siteName);
-            cacheObj.insert(QStringLiteral("isYouTube"), false);
+                QJsonObject cacheObj;
+                cacheObj.insert(QStringLiteral("url"), url);
+                cacheObj.insert(QStringLiteral("title"), title);
+                cacheObj.insert(QStringLiteral("description"), desc);
+                cacheObj.insert(QStringLiteral("domain"), siteName);
+                cacheObj.insert(QStringLiteral("isYouTube"), false);
 
-            QVariantMap previewData = cacheObj.toVariantMap();
+                QVariantMap previewData = cacheObj.toVariantMap();
 
-            if (!ogImage.isEmpty()) {
                 QUrl imgUrl(ogImage);
-                if (imgUrl.isRelative()) imgUrl = QUrl(url).resolved(imgUrl);
-                QNetworkRequest imgReq(imgUrl);
-                imgReq.setTransferTimeout(8000);
-                QNetworkReply *imgReply = m_mediaNam.get(imgReq);
-                connect(imgReply, &QNetworkReply::finished, this, [this, imgReply, jsonPath, thumbPath, cacheObj, previewData, applyPreview]() mutable {
-                    imgReply->deleteLater();
-                    if (imgReply->error() == QNetworkReply::NoError) {
-                        const QByteArray tb = imgReply->readAll();
-                        if (isDecodableImageData(tb)) {
-                            QFile tf(thumbPath);
-                            if (tf.open(QIODevice::WriteOnly)) {
-                                tf.write(tb);
-                                tf.close();
+                if (imgUrl.isRelative()) imgUrl = parsedUrl.resolved(imgUrl);
+                if (!ogImage.isEmpty() && isSafeLinkPreviewUrl(imgUrl, allowLocal)) {
+                    fetchSafeLinkPreviewResource(
+                        m_mediaNam, imgUrl, kMaxPreviewImageBytes, allowLocal, QString(), this,
+                        [jsonPath, thumbPath, cacheObj, previewData, applyPreview](bool imgOk, const QByteArray &tb) mutable {
+                            if (imgOk && isDecodableImageData(tb) && writePrivateFileAtomically(thumbPath, tb)) {
                                 previewData.insert(QStringLiteral("thumbnail"), QUrl::fromLocalFile(thumbPath).toString());
                             }
-                        }
-                    }
-                    QFile jf(jsonPath);
-                    if (jf.open(QIODevice::WriteOnly)) {
-                        jf.write(QJsonDocument(cacheObj).toJson(QJsonDocument::Compact));
-                        jf.close();
-                    }
+                            writePrivateFileAtomically(jsonPath, QJsonDocument(cacheObj).toJson(QJsonDocument::Compact));
+                            applyPreview(previewData);
+                        });
+                } else {
+                    writePrivateFileAtomically(jsonPath, QJsonDocument(cacheObj).toJson(QJsonDocument::Compact));
                     applyPreview(previewData);
-                });
-            } else {
-                QFile jf(jsonPath);
-                if (jf.open(QIODevice::WriteOnly)) {
-                    jf.write(QJsonDocument(cacheObj).toJson(QJsonDocument::Compact));
-                    jf.close();
                 }
-                applyPreview(previewData);
-            }
-        });
+            });
     }
 }
 
@@ -12038,7 +12650,7 @@ void Backend::unsendMessage(const QString &messageGuid, const QString &chatGuid)
             QString why = root.value(QStringLiteral("message")).toString().trimmed();
             if (why.isEmpty()) why = (reply->error() == QNetworkReply::NoError && !jsonOk)
                                          ? QStringLiteral("unexpected reply from the server")
-                                         : reply->errorString();
+                                         : sanitizeNetworkErrorString(reply->errorString(), m_password);
             emit toastMessage(QStringLiteral("⚠ Couldn't unsend: %1").arg(why));
             return;
         }
@@ -12219,7 +12831,7 @@ void Backend::sendEditRequest(const QString &msgGuid, const QString &text) {
             why = root.value(QStringLiteral("message")).toString().trimmed();
             if (why.isEmpty()) why = (reply->error() == QNetworkReply::NoError && !jsonOk)
                                          ? QStringLiteral("unexpected reply from the server")
-                                         : reply->errorString();
+                                         : sanitizeNetworkErrorString(reply->errorString(), m_password);
         }
         if (track.hasQueued) {
             track.hasQueued = false;
@@ -12762,18 +13374,41 @@ QString Backend::pasteClipboardImageToTempFile() {
         }
     }
 
+    auto ensurePasteDir = [this]() -> QString {
+        if (!m_pasteTempDir || !m_pasteTempDir->isValid()) {
+            m_pasteTempDir = std::make_unique<QTemporaryDir>(QDir::tempPath() + QStringLiteral("/bluepill-paste-XXXXXX"));
+            if (!m_pasteTempDir->isValid()) {
+                m_pasteTempDir.reset();
+                return QString();
+            }
+#ifndef Q_OS_WIN
+            ::chmod(QFile::encodeName(m_pasteTempDir->path()).constData(), 0700);
+#endif
+        }
+        return m_pasteTempDir->path();
+    };
+
     // Priority 4: External bitmap image in clipboard (e.g. screenshot tool / browser Copy Image)
     if (mime && mime->hasImage()) {
         const QImage img = cb->image();
         if (!img.isNull()) {
-            const QString outPath = QDir::tempPath() + QStringLiteral("/bluepill-paste-%1.png").arg(QDateTime::currentMSecsSinceEpoch());
-            QImageWriter writer(outPath, QByteArrayLiteral("png"));
-            writer.setCompression(1);
-            if (writer.write(img)) {
+            const QString pasteDir = ensurePasteDir();
+            if (!pasteDir.isEmpty()) {
+                QTemporaryFile tmpFile(pasteDir + QStringLiteral("/paste-XXXXXX.png"));
+                tmpFile.setAutoRemove(false);
+                if (tmpFile.open()) {
 #ifndef Q_OS_WIN
-                QFile::setPermissions(outPath, QFileDevice::ReadOwner | QFileDevice::WriteOwner);
+                    tmpFile.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner);
 #endif
-                return outPath;
+                    QImageWriter writer(&tmpFile, QByteArrayLiteral("png"));
+                    writer.setCompression(1);
+                    if (writer.write(img) && tmpFile.flush()) {
+                        const QString outPath = tmpFile.fileName();
+                        tmpFile.close();
+                        return outPath;
+                    }
+                    tmpFile.remove();
+                }
             }
         }
     }
@@ -12806,15 +13441,19 @@ QString Backend::pasteClipboardImageToTempFile() {
                     if (pasteProc.waitForFinished(450)) {
                         const QByteArray rawBytes = pasteProc.readAllStandardOutput();
                         if (rawBytes.size() >= 64) {
-                            const QString outPath = QDir::tempPath() + QStringLiteral("/bluepill-paste-%1%2")
-                                                                           .arg(QDateTime::currentMSecsSinceEpoch())
-                                                                           .arg(ext);
-                            QFile outFile(outPath);
-                            if (outFile.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-                                outFile.write(rawBytes);
-                                outFile.close();
-                                QFile::setPermissions(outPath, QFileDevice::ReadOwner | QFileDevice::WriteOwner);
-                                return outPath;
+                            const QString pasteDir = ensurePasteDir();
+                            if (!pasteDir.isEmpty()) {
+                                QTemporaryFile tmpFile(pasteDir + QStringLiteral("/paste-XXXXXX") + ext);
+                                tmpFile.setAutoRemove(false);
+                                if (tmpFile.open()) {
+                                    tmpFile.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner);
+                                    if (tmpFile.write(rawBytes) == rawBytes.size() && tmpFile.flush()) {
+                                        const QString outPath = tmpFile.fileName();
+                                        tmpFile.close();
+                                        return outPath;
+                                    }
+                                    tmpFile.remove();
+                                }
                             }
                         }
                     }
@@ -13003,6 +13642,7 @@ bool Backend::sendAttachmentInternal(const QString &chatGuid, const QString &fil
     filePart.setBodyDevice(file);
     multiPart->append(filePart);
     QNetworkRequest req(buildApiUrl(QStringLiteral("/api/v1/message/attachment")));
+    req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::ManualRedirectPolicy);
     req.setPriority(QNetworkRequest::HighPriority);
     req.setTransferTimeout(45000);
     const QString trimmedCaption = caption.trimmed();
@@ -13233,13 +13873,23 @@ bool Backend::sendAttachmentInternal(const QString &chatGuid, const QString &fil
                     if (isAud && !absLocalPath.contains(QStringLiteral("/.cache/imsg/attachments/"))) {
                         const QString cacheDir = effectiveHomePath() + QStringLiteral("/.cache/imsg/attachments");
                         QDir().mkpath(cacheDir);
-                        QString safeName = QFileInfo(absLocalPath).fileName();
-                        safeName.replace(QRegularExpression(QStringLiteral("[^a-zA-Z0-9._-]")), QStringLiteral("_"));
-                        const QString persistentTarget = cacheDir + QLatin1Char('/') + ag.left(16) + QLatin1Char('_') + safeName;
-                        if (QFile::exists(persistentTarget) || QFile::copy(absLocalPath, persistentTarget)) {
-                            cachePathForGuid = persistentTarget;
-                            if (persistentTarget != absLocalPath) {
-                                copiedVoiceMemoToPersistentCache = true;
+                        const QString safeGuid = sanitizeCacheComponent(ag, 16);
+                        const QString safeName = sanitizeCacheComponent(QFileInfo(absLocalPath).fileName(), 120);
+                        const QString persistentTarget = cacheDir + QLatin1Char('/') + safeGuid + QLatin1Char('_') + safeName;
+                        if (isPathWithinDir(persistentTarget, cacheDir)) {
+                            bool cachedOk = QFileInfo::exists(persistentTarget) && !QFileInfo(persistentTarget).isSymLink();
+                            if (!cachedOk) {
+                                QFile srcFile(absLocalPath);
+                                if (srcFile.open(QIODevice::ReadOnly)) {
+                                    cachedOk = writePrivateFileAtomically(persistentTarget, srcFile.readAll());
+                                    srcFile.close();
+                                }
+                            }
+                            if (cachedOk) {
+                                cachePathForGuid = persistentTarget;
+                                if (persistentTarget != absLocalPath) {
+                                    copiedVoiceMemoToPersistentCache = true;
+                                }
                             }
                         }
                     }
@@ -13893,7 +14543,7 @@ void Backend::createGroupChat(const QStringList &addresses, const QString &messa
             const QJsonObject errObj = QJsonDocument::fromJson(raw).object();
             detail = errObj.value(QStringLiteral("message")).toString().trimmed();
             if (detail.isEmpty()) detail = errObj.value(QStringLiteral("error")).toString().trimmed();
-            if (detail.isEmpty()) detail = reply->errorString();
+            if (detail.isEmpty()) detail = sanitizeNetworkErrorString(reply->errorString(), m_password);
             emit toastMessage(QStringLiteral("⚠ Failed to create group chat: ") + detail);
             return;
         }
@@ -14001,6 +14651,17 @@ bool Backend::eventFilter(QObject *watched, QEvent *event) {
 void Backend::openUrl(const QString &url) {
     const QString normalized = normalizeExtractedHrefUrl(url);
     if (normalized.isEmpty()) return;
+    const QUrl parsed(normalized);
+    const QString scheme = parsed.scheme().trimmed().toLower();
+    if (!parsed.isValid() ||
+        (scheme != QStringLiteral("http") &&
+         scheme != QStringLiteral("https") &&
+         scheme != QStringLiteral("mailto"))) {
+        return;
+    }
+    if ((scheme == QStringLiteral("http") || scheme == QStringLiteral("https")) && parsed.host().isEmpty()) {
+        return;
+    }
 
     const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
     if (normalized == m_lastOpenedUrl && (nowMs - m_lastOpenedUrlTimeMs) < 500) {
@@ -14009,7 +14670,7 @@ void Backend::openUrl(const QString &url) {
     m_lastOpenedUrl = normalized;
     m_lastOpenedUrlTimeMs = nowMs;
 
-    const bool opened = QDesktopServices::openUrl(QUrl(normalized));
+    const bool opened = QDesktopServices::openUrl(parsed);
 #ifdef Q_OS_LINUX
     if (!opened &&
         QGuiApplication::platformName() != QStringLiteral("offscreen") &&
@@ -14021,6 +14682,28 @@ void Backend::openUrl(const QString &url) {
 #endif
 }
 
+bool Backend::isBlockedExecutableAttachment(const QString &filePathOrName) {
+    QString name = QFileInfo(filePathOrName.trimmed()).fileName().toLower();
+    while (name.endsWith(QLatin1Char('.')) || name.endsWith(QLatin1Char(' '))) {
+        name.chop(1);
+    }
+    if (name.isEmpty()) return false;
+    static const char *const kBlockedExts[] = {
+        ".exe", ".bat", ".cmd", ".com", ".scr", ".pif", ".vbs", ".vbe",
+        ".js", ".jse", ".wsf", ".wsh", ".ps1", ".psm1", ".psd1",
+        ".msi", ".msp", ".msix", ".lnk", ".url", ".desktop",
+        ".sh", ".bash", ".zsh", ".csh", ".ksh", ".command",
+        ".app", ".appimage", ".run", ".bin", ".jar", ".hta",
+        ".cpl", ".reg", ".scf", ".inf", ".dmg", ".pkg", ".deb", ".rpm"
+    };
+    for (const char *ext : kBlockedExts) {
+        if (name.endsWith(QLatin1String(ext))) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void Backend::openAttachment(const QString &guid, const QString &transferName) {
     const QString filePath = lookupCachedAttachmentPath(m_attachmentPaths, guid);
     if (!filePath.isEmpty() && QFileInfo::exists(filePath)) {
@@ -14030,6 +14713,14 @@ void Backend::openAttachment(const QString &guid, const QString &transferName) {
             lower.endsWith(QStringLiteral(".png")) || lower.endsWith(QStringLiteral(".gif")) ||
             lower.endsWith(QStringLiteral(".webp")) || lower.endsWith(QStringLiteral(".bmp"))) {
             emit attachmentReady(guid, QUrl::fromLocalFile(filePath).toString());
+            return;
+        }
+        if (isBlockedExecutableAttachment(filePath) || isBlockedExecutableAttachment(transferName)) {
+            const QString displayName = QFileInfo(filePath).fileName();
+            emit toastMessage(QStringLiteral("⚠ Blocked direct launch of executable attachment %1; opening folder").arg(displayName));
+            if (QGuiApplication::platformName() != QStringLiteral("offscreen")) {
+                QDesktopServices::openUrl(QUrl::fromLocalFile(QFileInfo(filePath).absolutePath()));
+            }
             return;
         }
         QDesktopServices::openUrl(QUrl::fromLocalFile(filePath));
@@ -14939,7 +15630,7 @@ int Backend::runCliStatus(bool asJson) {
 
     if (reply->error() != QNetworkReply::NoError) {
         QJsonObject err{{QStringLiteral("status"), QStringLiteral("error")},
-                        {QStringLiteral("message"), reply->errorString()}};
+                        {QStringLiteral("message"), sanitizeNetworkErrorString(reply->errorString(), m_password)}};
         std::cout << QJsonDocument(err).toJson(QJsonDocument::Compact).toStdString() << "\n";
         reply->deleteLater();
         return 1;
@@ -14993,7 +15684,8 @@ int Backend::runCliRecent(int limit, bool asJson) {
     loop.exec();
 
     if (reply->error() != QNetworkReply::NoError) {
-        std::cerr << "{\"error\":\"" << reply->errorString().toStdString() << "\"}\n";
+        const QJsonObject errObj{{QStringLiteral("error"), sanitizeNetworkErrorString(reply->errorString(), m_password)}};
+        std::cerr << QJsonDocument(errObj).toJson(QJsonDocument::Compact).toStdString() << "\n";
         reply->deleteLater();
         return 1;
     }
@@ -15590,7 +16282,8 @@ int Backend::wavDurationSeconds(const QString &filePath) {
         }
     }
     if (byteRate == 0 || dataSize <= 0) return 0;
-    return qMax(1, int(qRound(double(dataSize) / double(byteRate))));
+    const double rawSeconds = double(dataSize) / double(byteRate);
+    return qBound(1, int(qRound(qMin(rawSeconds, 86400.0))), 86400);
 }
 
 QVariantList Backend::computeAudioFileWaveformBars(const QString &filePath, const QString &seed, int count) {
@@ -15917,10 +16610,14 @@ bool Backend::startLocalAudioProcess(const QString &localFile, quint64 playbackG
     proc->setProcessEnvironment(env);
     m_audioProcess = proc;
     connect(proc, &QProcess::errorOccurred, this,
-            [this, proc, playbackGen](QProcess::ProcessError) {
+            [this, proc, playbackGen](QProcess::ProcessError err) {
+                if (proc->state() != QProcess::NotRunning && err != QProcess::FailedToStart) {
+                    return;
+                }
                 if (m_audioProcess == proc) {
                     m_audioProcess = nullptr;
                 }
+                proc->disconnect(this);
                 proc->deleteLater();
                 if (m_audioPlaybackGen != playbackGen) return;
                 m_audioPlaying = false;
@@ -15957,15 +16654,29 @@ bool Backend::startLocalAudioProcess(const QString &localFile, quint64 playbackG
 
 void Backend::stopVoiceRecordProcess(bool waitForFlush) {
 #ifdef BLUEPILL_HAS_MULTIMEDIA
+    QPointer<Backend> self(this);
     if (m_mediaRecorder) {
-        QMediaRecorder *rec = m_mediaRecorder;
-        rec->disconnect(this);
-        if (rec->recorderState() != QMediaRecorder::StoppedState) {
+        QPointer<QMediaRecorder> safeRec = m_mediaRecorder;
+        m_mediaRecorder = nullptr;
+        if (m_captureSession) {
+            m_captureSession->setAudioInput(nullptr);
+            m_captureSession->setRecorder(nullptr);
+            m_captureSession->deleteLater();
+            m_captureSession = nullptr;
+        }
+        if (m_audioInput) {
+            m_audioInput->deleteLater();
+            m_audioInput = nullptr;
+        }
+        m_usingMultimediaRecorder = false;
+
+        safeRec->disconnect(this);
+        if (safeRec->recorderState() != QMediaRecorder::StoppedState) {
             if (waitForFlush) {
                 QEventLoop loop;
                 QTimer timeoutTimer;
                 timeoutTimer.setSingleShot(true);
-                connect(rec, &QMediaRecorder::recorderStateChanged, &loop,
+                connect(safeRec, &QMediaRecorder::recorderStateChanged, &loop,
                         [&loop](QMediaRecorder::RecorderState st) {
                             if (st == QMediaRecorder::StoppedState) {
                                 loop.quit();
@@ -15973,32 +16684,38 @@ void Backend::stopVoiceRecordProcess(bool waitForFlush) {
                         });
                 connect(&timeoutTimer, &QTimer::timeout, &loop, &QEventLoop::quit);
                 timeoutTimer.start(1500);
-                rec->stop();
-                if (rec->recorderState() != QMediaRecorder::StoppedState) {
+                safeRec->stop();
+                if (safeRec && safeRec->recorderState() != QMediaRecorder::StoppedState) {
                     loop.exec(QEventLoop::ExcludeUserInputEvents);
                 }
             } else {
-                rec->stop();
+                safeRec->stop();
             }
         }
-        const QString actualPath = rec->actualLocation().toLocalFile();
-        if (!actualPath.isEmpty() && actualPath != m_currentVoiceRecordingPath && QFileInfo::exists(actualPath)) {
-            m_currentVoiceRecordingPath = actualPath;
+        if (!self) {
+            if (safeRec) safeRec->deleteLater();
+            return;
         }
-        m_mediaRecorder = nullptr;
-        rec->deleteLater();
+        if (safeRec) {
+            const QString actualPath = safeRec->actualLocation().toLocalFile();
+            if (!actualPath.isEmpty() && actualPath != m_currentVoiceRecordingPath && QFileInfo::exists(actualPath)) {
+                m_currentVoiceRecordingPath = actualPath;
+            }
+            safeRec->deleteLater();
+        }
+    } else {
+        if (m_captureSession) {
+            m_captureSession->setAudioInput(nullptr);
+            m_captureSession->setRecorder(nullptr);
+            m_captureSession->deleteLater();
+            m_captureSession = nullptr;
+        }
+        if (m_audioInput) {
+            m_audioInput->deleteLater();
+            m_audioInput = nullptr;
+        }
+        m_usingMultimediaRecorder = false;
     }
-    if (m_captureSession) {
-        m_captureSession->setAudioInput(nullptr);
-        m_captureSession->setRecorder(nullptr);
-        m_captureSession->deleteLater();
-        m_captureSession = nullptr;
-    }
-    if (m_audioInput) {
-        m_audioInput->deleteLater();
-        m_audioInput = nullptr;
-    }
-    m_usingMultimediaRecorder = false;
 #endif
     if (!m_voiceRecordProcess) return;
     QProcess *proc = m_voiceRecordProcess;
@@ -16164,8 +16881,11 @@ void Backend::toggleAudioPlayback(const QString &attachmentGuid, const QString &
     m_currentAudioSourceUrl = effectiveSourceUrl;
 
     QString localFile = lookupCachedAttachmentPath(m_attachmentPaths, attachmentGuid);
-    if (localFile.isEmpty() && effectiveSourceUrl.startsWith(QStringLiteral("file://"))) {
-        localFile = QUrl(effectiveSourceUrl).toLocalFile();
+    if (localFile.isEmpty() && effectiveSourceUrl.startsWith(QStringLiteral("file://"), Qt::CaseInsensitive)) {
+        const QUrl fileUrl(effectiveSourceUrl);
+        if (fileUrl.isValid() && fileUrl.host().isEmpty()) {
+            localFile = fileUrl.toLocalFile();
+        }
     } else if (localFile.isEmpty() && !effectiveSourceUrl.isEmpty() &&
                !effectiveSourceUrl.startsWith(QStringLiteral("/api/")) &&
                !effectiveSourceUrl.startsWith(QStringLiteral("http://"), Qt::CaseInsensitive) &&
@@ -16192,6 +16912,7 @@ void Backend::toggleAudioPlayback(const QString &attachmentGuid, const QString &
         }
     }
     if (durSec <= 0) durSec = 15;
+    durSec = qBound(1, durSec, 86400);
 
     m_playingAudioGuid = attachmentGuid;
     m_audioProgress = 0.0;
@@ -16207,6 +16928,30 @@ void Backend::toggleAudioPlayback(const QString &attachmentGuid, const QString &
         return;
     }
 
+    auto isSameRelayOrigin = [](const QUrl &candidate, const QString &configuredUrl) -> bool {
+        if (!candidate.isValid() || configuredUrl.trimmed().isEmpty()) return false;
+        const QUrl base(configuredUrl.trimmed());
+        if (!base.isValid() || base.host().isEmpty() || candidate.host().isEmpty()) return false;
+        auto effectivePort = [](const QUrl &u) {
+            const QString scheme = u.scheme().toLower();
+            return u.port(scheme == QStringLiteral("https") ? 443 : scheme == QStringLiteral("http") ? 80 : -1);
+        };
+        if (candidate.scheme().compare(base.scheme(), Qt::CaseInsensitive) != 0 ||
+            candidate.host().compare(base.host(), Qt::CaseInsensitive) != 0 ||
+            effectivePort(candidate) != effectivePort(base)) {
+            return false;
+        }
+        QString basePath = base.path(QUrl::FullyEncoded);
+        while (basePath.endsWith(QLatin1Char('/'))) basePath.chop(1);
+        if (!basePath.isEmpty()) {
+            const QString candPath = candidate.path(QUrl::FullyEncoded);
+            if (candPath != basePath && !candPath.startsWith(basePath + QLatin1Char('/'))) {
+                return false;
+            }
+        }
+        return true;
+    };
+
     QUrl downloadUrl;
     if (effectiveSourceUrl.startsWith(QStringLiteral("http://"), Qt::CaseInsensitive) ||
         effectiveSourceUrl.startsWith(QStringLiteral("https://"), Qt::CaseInsensitive)) {
@@ -16214,6 +16959,13 @@ void Backend::toggleAudioPlayback(const QString &attachmentGuid, const QString &
         if (!isTrustedPasswordTransportUrl(candidateUrl)) {
             emit audioPlaybackChanged();
             emit toastMessage(QStringLiteral("⚠ Refusing insecure HTTP audio download for remote host"));
+            return;
+        }
+        const bool sameRelay = isSameRelayOrigin(candidateUrl, m_serverUrl) ||
+                               isSameRelayOrigin(candidateUrl, m_secondaryServerUrl);
+        if (!sameRelay) {
+            emit audioPlaybackChanged();
+            emit toastMessage(QStringLiteral("⚠ Refusing cross-origin audio download"));
             return;
         }
         downloadUrl = candidateUrl;
@@ -16226,9 +16978,24 @@ void Backend::toggleAudioPlayback(const QString &attachmentGuid, const QString &
         }
     } else if (!m_serverUrl.isEmpty()) {
         const QString encodedGuid = QString::fromUtf8(QUrl::toPercentEncoding(attachmentGuid));
-        const QString apiPath = effectiveSourceUrl.startsWith(QStringLiteral("/api/"))
-                                    ? effectiveSourceUrl
-                                    : (QStringLiteral("/api/v1/attachment/") + encodedGuid + QStringLiteral("/download"));
+        QString apiPath = QStringLiteral("/api/v1/attachment/") + encodedGuid + QStringLiteral("/download");
+        if (effectiveSourceUrl.startsWith(QStringLiteral("/api/"))) {
+            const bool hasUnsafe = effectiveSourceUrl.contains(QStringLiteral("..")) ||
+                                   effectiveSourceUrl.contains(QLatin1Char('?')) ||
+                                   effectiveSourceUrl.contains(QLatin1Char('#')) ||
+                                   effectiveSourceUrl.contains(QLatin1Char('\\')) ||
+                                   effectiveSourceUrl.contains(QLatin1Char('\r')) ||
+                                   effectiveSourceUrl.contains(QLatin1Char('\n'));
+            if (hasUnsafe) {
+                emit audioPlaybackChanged();
+                emit toastMessage(QStringLiteral("⚠ Invalid audio attachment path"));
+                return;
+            }
+            if (!(effectiveSourceUrl.startsWith(QStringLiteral("/api/v1/attachment/")) &&
+                  effectiveSourceUrl.endsWith(QStringLiteral("/download")))) {
+                apiPath = effectiveSourceUrl;
+            }
+        }
         downloadUrl = buildApiUrl(apiPath);
         if (!downloadUrl.isValid() || downloadUrl.isEmpty()) {
             emit audioPlaybackChanged();
@@ -16251,6 +17018,7 @@ void Backend::toggleAudioPlayback(const QString &attachmentGuid, const QString &
     }
 
     QNetworkRequest req(downloadUrl);
+    req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::ManualRedirectPolicy);
     req.setTransferTimeout(20000);
     QNetworkReply *reply = m_mediaNam.get(req);
     m_audioDownloadReply = reply;
@@ -16291,13 +17059,10 @@ void Backend::toggleAudioPlayback(const QString &attachmentGuid, const QString &
         if (!isPathWithinDir(destPath, cacheDir)) {
             return;
         }
-        QFile f(destPath);
-        if (f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-            f.write(bytes);
-            f.close();
+        if (writePrivateFileAtomically(destPath, bytes)) {
             insertCachedAttachmentPath(m_attachmentPaths, attachmentGuid, destPath);
             m_currentAudioLocalFile = destPath;
-            const int wavSec = wavDurationSeconds(destPath);
+            const int wavSec = qBound(0, wavDurationSeconds(destPath), 86400);
             if (wavSec > 0) {
                 m_audioPlaybackDurationMs = wavSec * 1000;
                 const int currentPosMs = m_audioSeekOffsetMs + m_audioPlaybackElapsedMs;
@@ -16542,7 +17307,10 @@ void Backend::startVoiceRecording() {
             }
             m_voiceRecordProcess = proc;
             connect(proc, &QProcess::errorOccurred, this,
-                    [this, proc](QProcess::ProcessError) {
+                    [this, proc](QProcess::ProcessError err) {
+                        if (proc->state() != QProcess::NotRunning && err != QProcess::FailedToStart) {
+                            return;
+                        }
                         if (m_voiceRecordProcess != proc) return;
                         m_voiceRecordProcess = nullptr;
                         proc->disconnect(this);
@@ -18624,7 +19392,7 @@ void Backend::syncIcloudPhotosPage(int offset, int accumulatedSynced, const QStr
         if (reply->error() != QNetworkReply::NoError) {
             m_icloudPhotosSyncInFlight = false;
             emit icloudPhotosSyncingChanged();
-            emit toastMessage(QStringLiteral("iCloud Photos sync failed: ") + reply->errorString());
+            emit toastMessage(QStringLiteral("iCloud Photos sync failed: ") + sanitizeNetworkErrorString(reply->errorString(), m_password));
             return;
         }
         const QJsonObject doc = QJsonDocument::fromJson(reply->readAll()).object();
@@ -18676,7 +19444,7 @@ void Backend::downloadCloudAttachment(const QString &attachmentGuid) {
         connect(reply, &QNetworkReply::finished, this, [this, reply, attachmentGuid]() {
             reply->deleteLater();
             if (reply->error() != QNetworkReply::NoError) {
-                emit toastMessage(QStringLiteral("Cloud attachment download failed: ") + reply->errorString());
+                emit toastMessage(QStringLiteral("Cloud attachment download failed: ") + sanitizeNetworkErrorString(reply->errorString(), m_password));
                 return;
             }
             const QJsonObject doc = QJsonDocument::fromJson(reply->readAll()).object();
@@ -18747,11 +19515,7 @@ void Backend::shareIcloudPhotoToChat(const QString &chatGuid, const QString &att
         if (!isPathWithinDir(destPath, cacheDir)) {
             return;
         }
-        QFile out(destPath);
-        if (out.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-            out.setPermissions(QFile::ReadOwner | QFile::WriteOwner);
-            out.write(raw);
-            out.close();
+        if (writePrivateFileAtomically(destPath, raw)) {
 
             const QString lower = destPath.toLower();
             const QByteArray hdr = raw.left(16);

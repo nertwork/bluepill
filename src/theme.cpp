@@ -6,6 +6,7 @@
 #include <QGuiApplication>
 #include <QRegularExpression>
 #include <QStyleHints>
+#include <QSignalBlocker>
 #include <QTextStream>
 
 namespace {
@@ -27,6 +28,27 @@ QString extractTomlMode(const QString &tomlContent) {
         return m.captured(1).trimmed().toLower();
     }
     return QString();
+}
+
+bool inferTomlPolarity(const QString &tomlContent, bool *hasKnownPolarity) {
+    const QString tomlMode = extractTomlMode(tomlContent);
+    if (tomlMode == QStringLiteral("light") || tomlMode == QStringLiteral("dark")) {
+        if (hasKnownPolarity) *hasKnownPolarity = true;
+        return tomlMode == QStringLiteral("light");
+    }
+    QRegularExpression bgRe(QStringLiteral(R"(^\s*background\s*=\s*\"([^\"]+)\")"),
+                            QRegularExpression::MultilineOption);
+    const auto m = bgRe.match(tomlContent);
+    if (m.hasMatch()) {
+        const QColor bg(m.captured(1).trimmed());
+        if (bg.isValid()) {
+            const double luma = 0.2126 * bg.redF() + 0.7152 * bg.greenF() + 0.0722 * bg.blueF();
+            if (hasKnownPolarity) *hasKnownPolarity = true;
+            return luma >= 0.5;
+        }
+    }
+    if (hasKnownPolarity) *hasKnownPolarity = false;
+    return false;
 }
 } // namespace
 
@@ -102,9 +124,10 @@ bool Theme::detectSystemIsLight() const {
     for (const QString &path : candidates) {
         QFile f(path);
         if (f.exists() && f.open(QIODevice::ReadOnly | QIODevice::Text)) {
-            const QString tomlMode = extractTomlMode(QString::fromUtf8(f.readAll()));
-            if (!tomlMode.isEmpty()) {
-                return tomlMode == QStringLiteral("light");
+            bool hasKnownPolarity = false;
+            const bool isLight = inferTomlPolarity(QString::fromUtf8(f.readAll()), &hasKnownPolarity);
+            if (hasKnownPolarity) {
+                return isLight;
             }
             break;
         }
@@ -241,11 +264,13 @@ void Theme::reload() {
         QFile f(path);
         if (f.exists() && f.open(QIODevice::ReadOnly | QIODevice::Text)) {
             const QString content = QString::fromUtf8(f.readAll());
-            const QString tomlMode = extractTomlMode(content);
-            const bool tomlIsLight = (tomlMode == QStringLiteral("light"));
+            bool hasKnownPolarity = false;
+            const bool tomlIsLight = inferTomlPolarity(content, &hasKnownPolarity);
             // Preserve live Omarchy theme integration whenever the Omarchy theme polarity
             // matches the active light/dark mode (so explicit Light mode stays Light even on dark Omarchy).
-            if (tomlIsLight == wantLight) {
+            // When colors.toml specifies neither mode nor background, apply its overrides without changing mode.
+            if (!hasKnownPolarity || tomlIsLight == wantLight) {
+                const QSignalBlocker blocker(this);
                 loadFromTomlString(content);
             }
             break;

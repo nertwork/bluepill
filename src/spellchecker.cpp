@@ -13,7 +13,6 @@
 #include <QSaveFile>
 #include <QTextCharFormat>
 #include <QUrl>
-#include <QUrlQuery>
 
 #ifdef Q_OS_WIN
 #ifndef _WIN32_WINNT
@@ -582,19 +581,17 @@ void SpellChecker::dispatchAssistRequest() {
         return;
     }
 
-    QUrl u(m_relayUrl + QStringLiteral("/api/v1/text/check"));
+    QString baseRelayUrl = m_relayUrl.trimmed();
+    while (baseRelayUrl.endsWith(QLatin1Char('/'))) {
+        baseRelayUrl.chop(1);
+    }
+    QUrl u(baseRelayUrl + QStringLiteral("/api/v1/text/check"));
     if (!u.isValid()) return;
     const QString scheme = u.scheme().toLower();
     const QString host = u.host().toLower();
     const bool isLoopback = (host == QStringLiteral("127.0.0.1") || host == QStringLiteral("localhost") || host == QStringLiteral("::1"));
     if (scheme != QStringLiteral("https") && !(scheme == QStringLiteral("http") && isLoopback)) {
         return;
-    }
-
-    if (!m_relayPassword.isEmpty()) {
-        QUrlQuery q(u);
-        q.addQueryItem(QStringLiteral("password"), m_relayPassword);
-        u.setQuery(q);
     }
 
     if (QNetworkReply *oldReply = m_assistReply.data()) {
@@ -606,11 +603,11 @@ void SpellChecker::dispatchAssistRequest() {
 
     const quint64 seq = ++m_assistSeq;
     QNetworkRequest req(u);
-    req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::SameOriginRedirectPolicy);
+    req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::ManualRedirectPolicy);
     req.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
     req.setTransferTimeout(5000);
     if (!m_relayPassword.isEmpty()) {
-        req.setRawHeader("X-BlueBubbles-Password", m_relayPassword.toUtf8());
+        req.setRawHeader("X-BlueBubbles-Auth", m_relayPassword.toUtf8());
     }
 
     const QByteArray body = QJsonDocument(QJsonObject{

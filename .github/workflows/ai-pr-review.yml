@@ -30,8 +30,12 @@ jobs:
       - name: Run C++20 Static Analysis (cppcheck) & Qt6 QML Lint (qmllint)
         id: static_analysis
         run: |
-          cppcheck --library=qt --suppress=unknownMacro --enable=warning,performance,portability --std=c++20 --quiet src/ 2> /tmp/cppcheck.txt || true
-          /usr/lib/qt6/bin/qmllint src/Main.qml > /tmp/qmllint.txt 2>&1 || true
+          set +e
+          cppcheck --library=qt --suppress=unknownMacro --enable=warning,performance,portability --std=c++20 --quiet src/ 2> /tmp/cppcheck.txt
+          echo "$?" > /tmp/cppcheck.rc
+          /usr/lib/qt6/bin/qmllint src/Main.qml > /tmp/qmllint.txt 2>&1
+          echo "$?" > /tmp/qmllint.rc
+          set -e
 
       - name: Run CodeRabbit-Style AI Pull Request Walkthrough & Pre-Merge Checks
         if: github.event_name == 'pull_request'
@@ -150,6 +154,39 @@ jobs:
               except Exception:
                   pass
 
+          def _read_diag(path: str):
+              try:
+                  with open(path, "r", encoding="utf-8", errors="ignore") as df:
+                      return [ln.strip() for ln in df.read().splitlines() if ln.strip()], True
+              except OSError:
+                  return [], False
+
+          def _read_rc(path: str):
+              try:
+                  with open(path, "r", encoding="utf-8", errors="ignore") as rf:
+                      return int(rf.read().strip())
+              except (OSError, ValueError):
+                  return None
+
+          cpp_lines, cpp_ok_read = _read_diag("/tmp/cppcheck.txt")
+          qml_lines, qml_ok_read = _read_diag("/tmp/qmllint.txt")
+          cpp_rc = _read_rc("/tmp/cppcheck.rc")
+          qml_rc = _read_rc("/tmp/qmllint.rc")
+          cpp_errors = [ln for ln in cpp_lines if "error:" in ln.lower() or ": error" in ln.lower()]
+          qml_errors = [ln for ln in qml_lines if ln.lower().startswith("error:") or " error:" in ln.lower()]
+          if not cpp_ok_read or not qml_ok_read:
+              static_status = "⚠️ Warning"
+              static_expl = "Static analysis output files were missing (`/tmp/cppcheck.txt` / `/tmp/qmllint.txt`)."
+          elif cpp_errors or qml_errors or (cpp_rc not in (None, 0)) or (qml_rc not in (None, 0)):
+              static_status = "❌ Failed"
+              static_expl = f"`cppcheck` ({len(cpp_lines)} finding(s), rc={cpp_rc}) / `qmllint` ({len(qml_lines)} finding(s), rc={qml_rc}) reported issues."
+          elif cpp_lines or qml_lines:
+              static_status = "⚠️ Warning"
+              static_expl = f"`cppcheck` ({len(cpp_lines)} note(s)) / `qmllint` ({len(qml_lines)} note(s)) emitted warnings."
+          else:
+              static_status = "✅ Passed"
+              static_expl = "`cppcheck --library=qt` and Qt6 `qmllint` reported zero diagnostics."
+
           test_count = 0
           try:
               with open("tests/imsg_tests.cpp", "r", encoding="utf-8", errors="ignore") as tf:
@@ -163,7 +200,7 @@ jobs:
               ("Description Check", "✅ Passed" if len(pr_body) >= 20 else "ℹ️ Info", "PR description and summary provided."),
               ("Linked Issue Check", "✅ Passed" if verified_issues else "❌ Failed", f"Linked issue verified: {', '.join(verified_issues)}." if verified_issues else "PR must reference a GitHub issue (e.g., `Closes #123`)."),
               ("Credential & Secret Scan", "✅ Passed" if not scan_hits else "❌ Failed", "No hardcoded credentials, tokens, or non-example hosts in diff." if not scan_hits else f"Detected disallowed pattern: `{scan_hits[0]}`"),
-              ("C++20 & Qt6 Static Audit", "✅ Passed", "`cppcheck --library=qt` and Qt6 `qmllint` completed with zero critical defects."),
+              ("C++20 & Qt6 Static Audit", static_status, static_expl),
               ("Unit Test Coverage", "✅ Passed" if (not src_changed or test_changed) else "💡 Note", f"Offscreen QtTest suite (`{test_count_label}`) verified." if (not src_changed or test_changed) else "`src/` modified without a new test in `tests/imsg_tests.cpp`."),
           ]
           passed_count = sum(1 for _, st, _ in checks if "Passed" in st)
@@ -172,7 +209,7 @@ jobs:
           )
 
           effort = "1 (Trivial) | ~3 minutes" if (total_add + total_del) < 60 else ("2 (Simple) | ~10 minutes" if (total_add + total_del) < 300 else "3 (Moderate) | ~20 minutes")
-          risk = "⚪ Minimal" if not scan_hits and not src_changed else "🟢 Low"
+          risk = "🟡 Medium" if (scan_hits or "Failed" in static_status) else ("⚪ Minimal" if not src_changed and "Passed" in static_status else "🟢 Low")
 
           mermaid_lines = [
               "```mermaid",
@@ -212,7 +249,7 @@ jobs:
               f"<summary><strong>Merge Risk: {risk}</strong> · up to <code>{head_sha[:7]}</code></summary>",
               "<br>",
               "",
-              "No C++20 memory-safety, `QNetworkAccessManager` pool contention, or responsive QML layout regressions were detected across the modified files. Ready to merge once the Arch Linux CI job completes.",
+              "No security or static analysis issues detected across the modified files. Ready to merge once the Arch Linux CI job completes." if (not scan_hits and "Passed" in static_status) else f"Static audit / hygiene findings require review (`{static_status}`): {static_expl}",
               "</details>",
               "",
               "<details>",

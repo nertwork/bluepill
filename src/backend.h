@@ -1,4 +1,5 @@
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -616,6 +617,11 @@ public:
     static ClientUpdateStrategy detectClientUpdateStrategy(const ClientUpdateEnv &env);
     static QHash<QString, QString> parseSha256Sums(const QByteArray &content);
     static bool isTrustedUpdateUrl(const QUrl &url, bool allowLocalhostForTest = false);
+    static bool isValidSemverVersion(const QString &version);
+    static QString sanitizeNetworkErrorString(const QString &rawError, const QString &secret = QString());
+    static bool isPublicLinkPreviewAddress(const QHostAddress &raw);
+    static bool isSafeLinkPreviewUrl(const QUrl &url, bool allowLocalhostForTest = false);
+    static bool isBlockedExecutableAttachment(const QString &filePathOrName);
     Q_INVOKABLE static int compareSemver(const QString &a, const QString &b);
     Q_INVOKABLE void checkForUpdatesNow();
     Q_INVOKABLE void confirmClientUpdate();
@@ -623,6 +629,11 @@ public:
     void setUpdatesFeedUrlForTest(const QString &url) { m_updatesFeedUrlOverride = url; }
     void setAllowLocalhostCloudForTest(bool allow) { m_allowLocalhostCloudForTest = allow; }
     void setAllowLocalhostUpdatesForTest(bool allow) { m_allowLocalhostUpdatesForTest = allow; }
+    void setAllowLocalhostLinkPreviewForTest(bool allow) { m_allowLocalhostLinkPreviewForTest = allow; }
+    static bool isPathWithinDirForTest(const QString &path, const QString &dir);
+    static void clearVerifiedTailnetHostsForTest();
+    static QString normalizeExtractedHrefUrlForTest(const QString &rawUrl);
+    static QString resolveSingleInstanceSocketNameForTest(const QString &serverName);
     void setServerUpdatePollIntervalMsForTest(int ms) { m_serverUpdatePollIntervalMs = std::max(10, ms); }
     bool clientUpdateApplyingForTest() const { return m_clientUpdateApplying; }
     bool serverUpdateApplyingForTest() const { return m_serverUpdateApplying; }
@@ -1137,6 +1148,7 @@ private:
     QString m_updatesFeedUrlOverride;
     bool m_allowLocalhostCloudForTest = false;
     bool m_allowLocalhostUpdatesForTest = false;
+    bool m_allowLocalhostLinkPreviewForTest = false;
     QTimer m_cloudUpdateTimer;
     QTimer m_serverUpdatePollTimer;
     int m_serverUpdatePollAttempts = 0;
@@ -1267,7 +1279,11 @@ private:
     struct CacheFlushState {
         std::atomic<bool> inFlight{false};
         std::atomic<bool> pending{false};
+        std::atomic<uint64_t> latestSeq{0};
+        std::atomic<uint64_t> writtenSeq{0};
         std::mutex lifecycleMutex;
+        std::mutex writeMutex;
+        std::condition_variable flushCv;
         Backend *owner = nullptr;
     };
     mutable std::shared_ptr<CacheFlushState> m_cacheFlushState = std::make_shared<CacheFlushState>();
@@ -1391,6 +1407,7 @@ private:
     QHash<uint32_t, QString> m_notificationChatMap;
     QString m_lastNotifiedChatGuid;
     bool m_dbusNotifConnected = false;
+    std::unique_ptr<QTemporaryDir> m_pasteTempDir;
     QPointer<Theme> m_theme;
     QString m_themeMode = QStringLiteral("system");
 };

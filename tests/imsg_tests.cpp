@@ -13825,6 +13825,535 @@ private slots:
         QCOMPARE(win->property("newChatRecipients").toList().size(), 1);
     }
 
+    void testAudioPlaybackCrossOriginAndGuidEncoding() {
+        QTemporaryDir tempDir;
+        QVERIFY(tempDir.isValid());
+        ScopedTestHome testHome(tempDir.path());
+
+        // 1. buildMessageListFromApi percent-encodes attachment GUID in sourceUrl
+        const QJsonObject msgWithTraversalGuid{
+            {QStringLiteral("guid"), QStringLiteral("msg-enc-1")},
+            {QStringLiteral("text"), QString()},
+            {QStringLiteral("dateCreated"), 1775860000000LL},
+            {QStringLiteral("isFromMe"), false},
+            {QStringLiteral("attachments"), QJsonArray{
+                QJsonObject{
+                    {QStringLiteral("guid"), QStringLiteral("at_0_../admin?x=1")},
+                    {QStringLiteral("mimeType"), QStringLiteral("audio/wav")},
+                    {QStringLiteral("transferName"), QStringLiteral("voice.wav")}
+                }
+            }}
+        };
+        const QVariantList built = Backend::buildMessageListFromApi(QJsonArray{msgWithTraversalGuid}, {}, {});
+        QCOMPARE(built.size(), 1);
+        const QString builtSrcUrl = built.first().toMap().value(QStringLiteral("attachments")).toList().first().toMap().value(QStringLiteral("sourceUrl")).toString();
+        QVERIFY(builtSrcUrl.contains(QStringLiteral("%2F")));
+        QVERIFY(builtSrcUrl.contains(QStringLiteral("%3F")));
+        QVERIFY(!builtSrcUrl.contains(QStringLiteral("../")));
+
+        // 2. Cross-origin HTTP(S) server must NEVER receive m_password from toggleAudioPlayback
+        QTcpServer relaySrv;
+        QVERIFY(relaySrv.listen(QHostAddress::LocalHost, 0));
+        QByteArray relayReqLine;
+        const QByteArray tinyWav = []() {
+            QByteArray w;
+            w.append("RIFF", 4);
+            w.append(QByteArray::fromHex("2c000000"));
+            w.append("WAVEfmt ", 8);
+            w.append(QByteArray::fromHex("1000000001000100803e0000007d000002001000"));
+            w.append("data", 4);
+            w.append(QByteArray::fromHex("080000000100020003000400"));
+            return w;
+        }();
+        QObject::connect(&relaySrv, &QTcpServer::newConnection, &relaySrv, [&]() {
+            while (relaySrv.hasPendingConnections()) {
+                QTcpSocket *s = relaySrv.nextPendingConnection();
+                QObject::connect(s, &QTcpSocket::readyRead, s, [&, s]() {
+                    const QByteArray raw = s->readAll();
+                    const QByteArray firstLine = raw.left(raw.indexOf('\n')).trimmed();
+                    if (firstLine.contains("/api/v1/ping")) {
+                        const QByteArray body = R"({"status":200,"message":"pong","data":"pong"})";
+                        s->write("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " +
+                                 QByteArray::number(body.size()) + "\r\nConnection: close\r\n\r\n" + body);
+                    } else {
+                        relayReqLine = firstLine;
+                        s->write("HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: " +
+                                 QByteArray::number(tinyWav.size()) + "\r\nConnection: close\r\n\r\n" + tinyWav);
+                    }
+                    s->flush();
+                    s->disconnectFromHost();
+                });
+                QObject::connect(s, &QTcpSocket::disconnected, s, &QObject::deleteLater);
+            }
+        });
+
+        QTcpServer evilSrv;
+        QVERIFY(evilSrv.listen(QHostAddress::LocalHost, 0));
+        int evilHits = 0;
+        QObject::connect(&evilSrv, &QTcpServer::newConnection, &evilSrv, [&]() {
+            while (evilSrv.hasPendingConnections()) {
+                QTcpSocket *s = evilSrv.nextPendingConnection();
+                ++evilHits;
+                s->abort();
+                s->deleteLater();
+            }
+        });
+
+        Backend b(false);
+        b.setStateFilePath(tempDir.filePath(QStringLiteral("state_audio_sec.json")));
+        b.setConfigFilePath(tempDir.filePath(QStringLiteral("config_audio_sec.json")));
+        b.saveServerConfig(QStringLiteral("http://127.0.0.1:%1").arg(relaySrv.serverPort()), QString(), QStringLiteral("super-secret-pw"));
+
+        QSignalSpy toastSpy(&b, &Backend::toastMessage);
+        b.toggleAudioPlayback(QStringLiteral("aud-evil-1"), QStringLiteral("http://127.0.0.1:%1/leak").arg(evilSrv.serverPort()));
+        QTest::qWait(80);
+        QCOMPARE(evilHits, 0);
+        QVERIFY(!toastSpy.isEmpty());
+
+        b.toggleAudioPlayback(QStringLiteral("aud-trav-1"), QStringLiteral("/api/v1/attachment/../../secret?x=1"));
+        QTest::qWait(50);
+        QVERIFY(relayReqLine.isEmpty());
+
+        // Same-origin download succeeds and enforces 0600 permissions
+        b.toggleAudioPlayback(QStringLiteral("aud-ok-1"), QStringLiteral("/api/v1/attachment/aud-ok-1/download"));
+        QTRY_VERIFY_WITH_TIMEOUT(!relayReqLine.isEmpty(), 3000);
+        QVERIFY(relayReqLine.contains("password=super-secret-pw"));
+        QTRY_VERIFY_WITH_TIMEOUT(!b.cachedAttachmentUrl(QStringLiteral("aud-ok-1")).isEmpty(), 3000);
+#ifndef Q_OS_WIN
+        const QString localAudio = QUrl(b.cachedAttachmentUrl(QStringLiteral("aud-ok-1"))).toLocalFile();
+        const QFileDevice::Permissions perms = QFileInfo(localAudio).permissions();
+        QVERIFY(!perms.testFlag(QFileDevice::ReadGroup));
+        QVERIFY(!perms.testFlag(QFileDevice::ReadOther));
+#endif
+    }
+
+    void testLinkPreviewSsrfAndSizeCaps() {
+        QVERIFY(!Backend::isPublicLinkPreviewAddress(QHostAddress(QStringLiteral("127.0.0.1"))));
+        QVERIFY(!Backend::isPublicLinkPreviewAddress(QHostAddress(QStringLiteral("::1"))));
+        QVERIFY(!Backend::isPublicLinkPreviewAddress(QHostAddress(QStringLiteral("::ffff:127.0.0.1"))));
+        QVERIFY(!Backend::isPublicLinkPreviewAddress(QHostAddress(QStringLiteral("10.1.2.3"))));
+        QVERIFY(!Backend::isPublicLinkPreviewAddress(QHostAddress(QStringLiteral("172.16.5.4"))));
+        QVERIFY(!Backend::isPublicLinkPreviewAddress(QHostAddress(QStringLiteral("192.168.1.50"))));
+        QVERIFY(!Backend::isPublicLinkPreviewAddress(QHostAddress(QStringLiteral("169.254.169.254"))));
+        QVERIFY(!Backend::isPublicLinkPreviewAddress(QHostAddress(QStringLiteral("100.64.0.5"))));
+        QVERIFY(!Backend::isPublicLinkPreviewAddress(QHostAddress(QStringLiteral("fc00::1"))));
+        QVERIFY(!Backend::isPublicLinkPreviewAddress(QHostAddress(QStringLiteral("fe80::1"))));
+        QVERIFY(Backend::isPublicLinkPreviewAddress(QHostAddress(QStringLiteral("93.184.216.34"))));
+        QVERIFY(Backend::isPublicLinkPreviewAddress(QHostAddress(QStringLiteral("2606:2800:220:1:248:1893:25c8:1946"))));
+
+        QVERIFY(!Backend::isSafeLinkPreviewUrl(QUrl(QStringLiteral("file:///etc/passwd")), false));
+        QVERIFY(!Backend::isSafeLinkPreviewUrl(QUrl(QStringLiteral("http://127.0.0.1:8080/a")), false));
+        QVERIFY(!Backend::isSafeLinkPreviewUrl(QUrl(QStringLiteral("http://169.254.169.254/latest/meta-data/")), false));
+        QVERIFY(!Backend::isSafeLinkPreviewUrl(QUrl(QStringLiteral("http://localhost:1235/")), false));
+        QVERIFY(Backend::isSafeLinkPreviewUrl(QUrl(QStringLiteral("https://example.com/article")), false));
+
+        QTemporaryDir tempDir;
+        QVERIFY(tempDir.isValid());
+        ScopedTestHome testHome(tempDir.path());
+
+        QTcpServer mockWeb;
+        QVERIFY(mockWeb.listen(QHostAddress::LocalHost, 0));
+        int hits = 0;
+        QObject::connect(&mockWeb, &QTcpServer::newConnection, &mockWeb, [&]() {
+            while (mockWeb.hasPendingConnections()) {
+                QTcpSocket *s = mockWeb.nextPendingConnection();
+                ++hits;
+                QObject::connect(s, &QTcpSocket::readyRead, s, [s]() {
+                    const QByteArray raw = s->readAll();
+                    const QByteArray firstLine = raw.left(raw.indexOf('\n')).trimmed();
+                    if (firstLine.contains("/huge")) {
+                        const QByteArray bigBody(600 * 1024, 'A');
+                        s->write("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: " +
+                                 QByteArray::number(bigBody.size()) + "\r\nConnection: close\r\n\r\n" + bigBody);
+                    } else if (firstLine.contains("/file-og")) {
+                        const QByteArray body =
+                            "<html><head><meta property=\"og:title\" content=\"Safe Title\"/>"
+                            "<meta property=\"og:image\" content=\"file:///etc/passwd\"/></head></html>";
+                        s->write("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: " +
+                                 QByteArray::number(body.size()) + "\r\nConnection: close\r\n\r\n" + body);
+                    } else {
+                        s->write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+                    }
+                    s->flush();
+                    s->disconnectFromHost();
+                });
+                QObject::connect(s, &QTcpSocket::disconnected, s, &QObject::deleteLater);
+            }
+        });
+
+        Backend b(false);
+        b.setStateFilePath(tempDir.filePath(QStringLiteral("state_lp.json")));
+        // Blocked by default (no localhost SSRF)
+        b.fetchLinkPreview(QStringLiteral("m-ssrf"), QStringLiteral("http://127.0.0.1:%1/secret").arg(mockWeb.serverPort()));
+        QTest::qWait(80);
+        QCOMPARE(hits, 0);
+
+        // With localhost enabled for test: oversized HTML (>512KB) aborts; file:// og:image is stripped
+        b.setAllowLocalhostLinkPreviewForTest(true);
+        QSignalSpy lpSpy(&b, &Backend::linkPreviewUpdated);
+        b.fetchLinkPreview(QStringLiteral("m-huge"), QStringLiteral("http://127.0.0.1:%1/huge").arg(mockWeb.serverPort()));
+        QTest::qWait(120);
+        QCOMPARE(lpSpy.count(), 0);
+
+        b.fetchLinkPreview(QStringLiteral("m-fileog"), QStringLiteral("http://127.0.0.1:%1/file-og").arg(mockWeb.serverPort()));
+        QTRY_COMPARE_WITH_TIMEOUT(lpSpy.count(), 1, 3000);
+        const QVariantMap preview = lpSpy.first().at(1).toMap();
+        QCOMPARE(preview.value(QStringLiteral("title")).toString(), QStringLiteral("Safe Title"));
+        QVERIFY(preview.value(QStringLiteral("thumbnail")).toString().isEmpty());
+    }
+
+    void testPathTraversalAndSymlinkContainment() {
+        QTemporaryDir tempDir;
+        QVERIFY(tempDir.isValid());
+        ScopedTestHome testHome(tempDir.path());
+
+        const QString baseDir = tempDir.filePath(QStringLiteral("cache_root"));
+        const QString outsideDir = tempDir.filePath(QStringLiteral("outside"));
+        QVERIFY(QDir().mkpath(baseDir));
+        QVERIFY(QDir().mkpath(outsideDir));
+
+        QVERIFY(Backend::isPathWithinDirForTest(baseDir + QStringLiteral("/item.jpg"), baseDir));
+        QVERIFY(!Backend::isPathWithinDirForTest(baseDir + QStringLiteral("/../outside/item.jpg"), baseDir));
+#ifndef Q_OS_WIN
+        const QString symOut = baseDir + QStringLiteral("/sym_out");
+        QVERIFY(QFile::link(outsideDir, symOut));
+        QVERIFY(!Backend::isPathWithinDirForTest(symOut + QStringLiteral("/secret.txt"), baseDir));
+
+        const QString danglingSym = baseDir + QStringLiteral("/dangling_sym");
+        QVERIFY(QFile::link(outsideDir + QStringLiteral("/nonexistent"), danglingSym));
+        QVERIFY(!Backend::isPathWithinDirForTest(danglingSym, baseDir));
+#endif
+
+        // isTrustedUpdateUrl restricts github.com strictly to /nertwork/bluepill/releases
+        QVERIFY(Backend::isTrustedUpdateUrl(QUrl(QStringLiteral("https://github.com/nertwork/bluepill/releases")), false));
+        QVERIFY(Backend::isTrustedUpdateUrl(QUrl(QStringLiteral("https://github.com/nertwork/bluepill/releases/tag/v1.2.17")), false));
+        QVERIFY(!Backend::isTrustedUpdateUrl(QUrl(QStringLiteral("https://github.com/evil/repo/releases/download/v1.0.0/a.deb")), false));
+        QVERIFY(!Backend::isTrustedUpdateUrl(QUrl(QStringLiteral("https://github.com/nertwork/other/releases/download/v1.0.0/a.deb")), false));
+        QVERIFY(!Backend::isTrustedUpdateUrl(QUrl(QStringLiteral("https://github.com/nertwork/bluepill/releases/../../evil/repo")), false));
+
+        // Semver validation
+        QVERIFY(Backend::isValidSemverVersion(QStringLiteral("1.2.17")));
+        QVERIFY(Backend::isValidSemverVersion(QStringLiteral("1.2.17-rc.1")));
+        QVERIFY(!Backend::isValidSemverVersion(QStringLiteral("1.2.17/../../evil")));
+        QVERIFY(!Backend::isValidSemverVersion(QStringLiteral("../evil")));
+
+        // downloadVerifiedClientPackage rejects traversal fallbackFileName
+        Backend b(false);
+        b.setStateFilePath(tempDir.filePath(QStringLiteral("state_upd_trav.json")));
+        b.setConfigFilePath(tempDir.filePath(QStringLiteral("config_upd_trav.json")));
+        b.setAllowLocalhostUpdatesForTest(true);
+        bool readyCalled = false;
+        b.downloadVerifiedClientPackageForTest(
+            QStringLiteral("http://127.0.0.1:9999/"),
+            QString(),
+            false,
+            QStringLiteral("../../evil.deb"),
+            false,
+            [&](const QString &, const std::shared_ptr<QTemporaryDir> &) { readyCalled = true; });
+        QCOMPARE(readyCalled, false);
+        QVERIFY(b.updateStatusText().contains(QStringLiteral("Invalid"), Qt::CaseInsensitive));
+
+        // sendAttachmentInternal sanitizes server-returned attachment guid so cache path cannot escape
+        QTcpServer mockSrv;
+        QVERIFY(mockSrv.listen(QHostAddress::LocalHost, 0));
+        QObject::connect(&mockSrv, &QTcpServer::newConnection, &mockSrv, [&]() {
+            while (mockSrv.hasPendingConnections()) {
+                QTcpSocket *s = mockSrv.nextPendingConnection();
+                QObject::connect(s, &QTcpSocket::readyRead, s, [s]() {
+                    const QByteArray raw = s->readAll();
+                    const QByteArray firstLine = raw.left(raw.indexOf('\n')).trimmed();
+                    QByteArray jsonBody = R"({"status":200,"data":[]})";
+                    if (firstLine.contains("/api/v1/message/attachment")) {
+                        jsonBody = R"({"status":200,"data":{"guid":"msg-att-trav-1","isSent":true,"attachments":[{"guid":"../../../escape_target","transferName":"memo.wav","mimeType":"audio/wav"}]}})";
+                    } else if (firstLine.contains("/api/v1/ping")) {
+                        jsonBody = R"({"status":200,"message":"pong","data":"pong"})";
+                    }
+                    s->write("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " +
+                             QByteArray::number(jsonBody.size()) + "\r\nConnection: close\r\n\r\n" + jsonBody);
+                    s->flush();
+                    s->disconnectFromHost();
+                });
+                QObject::connect(s, &QTcpSocket::disconnected, s, &QObject::deleteLater);
+            }
+        });
+
+        b.saveServerConfig(QStringLiteral("http://127.0.0.1:%1").arg(mockSrv.serverPort()), QString(), QStringLiteral("pw"));
+        const QString wavPath = tempDir.filePath(QStringLiteral("memo.wav"));
+        {
+            QFile wf(wavPath);
+            QVERIFY(wf.open(QIODevice::WriteOnly));
+            wf.write("RIFF");
+            wf.write(QByteArray::fromHex("2c000000"));
+            wf.write("WAVEfmt ");
+            wf.write(QByteArray::fromHex("1000000001000100803e0000007d000002001000"));
+            wf.write("data");
+            wf.write(QByteArray::fromHex("080000000100020003000400"));
+            wf.close();
+        }
+        QVERIFY(b.sendAttachment(QStringLiteral("iMessage;-;+14155550101"), wavPath));
+        QTRY_VERIFY_WITH_TIMEOUT(!b.cachedAttachmentUrl(QStringLiteral("../../../escape_target")).isEmpty(), 3000);
+        const QString cachedLocal = QUrl(b.cachedAttachmentUrl(QStringLiteral("../../../escape_target"))).toLocalFile();
+        const QString attCacheDir = tempDir.filePath(QStringLiteral(".cache/imsg/attachments"));
+        QVERIFY(Backend::isPathWithinDirForTest(cachedLocal, attCacheDir));
+        QVERIFY(!QFileInfo::exists(tempDir.filePath(QStringLiteral("escape_target_memo.wav"))));
+    }
+
+    void testErrorScrubbingOpenUrlAndExecAttachment() {
+        const QString scrubbed = Backend::sanitizeNetworkErrorString(
+            QStringLiteral("Error transferring https://relay.example.com/api?password=My%20Secret%21&x=1 - server replied"),
+            QStringLiteral("My Secret!"));
+        QVERIFY(!scrubbed.contains(QStringLiteral("My Secret!")));
+        QVERIFY(!scrubbed.contains(QStringLiteral("My%20Secret%21")));
+        QVERIFY(scrubbed.contains(QStringLiteral("[REDACTED]")));
+
+        // Scheme allowlist rejects file://, javascript:, smb://
+        QCOMPARE(Backend::normalizeExtractedHrefUrlForTest(QStringLiteral("https://example.com")), QStringLiteral("https://example.com"));
+        QCOMPARE(Backend::normalizeExtractedHrefUrlForTest(QStringLiteral("http://example.com")), QStringLiteral("http://example.com"));
+        QCOMPARE(Backend::normalizeExtractedHrefUrlForTest(QStringLiteral("mailto:user@example.com")), QStringLiteral("mailto:user@example.com"));
+        QCOMPARE(Backend::normalizeExtractedHrefUrlForTest(QStringLiteral("file:///etc/passwd")), QString());
+        QCOMPARE(Backend::normalizeExtractedHrefUrlForTest(QStringLiteral("file://attacker/share/x.exe")), QString());
+        QCOMPARE(Backend::normalizeExtractedHrefUrlForTest(QStringLiteral("javascript:alert(1)")), QString());
+        QCOMPARE(Backend::normalizeExtractedHrefUrlForTest(QStringLiteral("smb://evil/share")), QString());
+
+        // Executable attachment blocklist
+        QVERIFY(Backend::isBlockedExecutableAttachment(QStringLiteral("invoice.exe")));
+        QVERIFY(Backend::isBlockedExecutableAttachment(QStringLiteral("run.ps1")));
+        QVERIFY(Backend::isBlockedExecutableAttachment(QStringLiteral("evil.desktop")));
+        QVERIFY(Backend::isBlockedExecutableAttachment(QStringLiteral("payload.sh")));
+        QVERIFY(Backend::isBlockedExecutableAttachment(QStringLiteral("shortcut.lnk")));
+        QVERIFY(!Backend::isBlockedExecutableAttachment(QStringLiteral("document.pdf")));
+        QVERIFY(!Backend::isBlockedExecutableAttachment(QStringLiteral("photo.png")));
+
+        QTemporaryDir tempDir;
+        QVERIFY(tempDir.isValid());
+        ScopedTestHome testHome(tempDir.path());
+        Backend b(false);
+        b.setStateFilePath(tempDir.filePath(QStringLiteral("state_exec.json")));
+        const QString exePath = tempDir.filePath(QStringLiteral("payload.exe"));
+        {
+            QFile f(exePath);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write("MZ");
+            f.close();
+        }
+        b.cacheAttachmentPathForTest(QStringLiteral("att-exe-1"), exePath);
+        QSignalSpy toastSpy(&b, &Backend::toastMessage);
+        b.openAttachment(QStringLiteral("att-exe-1"), QStringLiteral("payload.exe"));
+        QCOMPARE(toastSpy.count(), 1);
+        QVERIFY(toastSpy.first().first().toString().contains(QStringLiteral("Blocked")));
+    }
+
+    void testSpellCheckerAuthHeaderAndNoQueryPassword() {
+        QTemporaryDir tempDir;
+        QVERIFY(tempDir.isValid());
+        ScopedTestHome testHome(tempDir.path());
+
+        QTcpServer mockSrv;
+        QVERIFY(mockSrv.listen(QHostAddress::LocalHost, 0));
+        QByteArray capturedRawReq;
+        QObject::connect(&mockSrv, &QTcpServer::newConnection, &mockSrv, [&]() {
+            while (mockSrv.hasPendingConnections()) {
+                QTcpSocket *s = mockSrv.nextPendingConnection();
+                QObject::connect(s, &QTcpSocket::readyRead, s, [&, s]() {
+                    capturedRawReq = s->readAll();
+                    const QByteArray respBody = R"({"status":200,"data":{"completions":["hello"],"grammar":[]}})";
+                    s->write("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " +
+                             QByteArray::number(respBody.size()) + "\r\nConnection: close\r\n\r\n" + respBody);
+                    s->flush();
+                    s->disconnectFromHost();
+                });
+                QObject::connect(s, &QTcpSocket::disconnected, s, &QObject::deleteLater);
+            }
+        });
+
+        SpellChecker sc;
+        sc.setUserDictionaryPathForTest(tempDir.filePath(QStringLiteral("dict.txt")));
+        sc.setSettingsFilePathForTest(tempDir.filePath(QStringLiteral("spell.json")));
+        sc.setAllowLocalhostRelayForTest(true);
+        sc.setAssistDebounceMsForTest(10);
+        sc.setRelayEndpoint(QStringLiteral("http://127.0.0.1:%1/").arg(mockSrv.serverPort()), QStringLiteral("relay-pw-123"));
+
+        QSignalSpy spy(&sc, &SpellChecker::assistChanged);
+        sc.requestAssist(QStringLiteral("hel"));
+        QTRY_COMPARE_WITH_TIMEOUT(spy.count(), 1, 3000);
+        const QByteArray firstLine = capturedRawReq.left(capturedRawReq.indexOf('\n'));
+        QVERIFY(!firstLine.contains("password="));
+        QVERIFY(capturedRawReq.toLower().contains("x-bluebubbles-auth: relay-pw-123"));
+    }
+
+    void testSaveContactEnvelopeClipboardPasteWavClampAndCacheFlushRace() {
+        QTemporaryDir tempDir;
+        QVERIFY(tempDir.isValid());
+        ScopedTestHome testHome(tempDir.path());
+
+        // 1. saveContact preserves {"status":200,"data":[...]} envelope format
+        const QString contactsDir = tempDir.filePath(QStringLiteral(".config/imsg"));
+        QVERIFY(QDir().mkpath(contactsDir));
+        const QString contactsPath = contactsDir + QStringLiteral("/contacts.json");
+        {
+            QFile cf(contactsPath);
+            QVERIFY(cf.open(QIODevice::WriteOnly));
+            cf.write(R"({"status":200,"data":[{"firstName":"Existing","lastName":"Person","phoneNumbers":[{"address":"+14155550001"}]}]})");
+            cf.close();
+        }
+        {
+            Backend b(false);
+            b.setStateFilePath(tempDir.filePath(QStringLiteral("state_sc.json")));
+            b.saveContact(QStringLiteral("Added"), QStringLiteral("Contact"), QStringLiteral("+14155550002"), QString());
+        }
+        {
+            QFile cf(contactsPath);
+            QVERIFY(cf.open(QIODevice::ReadOnly));
+            const QJsonDocument doc = QJsonDocument::fromJson(cf.readAll());
+            QVERIFY(doc.isObject());
+            const QJsonArray arr = doc.object().value(QStringLiteral("data")).toArray();
+            QCOMPARE(arr.size(), 2);
+            QCOMPARE(arr.at(0).toObject().value(QStringLiteral("firstName")).toString(), QStringLiteral("Existing"));
+            QCOMPARE(arr.at(1).toObject().value(QStringLiteral("firstName")).toString(), QStringLiteral("Added"));
+        }
+
+        // 2. wavDurationSeconds clamps crafted huge WAV headers <= 86400
+        const QString craftedWav = tempDir.filePath(QStringLiteral("crafted_huge.wav"));
+        {
+            QFile wf(craftedWav);
+            QVERIFY(wf.open(QIODevice::WriteOnly));
+            QByteArray hdr;
+            hdr.append("RIFF", 4);
+            hdr.append(QByteArray::fromHex("2c000000"));
+            hdr.append("WAVEfmt ", 8);
+            hdr.append(QByteArray::fromHex("10000000"));
+            hdr.append(QByteArray::fromHex("01000100"));
+            hdr.append(QByteArray::fromHex("01000000")); // sampleRate = 1
+            hdr.append(QByteArray::fromHex("01000000")); // byteRate = 1
+            hdr.append(QByteArray::fromHex("01000800"));
+            hdr.append("data", 4);
+            hdr.append(QByteArray::fromHex("ffffffff")); // 0xFFFFFFFF -> remainingBytes
+            hdr.append(QByteArray(100000, '\0'));       // 100,000 seconds at 1 byte/sec (> 86400)
+            wf.write(hdr);
+            wf.close();
+        }
+        QCOMPARE(Backend::wavDurationSeconds(craftedWav), 86400);
+
+        // 3. pasteClipboardImageToTempFile creates 0600 file in 0700 private dir and cleans up on ~Backend()
+        QString pastedBitmapPath;
+        if (QClipboard *cb = QGuiApplication::clipboard()) {
+            QImage img(16, 16, QImage::Format_ARGB32);
+            img.fill(Qt::red);
+            cb->setImage(img);
+            {
+                Backend bPaste(false);
+                bPaste.setStateFilePath(tempDir.filePath(QStringLiteral("state_paste_sec.json")));
+                pastedBitmapPath = bPaste.pasteClipboardImageToTempFile();
+                QVERIFY(!pastedBitmapPath.isEmpty());
+                QVERIFY(QFileInfo::exists(pastedBitmapPath));
+#ifndef Q_OS_WIN
+                const QFileDevice::Permissions fPerms = QFileInfo(pastedBitmapPath).permissions();
+                QVERIFY(!fPerms.testFlag(QFileDevice::ReadGroup));
+                QVERIFY(!fPerms.testFlag(QFileDevice::ReadOther));
+                const QFileDevice::Permissions dPerms = QFileInfo(QFileInfo(pastedBitmapPath).absolutePath()).permissions();
+                QVERIFY(!dPerms.testFlag(QFileDevice::ReadGroup));
+                QVERIFY(!dPerms.testFlag(QFileDevice::ReadOther));
+#endif
+            }
+            QVERIFY(!QFileInfo::exists(pastedBitmapPath));
+            cb->clear();
+        }
+
+        // 4. Concurrent async + destructor sync flushMessagesCacheNow never races or leaves stale data
+        const QString raceStatePath = tempDir.filePath(QStringLiteral("state_race.json"));
+        {
+            Backend bRace(false);
+            bRace.setStateFilePath(raceStatePath);
+            const QJsonObject chatObj{{QStringLiteral("guid"), QStringLiteral("iMessage;-;+14155550777")}, {QStringLiteral("style"), 45}};
+            bRace.ingestChatsMetadataForTest(QJsonArray{chatObj});
+            bRace.ingestMessagesForTest(QJsonArray{QJsonObject{
+                {QStringLiteral("guid"), QStringLiteral("msg-race-1")},
+                {QStringLiteral("text"), QStringLiteral("older")},
+                {QStringLiteral("dateCreated"), 1775860000000LL},
+                {QStringLiteral("chats"), QJsonArray{chatObj}}
+            }}, true);
+            bRace.flushMessagesCacheNow(true);
+            bRace.ingestMessagesForTest(QJsonArray{QJsonObject{
+                {QStringLiteral("guid"), QStringLiteral("msg-race-2")},
+                {QStringLiteral("text"), QStringLiteral("newest")},
+                {QStringLiteral("dateCreated"), 1775860005000LL},
+                {QStringLiteral("chats"), QJsonArray{chatObj}}
+            }}, true);
+            bRace.saveMessagesCache(); // arms m_saveCacheTimer so ~Backend() runs sync flushMessagesCacheNow(false)
+        }
+        {
+            Backend bVerify(false);
+            bVerify.setStateFilePath(raceStatePath);
+            QCOMPARE(bVerify.cachedMessageForTest(QStringLiteral("iMessage;-;+14155550777"), QStringLiteral("msg-race-2")).value(QStringLiteral("text")).toString(),
+                     QStringLiteral("newest"));
+        }
+    }
+
+    void testThemeOmarchyMissingModeAndSingleChangedSignal() {
+        QTemporaryDir tempDir;
+        QVERIFY(tempDir.isValid());
+        ScopedTestHome testHome(tempDir.path());
+
+        const QString omarchyDir = tempDir.filePath(QStringLiteral(".config/omarchy/current/theme"));
+        QVERIFY(QDir().mkpath(omarchyDir));
+        QFile tomlFile(omarchyDir + QStringLiteral("/colors.toml"));
+        QVERIFY(tomlFile.open(QIODevice::WriteOnly | QIODevice::Text));
+        tomlFile.write("background = "#11121a"\naccent = "#ff9e64"\n");
+        tomlFile.close();
+
+        Theme theme;
+        QSignalSpy changedSpy(&theme, &Theme::changed);
+        theme.reload();
+        QCOMPARE(changedSpy.count(), 1);
+        QCOMPARE(theme.isDark(), true);
+        QCOMPARE(theme.accent(), QColor(QStringLiteral("#ff9e64")));
+
+        // Accent-only colors.toml (no mode, no background) applies cleanly under Light system override
+        QVERIFY(tomlFile.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text));
+        tomlFile.write("accent = "#123456"\n");
+        tomlFile.close();
+        changedSpy.clear();
+        theme.setSystemColorSchemeForTest(true);
+        QCOMPARE(changedSpy.count(), 1);
+        QCOMPARE(theme.isDark(), false);
+        QCOMPARE(theme.accent(), QColor(QStringLiteral("#123456")));
+    }
+
+    void testSingleInstanceSocketPathAndCloudAuthIdleHandling() {
+#ifndef Q_OS_WIN
+        const QString resolved = Backend::resolveSingleInstanceSocketNameForTest(QStringLiteral("bluepill-unit-sock"));
+        QVERIFY(!resolved.isEmpty());
+        QVERIFY(QDir::isAbsolutePath(resolved));
+        QVERIFY(QFileInfo(resolved).absolutePath() != QStringLiteral("/tmp"));
+#endif
+
+        QTemporaryDir tempDir;
+        QVERIFY(tempDir.isValid());
+        ScopedTestHome testHome(tempDir.path());
+
+        Backend b(false);
+        b.setStateFilePath(tempDir.filePath(QStringLiteral("state_cloud_idle.json")));
+        b.setConfigFilePath(tempDir.filePath(QStringLiteral("config_cloud_idle.json")));
+        b.setSuppressDesktopBrowserOpenForTest(true);
+        b.startCloudSignIn();
+        const quint16 port = b.cloudSignInListenPortForTest();
+        QVERIFY(port >= 1024);
+        QCOMPARE(b.cloudSignInPending(), true);
+
+        // Stray /favicon.ico and empty /callback must NOT tear down m_cloudAuthServer
+        QTcpSocket stray;
+        stray.connectToHost(QHostAddress::LocalHost, port);
+        QVERIFY(stray.waitForConnected(2000));
+        stray.write("GET /callback HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        stray.flush();
+        QVERIFY(stray.waitForReadyRead(2000));
+        const QByteArray resp = stray.readAll();
+        QVERIFY(resp.startsWith("HTTP/1.1 400"));
+        QCOMPARE(b.cloudSignInPending(), true);
+        QCOMPARE(b.cloudSignInListenPortForTest(), port);
+        b.cancelCloudSignIn();
+    }
+
 };
 
 QTEST_MAIN(ImsgTests)

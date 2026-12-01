@@ -14,6 +14,7 @@ pkgbase = bluepill
 	depends = qt6-base
 	depends = qt6-declarative
 	depends = qt6-svg
+	depends = qt6-multimedia
 	depends = qt6-wayland
 	depends = libnotify
 	optdepends = libheif: Fast HEIC/HEIF photo attachment decoding
@@ -25,6 +26,6 @@ pkgbase = bluepill
 	replaces = imsg
 	options = !debug
 	source = bluepill-1.2.17.tar.gz::https://github.com/nertwork/bluepill/archive/refs/tags/v1.2.17.tar.gz
-	sha256sums = 3beeb0b1386f6cc5183106c25a9e72dca3b1c0a5c9c5cd23
+	sha256sums = 81186034e2c48595fe07179fefab57c3740c9743821c80ebc6d5cfb1d4ea4ca1
 
 pkgname = bluepill

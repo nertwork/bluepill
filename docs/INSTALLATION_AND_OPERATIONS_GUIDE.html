@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Installation & Operations Guide — BluePill Documentation</title>
     <meta name="description" content="BluePill documentation: Installation & Operations Guide. High-performance native Qt6 iMessage client for Linux and zero-Electron macOS relay.">
-    <link rel="canonical" href="https://bluepill.app/docs">
+    <link rel="canonical" href="https://nertwork.github.io/bluepill/INSTALLATION_AND_OPERATIONS_GUIDE.html">
     <link rel="icon" type="image/png" href="logo.png">
 
     <!-- Open Graph / Twitter -->
@@ -513,7 +513,7 @@ span.linenos.special { color: #000000; background-color: #ffffc0; padding-left: 
 </ul>
 </li>
 <li><a href="#4-built-in-web-ui-operations-web-tslugweb">4. Built-In Web UI Operations (/web &amp; /t/&lt;slug&gt;/web)</a><ul>
-<li><a href="#key-capabilities-hardening-in-the-web-ui-v1212">Key Capabilities &amp; Hardening in the Web UI (v1.2.12+):</a></li>
+<li><a href="#key-capabilities-hardening-in-the-web-ui-v1217">Key Capabilities &amp; Hardening in the Web UI (v1.2.17+):</a></li>
 </ul>
 </li>
 <li><a href="#5-complete-rest-rpc-api-reference">5. Complete REST &amp; RPC API Reference</a><ul>
@@ -912,7 +912,7 @@ brew install nertwork/tap/bluepill
 
 # Verify binary installation
 bluepill-server --version
-# Output: bluepill-server 1.2.12
+# Output: bluepill-server 1.2.17
 
 # Link your Mac to BluePill Cloud (opens https://bluepill.app/portal) &amp; start service
 bluepill-server login
@@ -926,7 +926,7 @@ bluepill-server update --confirm
 </code></pre>
 <blockquote>
 <p>[!NOTE]
-<strong>Hardened Mac Server Cloud Managed Updates (<code>v1.2.12+</code>):</strong> Strictly gated to Macs signed into BluePill Cloud (never phones home when self-hosted offline). <code>bluepill-server update --confirm</code> (or <code>POST /api/v1/server/update/apply</code> from the desktop client) first attempts <code>brew update</code> + <code>brew upgrade nertwork/tap/bluepill</code>. If Homebrew lacks <code>git</code>/Xcode CLT or the tap lags behind the latest GitHub release, it automatically falls back to downloading <code>SHA256SUMS.txt</code> and <code>bluepill-&lt;ver&gt;.all.bottle.tar.gz</code> over an HTTPS host allowlist with redirect verification (<code>_SafeRedirectHandler</code>), verifies the SHA256 digest and Python AST, atomically swaps <code>bluepill-server</code>, and performs a LaunchAgent-aware restart (<code>launchctl kickstart -k</code> for <code>com.nertwork.bluepill-server</code> or <code>homebrew.mxcl.bluepill</code>, falling back to <code>brew services restart bluepill</code>).</p>
+<strong>Hardened Mac Server Cloud Managed Updates (<code>v1.2.17+</code>):</strong> Strictly gated to Macs signed into BluePill Cloud (never phones home when self-hosted offline). <code>bluepill-server update --confirm</code> (or <code>POST /api/v1/server/update/apply</code> from the desktop client) first attempts <code>brew update</code> + <code>brew upgrade nertwork/tap/bluepill</code>. If Homebrew lacks <code>git</code>/Xcode CLT or the tap lags behind the latest GitHub release, it automatically falls back to downloading <code>SHA256SUMS.txt</code> and <code>bluepill-&lt;ver&gt;.all.bottle.tar.gz</code> over an HTTPS host allowlist with redirect verification (<code>_SafeRedirectHandler</code>), verifies the SHA256 digest and Python AST, atomically swaps <code>bluepill-server</code>, and performs a LaunchAgent-aware restart (<code>launchctl kickstart -k</code> for <code>com.nertwork.bluepill-server</code> or <code>homebrew.mxcl.bluepill</code>, falling back to <code>brew services restart bluepill</code>).</p>
 </blockquote>
 <p>Then open the <strong>BluePill Desktop Client</strong> on Linux or Windows and click <strong>"Sign in at bluepill.app →"</strong> (or <strong>"Try Live Demo"</strong>).</p>
 <hr />
@@ -1147,7 +1147,7 @@ EOF_PLIST
 <pre><code class="language-text">http://&lt;relay-host&gt;:1235/web
 </code></pre>
 <p>Or remotely through your BluePill Cloud Relay at <code>https://bluepill.app/t/&lt;slug&gt;/web</code> (or try the hosted sandbox instantly at <a href="https://bluepill.app/demo">https://bluepill.app/demo</a>; Cloud Relay portal at <a href="https://bluepill.app/signup">https://bluepill.app/signup</a>).</p>
-<h3 id="key-capabilities-hardening-in-the-web-ui-v1212">Key Capabilities &amp; Hardening in the Web UI (<code>v1.2.12+</code>):</h3>
+<h3 id="key-capabilities-hardening-in-the-web-ui-v1217">Key Capabilities &amp; Hardening in the Web UI (<code>v1.2.17+</code>):</h3>
 <ol>
 <li><strong>Authentication &amp; Security Hardening:</strong></li>
 <li>Auto-populates Cloud Relay credentials when signed into <code>bluepill.app</code>, or accepts your relay password via the auth modal / <code>localStorage</code> (clearing empty keys cleanly and showing inline invalid-password feedback).</li>

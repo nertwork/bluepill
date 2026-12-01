@@ -38,7 +38,7 @@ def get_version(repo_root: str) -> str:
                 m = re.search(r"project\s*\(\s*bluepill\s+VERSION\s+([0-9.]+)", line)
                 if m:
                     return m.group(1)
-    return "1.2.12"
+    return "1.2.17"
 
 
 def rewrite_doc_links_for_pages(html_text: str) -> str:
@@ -73,7 +73,7 @@ def update_index_versions(idx_text: str, version: str) -> str:
         f"BluePill-Setup-{version}-win64.exe",
         idx_text,
     )
-    canonical_root = '<link rel="canonical" href="https://bluepill.app/">'
+    canonical_root = '<link rel="canonical" href="https://nertwork.github.io/bluepill/">'
     if re.search(r'<link\s+rel="canonical"[^>]*>', idx_text, flags=re.IGNORECASE):
         idx_text = re.sub(
             r'<link\s+rel="canonical"[^>]*>',
@@ -136,8 +136,9 @@ def convert_and_embed_html(md_path: str, html_path: str, version: str) -> bool:
             html_page,
         )
 
-    # Consolidate search ranking onto official bluepill.app/docs
-    canonical_tag = '<link rel="canonical" href="https://bluepill.app/docs">'
+    # Self-referencing canonical matching og:url and sitemap.xml
+    page_name = os.path.basename(html_path)
+    canonical_tag = f'<link rel="canonical" href="https://nertwork.github.io/bluepill/{page_name}">'
     if re.search(r'<link\s+rel="canonical"[^>]*>', html_page, flags=re.IGNORECASE):
         html_page = re.sub(
             r'<link\s+rel="canonical"[^>]*>',

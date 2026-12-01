@@ -1,4 +1,4 @@
-QT += core gui widgets qml quick quickcontrols2 network testlib
+QT += core gui widgets qml quick quickcontrols2 network svg concurrent testlib
 qtHaveModule(multimedia) {
     QT += multimedia
     DEFINES += BLUEPILL_HAS_MULTIMEDIA=1
@@ -8,9 +8,10 @@ qtHaveModule(dbus) {
     DEFINES += BLUEPILL_HAS_DBUS=1
 }
 win32 {
-    LIBS += -lole32
+    LIBS += -ladvapi32 -lcrypt32 -lwinmm -lole32
 }
 CONFIG += c++20 testcase
+DEFINES += IMSG_UNIT_TEST=1
 
 TARGET = imsg_tests
 TEMPLATE = app

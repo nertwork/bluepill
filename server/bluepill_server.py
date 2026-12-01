@@ -70,6 +70,28 @@ LOG_RING: Deque[str] = collections.deque(maxlen=500)
 _LOG_LOCK = threading.Lock()
 
 
+def _atomic_write_json_file(dest_path: str, payload: Any, mode: int = 0o600, trailing_newline: bool = False) -> None:
+    parent = os.path.dirname(dest_path) or "."
+    os.makedirs(parent, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=".tmp_bp_", suffix=".json", dir=parent)
+    try:
+        os.chmod(tmp_path, mode)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(payload, f, indent=2)
+            if trailing_newline:
+                f.write("\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, dest_path)
+    except OSError:
+        if os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        raise
+
+
 class _CrossProcessStoreLock:
     """Re-entrant thread + cross-process flock guard for ~/.config/bluepill iCloud store JSON files."""
 
@@ -450,7 +472,7 @@ class SocketIOSession:
         self.sid = sid
         self.created_at = time.time()
         self.last_seen = time.time()
-        self.queue: List[str] = []
+        self.queue: Deque[str] = collections.deque(maxlen=256)
         self.cond = threading.Condition()
         self.closed = False
         self.icloud_authorized = bool(icloud_authorized)
@@ -497,7 +519,25 @@ class BluePillEngine:
             bb_config_db_path or "~/Library/Application Support/bluebubbles-server/config.db"
         )
         self.helper_port = helper_port
+        is_ephemeral = str(db_path or "").startswith("/nonexistent")
+        self._is_ephemeral: bool = is_ephemeral
+        self._server_cfg_lock = threading.Lock()
+        self.server_config_path: Optional[str] = (
+            None
+            if is_ephemeral
+            else os.path.expanduser(os.environ.get("BLUEPILL_SERVER_CONFIG") or "~/.config/bluepill/server.json")
+        )
         self.password = password or self._load_default_password()
+        self._auto_generated_password: bool = False
+        if enable_background_daemons and not is_ephemeral and not self.password:
+            gen_pw = secrets.token_urlsafe(24)
+            try:
+                save_server_password(gen_pw, path=self.server_config_path)
+                self.password = gen_pw
+                self._auto_generated_password = True
+            except OSError:
+                self.password = gen_pw
+                self._auto_generated_password = True
 
         self._contacts_cache: Optional[List[Dict[str, Any]]] = None
         self._contacts_cache_ts: float = 0.0
@@ -541,7 +581,6 @@ class BluePillEngine:
         self._tx_local = threading.local()
         self.deleted_chat_guids: set[str] = set()
         self.deleted_message_guids: set[str] = set()
-        is_ephemeral = str(db_path or "").startswith("/nonexistent")
         self._config_dir: str = (
             tempfile.mkdtemp(prefix="bluepill_ephemeral_")
             if is_ephemeral
@@ -560,6 +599,7 @@ class BluePillEngine:
             else os.path.expanduser("~/.cache/bluepill/icloud-photos")
         )
         self._photo_sync_lock = threading.Lock()
+        self._photos_cache_lock = threading.Lock()
         self._photo_sync_jobs: Dict[str, Dict[str, Any]] = {}
         self._active_photo_sync_job_id: Optional[str] = None
         self._photos_poster_cache: Dict[str, Tuple[str, str]] = {}
@@ -588,7 +628,6 @@ class BluePillEngine:
         self._photos_high_cpu_last_obs_ts: float = 0.0
         self._photos_high_cpu_last_sync_ms: Optional[int] = None
         self._photos_watcher_state: Dict[str, Any] = {"last_sig": None, "last_health_ts": 0.0}
-        self._is_ephemeral: bool = is_ephemeral
         self._pinning_plist_explicit: bool = bool(pinning_plist_path)
         self.deleted_state_path: Optional[str] = (
             None if is_ephemeral else os.path.expanduser("~/.config/bluepill/deleted_state.json")
@@ -600,11 +639,6 @@ class BluePillEngine:
         self.local_contacts_path: str = os.path.join(self._config_dir, "contacts.json")
         self.scheduled_messages_path: Optional[str] = (
             None if is_ephemeral else os.path.expanduser("~/.config/bluepill/scheduled_messages.json")
-        )
-        self.server_config_path: Optional[str] = (
-            None
-            if is_ephemeral
-            else os.path.expanduser(os.environ.get("BLUEPILL_SERVER_CONFIG") or "~/.config/bluepill/server.json")
         )
         self.enable_notes: bool = True
         self.enable_calendar: bool = True
@@ -653,6 +687,11 @@ class BluePillEngine:
         self._load_module_config()
 
         if enable_background_daemons:
+            if self._auto_generated_password:
+                self.logger.warning(
+                    "[auth] No API password configured; generated and saved random password to %s",
+                    self.server_config_path or "~/.config/bluepill/server.json",
+                )
             self.logger.info(
                 "[startup] BluePillEngine v%s initialized (db=%s helper_port=%d notes=%s calendar=%s photos=%s)",
                 VERSION,
@@ -733,21 +772,20 @@ class BluePillEngine:
             self.enable_photos = bool(photos)
         if persist and self.server_config_path:
             try:
-                existing: Dict[str, Any] = {}
-                if os.path.exists(self.server_config_path):
-                    try:
-                        with open(self.server_config_path, "r", encoding="utf-8") as f:
-                            loaded = json.load(f)
-                            if isinstance(loaded, dict):
-                                existing = loaded
-                    except Exception:
-                        existing = {}
-                existing["enableNotes"] = self.enable_notes
-                existing["enableCalendar"] = self.enable_calendar
-                existing["enablePhotos"] = self.enable_photos
-                os.makedirs(os.path.dirname(self.server_config_path), exist_ok=True)
-                with open(self.server_config_path, "w", encoding="utf-8") as f:
-                    json.dump(existing, f, indent=2)
+                with self._server_cfg_lock:
+                    existing: Dict[str, Any] = {}
+                    if os.path.exists(self.server_config_path):
+                        try:
+                            with open(self.server_config_path, "r", encoding="utf-8") as f:
+                                loaded = json.load(f)
+                                if isinstance(loaded, dict):
+                                    existing = loaded
+                        except Exception:
+                            existing = {}
+                    existing["enableNotes"] = self.enable_notes
+                    existing["enableCalendar"] = self.enable_calendar
+                    existing["enablePhotos"] = self.enable_photos
+                    _atomic_write_json_file(self.server_config_path, existing, mode=0o600, trailing_newline=True)
             except OSError as exc:
                 self.logger.warning("[config] Failed to save server.json: %s", exc)
         return {
@@ -1467,18 +1505,16 @@ class BluePillEngine:
     def _save_deleted_state(self) -> None:
         if not self.deleted_state_path:
             return
-        try:
-            os.makedirs(os.path.dirname(self.deleted_state_path), exist_ok=True)
-            payload = {
-                "deletedChats": sorted(self.deleted_chat_guids),
-                "deletedMessages": sorted(self.deleted_message_guids),
-                "updatedAt": int(time.time() * 1000),
-            }
-            with open(self.deleted_state_path, "w", encoding="utf-8") as f:
-                json.dump(payload, f, indent=2)
-            os.chmod(self.deleted_state_path, 0o600)
-        except Exception:
-            pass
+        with self._chat_state_lock:
+            try:
+                payload = {
+                    "deletedChats": sorted(self.deleted_chat_guids),
+                    "deletedMessages": sorted(self.deleted_message_guids),
+                    "updatedAt": int(time.time() * 1000),
+                }
+                _atomic_write_json_file(self.deleted_state_path, payload, mode=0o600)
+            except Exception:
+                pass
 
     def _load_chat_state(self) -> None:
         for cand in (
@@ -1529,9 +1565,7 @@ class BluePillEngine:
         if not self.chat_state_path:
             return
         with self._chat_state_lock:
-            tmp_path = f"{self.chat_state_path}.{uuid.uuid4().hex}.tmp"
             try:
-                os.makedirs(os.path.dirname(self.chat_state_path), exist_ok=True)
                 self.chat_state["messageEffects"] = dict(self.message_effects)
                 self.chat_state["customReactions"] = [dict(r) for r in self.custom_reactions]
                 payload = {
@@ -1545,18 +1579,10 @@ class BluePillEngine:
                     "messageEffects": dict(self.message_effects),
                     "updatedAt": int(time.time() * 1000),
                 }
-                with open(tmp_path, "w", encoding="utf-8") as f:
-                    json.dump(payload, f, indent=2)
-                os.chmod(tmp_path, 0o600)
-                os.replace(tmp_path, self.chat_state_path)
+                _atomic_write_json_file(self.chat_state_path, payload, mode=0o600)
             except OSError as exc:
                 if hasattr(self, "logger") and self.logger:
                     self.logger.warning("[chat-state] failed to save %s: %s", self.chat_state_path, exc)
-                try:
-                    if os.path.exists(tmp_path):
-                        os.remove(tmp_path)
-                except OSError:
-                    pass
 
     def _load_pin_overrides(self) -> None:
         if not self.pin_overrides_path or not os.path.exists(self.pin_overrides_path):
@@ -1584,26 +1610,16 @@ class BluePillEngine:
         if not self.pin_overrides_path:
             return
         with self._chat_state_lock:
-            tmp_path = f"{self.pin_overrides_path}.{uuid.uuid4().hex}.tmp"
             try:
-                os.makedirs(os.path.dirname(self.pin_overrides_path), exist_ok=True)
                 payload = {
                     "pinnedChatGuids": list(self.pinned_chat_guids),
                     "unpinnedChatGuids": sorted(self.unpinned_chat_guids),
                     "updatedAt": int(time.time() * 1000),
                 }
-                with open(tmp_path, "w", encoding="utf-8") as f:
-                    json.dump(payload, f, indent=2)
-                os.chmod(tmp_path, 0o600)
-                os.replace(tmp_path, self.pin_overrides_path)
+                _atomic_write_json_file(self.pin_overrides_path, payload, mode=0o600)
             except OSError as exc:
                 if hasattr(self, "logger") and self.logger:
                     self.logger.warning("[pin-overrides] failed to save %s: %s", self.pin_overrides_path, exc)
-                try:
-                    if os.path.exists(tmp_path):
-                        os.remove(tmp_path)
-                except OSError:
-                    pass
 
     def _load_scheduled_messages(self) -> None:
         if not self.scheduled_messages_path or not os.path.exists(self.scheduled_messages_path):
@@ -1620,12 +1636,7 @@ class BluePillEngine:
         if not self.scheduled_messages_path:
             return
         try:
-            os.makedirs(os.path.dirname(self.scheduled_messages_path), exist_ok=True)
-            tmp_path = self.scheduled_messages_path + ".tmp"
-            with open(tmp_path, "w", encoding="utf-8") as f:
-                json.dump({"scheduledMessages": self.scheduled_messages}, f, indent=2)
-            os.chmod(tmp_path, 0o600)
-            os.replace(tmp_path, self.scheduled_messages_path)
+            _atomic_write_json_file(self.scheduled_messages_path, {"scheduledMessages": list(self.scheduled_messages)}, mode=0o600)
         except OSError:
             pass
 
@@ -1642,13 +1653,18 @@ class BluePillEngine:
             time.sleep(1.0)
 
     def _load_default_password(self) -> str:
-        cfg_json = os.path.expanduser("~/.config/bluepill/server.json")
-        if os.path.exists(cfg_json):
+        env_cfg = os.environ.get("BLUEPILL_SERVER_CONFIG", "").strip()
+        cfg_json = self.server_config_path or (
+            os.path.expanduser(env_cfg) if env_cfg else os.path.expanduser("~/.config/bluepill/server.json")
+        )
+        if cfg_json and os.path.exists(cfg_json):
             try:
-                data = json.loads(open(cfg_json, "r", encoding="utf-8").read())
-                pw = str(data.get("password") or "").strip()
-                if pw:
-                    return pw
+                with open(cfg_json, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                if isinstance(data, dict):
+                    pw = str(data.get("password") or "").strip()
+                    if pw:
+                        return pw
             except Exception:
                 pass
         if os.path.exists(self.bb_config_db_path):
@@ -2574,22 +2590,11 @@ end run
         path = getattr(self, "local_contacts_path", "")
         if not path:
             return
-        tmp_path = f"{path}.{uuid.uuid4().hex}.tmp"
         try:
-            os.makedirs(os.path.dirname(path), exist_ok=True)
-            with open(tmp_path, "w", encoding="utf-8") as f:
-                json.dump(items, f, indent=2)
-                f.write("\n")
-            os.chmod(tmp_path, 0o600)
-            os.replace(tmp_path, path)
+            _atomic_write_json_file(path, items, mode=0o600, trailing_newline=True)
         except OSError as exc:
             if hasattr(self, "logger") and self.logger:
                 self.logger.warning("[contacts] failed to save local contacts %s: %s", path, exc)
-            try:
-                if os.path.exists(tmp_path):
-                    os.remove(tmp_path)
-            except OSError:
-                pass
 
     def _save_single_contact(self, item: Dict[str, Any]) -> Dict[str, Any]:
         if not isinstance(item, dict):
@@ -2613,7 +2618,7 @@ end run
         if sys.platform == "darwin" and not getattr(self, "_is_ephemeral", False):
             try:
                 proc = subprocess.run(
-                    ["osascript", "-e", self._SAVE_CONTACT_APPLESCRIPT, applescript_fn, ln, primary_phone, primary_email],
+                    ["/usr/bin/osascript", "-e", self._SAVE_CONTACT_APPLESCRIPT, "--", applescript_fn, ln, primary_phone, primary_email],
                     capture_output=True,
                     text=True,
                     timeout=10.0,
@@ -2714,10 +2719,12 @@ end run
 
     def query_pinned_chats(self) -> List[Dict[str, Any]]:
         """Parse ~/Library/Preferences/com.apple.messages.pinning.plist and resolve against chat.db."""
-        unpinned = set(self.unpinned_chat_guids)
-        raw_identifiers: List[str] = [
-            x for x in self.pinned_chat_guids if x not in unpinned
-        ]
+        with self._chat_state_lock:
+            unpinned = set(self.unpinned_chat_guids)
+            raw_identifiers = [
+                x for x in self.pinned_chat_guids if x not in unpinned
+            ]
+            deleted_chats_snap = set(self.deleted_chat_guids)
         if os.path.exists(self.pinning_plist_path):
             try:
                 with open(self.pinning_plist_path, "rb") as f:
@@ -2823,7 +2830,7 @@ end run
         filtered = [
             p
             for p in pins
-            if p.get("guid") not in self.deleted_chat_guids
+            if p.get("guid") not in deleted_chats_snap
             and p.get("guid") not in unpinned
             and p.get("chatIdentifier") not in unpinned
         ]
@@ -3296,6 +3303,13 @@ end run
                         )
 
             pinned_guids = {p["guid"] for p in self.query_pinned_chats()}
+            with self._chat_state_lock:
+                deleted_msgs_snap = set(self.deleted_message_guids)
+                deleted_chats_snap = set(self.deleted_chat_guids)
+                muted_chats_snap = set(self.muted_chat_guids)
+                archived_chats_snap = set(self.archived_chat_guids)
+                display_names_snap = dict(self.chat_display_names_override)
+                participants_snap = {k: list(v) for k, v in self.group_participants_override.items()}
 
             last_message_by_chat: Dict[int, Dict[str, Any]] = {}
             if chat_ids:
@@ -3322,7 +3336,7 @@ end run
                             if "item_type" in msg_cols
                             else ""
                         )
-                        del_guids = sorted({g for g in self.deleted_message_guids if g})
+                        del_guids = sorted({g for g in deleted_msgs_snap if g})
                         del_filter_m2 = ""
                         del_filter_m3 = ""
                         del_params: List[str] = []
@@ -3383,7 +3397,7 @@ end run
                                 cid_lm = int(lmr["chat_id"])
                                 m_guid = lmr["guid"] or ""
                                 norm_mg = m_guid.split("/", 1)[-1] if "/" in m_guid else m_guid
-                                if m_guid in self.deleted_message_guids or norm_mg in self.deleted_message_guids:
+                                if m_guid in deleted_msgs_snap or norm_mg in deleted_msgs_snap:
                                     continue
                                 raw_txt = lmr["text"]
                                 attr_b = lmr["attributedBody"]
@@ -3408,13 +3422,13 @@ end run
             for r in rows:
                 cid = int(r["rowid"])
                 guid = r["guid"] or ""
-                if guid in self.deleted_chat_guids:
+                if guid in deleted_chats_snap:
                     continue
                 last_read_ms = apple_ts_to_epoch_ms(r["last_read_message_timestamp"])
                 last_msg_ms = apple_ts_to_epoch_ms(r["last_message_date"])
                 row_parts = (
-                    [{"address": a, "service": r["service_name"] or "iMessage"} for a in self.group_participants_override[guid]]
-                    if guid in self.group_participants_override
+                    [{"address": a, "service": r["service_name"] or "iMessage"} for a in participants_snap[guid]]
+                    if guid in participants_snap
                     else participants_by_chat.get(cid, [])
                 )
                 merge_key = self._chat_merge_key(
@@ -3428,10 +3442,10 @@ end run
                         "style": int(r["style"] or 45),
                         "chatIdentifier": r["chat_identifier"] or "",
                         "serviceName": str(r["service_name"] or ""),
-                        "isArchived": bool(r["is_archived"]) or (guid in self.archived_chat_guids),
+                        "isArchived": bool(r["is_archived"]) or (guid in archived_chats_snap),
                         "isPinned": guid in pinned_guids,
-                        "isMuted": guid in self.muted_chat_guids,
-                        "displayName": self.chat_display_names_override.get(guid, r["display_name"] or ""),
+                        "isMuted": guid in muted_chats_snap,
+                        "displayName": display_names_snap.get(guid, r["display_name"] or ""),
                         "groupId": r["group_id"] or "",
                         "originalGroupId": r["original_group_id"] or "",
                         "lastReadMessageTimestamp": last_read_ms,
@@ -3909,13 +3923,13 @@ end run
             opt_cols = [
                 ("date_edited", "0"),
                 ("date_retracted", "0"),
-                ("expressive_send_style_id", ""),
-                ("associated_message_guid", ""),
+                ("expressive_send_style_id", "''"),
+                ("associated_message_guid", "''"),
                 ("associated_message_type", "0"),
-                ("associated_message_emoji", ""),
-                ("reply_to_guid", ""),
-                ("thread_originator_guid", ""),
-                ("thread_originator_part", ""),
+                ("associated_message_emoji", "''"),
+                ("reply_to_guid", "''"),
+                ("thread_originator_guid", "''"),
+                ("thread_originator_part", "''"),
                 ("was_delivered_quietly", "0"),
                 ("did_notify_recipient", "0"),
                 ("has_dd_results", "0"),
@@ -4018,7 +4032,7 @@ end run
         else:
             file_path: Optional[str] = None
             try:
-                resolved = self.resolve_attachment_file(clean_guid, convert_heic=False)
+                resolved = self.resolve_attachment_file(clean_guid, convert_heic=False, allow_photos_library=False)
                 if resolved:
                     file_path = resolved[0]
             except Exception:
@@ -4207,6 +4221,28 @@ end run
                 return tc
         return real_path, mime
 
+    def _is_allowed_attachment_path(self, real_path: str) -> bool:
+        if not real_path:
+            return False
+        allowed_roots = [
+            os.path.realpath(os.path.expanduser("~/Library/Messages/Attachments")),
+            os.path.realpath(os.path.expanduser("~/.cache/bluepill/outbound")),
+            os.path.realpath(os.path.expanduser("~/.cache/bluepill/attachments")),
+            os.path.realpath(self.icloud_photos_cache_dir),
+        ]
+        real_db = os.path.realpath(self.db_path) if self.db_path else ""
+        msg_root = os.path.realpath(os.path.expanduser("~/Library/Messages"))
+        if self._is_ephemeral:
+            allowed_roots.append(os.path.realpath(self._config_dir))
+        if real_db and not (real_db == msg_root or real_db.startswith(msg_root + os.sep)):
+            db_dir = os.path.dirname(real_db)
+            if db_dir and real_path != real_db:
+                allowed_roots.append(db_dir)
+        for root in allowed_roots:
+            if root and (real_path == root or real_path.startswith(root + os.sep)):
+                return True
+        return False
+
     def resolve_attachment_file(
         self,
         guid: str,
@@ -4217,8 +4253,10 @@ end run
         preview_only: bool = False,
     ) -> Optional[Tuple[str, str]]:
         clean_guid = urllib.parse.unquote(guid).strip()
-        if clean_guid in self._outbound_attachments:
-            cached_path, cached_mime = self._outbound_attachments[clean_guid]
+        with self._claim_lock:
+            outbound_hit = self._outbound_attachments.get(clean_guid)
+        if outbound_hit:
+            cached_path, cached_mime = outbound_hit
             if os.path.exists(cached_path):
                 return self._postprocess_resolved_attachment(
                     cached_path,
@@ -4227,8 +4265,10 @@ end run
                     resize=resize,
                     transcode_audio=transcode_audio,
                 )
-        if allow_photos_library and preview_only:
-            poster_cached = self._photos_poster_cache.get(clean_guid)
+        eff_photos = bool(allow_photos_library and self.enable_photos)
+        if eff_photos and preview_only:
+            with self._photos_cache_lock:
+                poster_cached = self._photos_poster_cache.get(clean_guid)
             if poster_cached and os.path.exists(poster_cached[0]):
                 return self._postprocess_resolved_attachment(
                     poster_cached[0],
@@ -4237,18 +4277,19 @@ end run
                     resize=resize,
                     transcode_audio=transcode_audio,
                 )
-        if allow_photos_library and not preview_only and clean_guid in self._photos_library_assets:
-            p_path, p_mime = self._photos_library_assets[clean_guid]
-            if os.path.exists(p_path):
+        if eff_photos and not preview_only:
+            with self._photos_cache_lock:
+                lib_hit = self._photos_library_assets.get(clean_guid)
+            if lib_hit and os.path.exists(lib_hit[0]):
                 return self._postprocess_resolved_attachment(
-                    p_path,
-                    p_mime,
+                    lib_hit[0],
+                    lib_hit[1],
                     convert_heic=convert_heic,
                     resize=resize,
                     transcode_audio=transcode_audio,
                 )
         if not os.path.exists(self.db_path):
-            if not allow_photos_library:
+            if not eff_photos:
                 return None
             photos_resolved = self._resolve_photos_library_asset(clean_guid, preview_only=preview_only)
             if not photos_resolved:
@@ -4298,7 +4339,7 @@ end run
             if row is None and rows:
                 row = rows[0]
             if not row:
-                if not allow_photos_library:
+                if not eff_photos:
                     return None
                 photos_resolved = self._resolve_photos_library_asset(clean_guid, preview_only=preview_only)
                 if not photos_resolved:
@@ -4312,7 +4353,7 @@ end run
                 )
             raw_path = os.path.expanduser(str(row["filename"] or ""))
             real_path = os.path.realpath(raw_path) if raw_path else ""
-            if not real_path or not os.path.exists(real_path):
+            if not real_path or not os.path.exists(real_path) or not self._is_allowed_attachment_path(real_path):
                 return None
             mime = (
                 row["mime_type"]
@@ -4407,6 +4448,7 @@ end run
                     "/usr/bin/osascript",
                     "-e",
                     "\n".join(script_lines),
+                    "--",
                     chat_guid,
                     target,
                     message or "",
@@ -4482,7 +4524,7 @@ end run
         ]
         try:
             res = subprocess.run(
-                ["/usr/bin/osascript", "-e", "\n".join(script_lines), service_type, message or "", *addresses],
+                ["/usr/bin/osascript", "-e", "\n".join(script_lines), "--", service_type, message or "", *addresses],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.PIPE,
                 timeout=10.0,
@@ -5216,7 +5258,10 @@ end run
         effect_id = self._normalize_effect_id(body.get("effectId") or body.get("expressiveSendStyleId") or "")
         subject = (body.get("subject") or "").strip()
         selected_guid = (body.get("selectedMessageGuid") or "").strip()
-        part_index = int(body.get("partIndex", 0) or 0)
+        try:
+            part_index = int(body.get("partIndex", 0) or 0)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("Invalid partIndex") from exc
         method_req = (body.get("method") or "private-api").strip().lower()
 
         effective_selected_guid = selected_guid
@@ -5815,7 +5860,8 @@ end run
         chat_guid = self._resolve_active_send_chat_guid(requested_chat_guid)
         temp_guid = str(fields.get("tempGuid") or f"temp-att-{uuid.uuid4()}").strip()
         raw_name = str(fields.get("name") or "attachment.png").strip()
-        safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", os.path.basename(raw_name)) or "attachment.png"
+        base_name = os.path.basename(raw_name.replace("\\", "/"))
+        safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", base_name).strip(".")[:180] or "attachment.png"
         caption = str(fields.get("message") or "").strip()
         effect_id = self._normalize_effect_id(fields.get("effectId") or fields.get("expressiveSendStyleId") or "")
         method_req = str(fields.get("method") or "private-api").strip().lower()
@@ -5874,9 +5920,14 @@ end run
             served_total_bytes = len(att_bytes)
 
         synth_att_guid = f"att-{folder_uuid}"
-        self._outbound_attachments[synth_att_guid] = (helper_file_path, mime_type)
-        if temp_guid:
-            self._outbound_attachments[temp_guid] = (helper_file_path, mime_type)
+        with self._claim_lock:
+            self._outbound_attachments[synth_att_guid] = (helper_file_path, mime_type)
+            if temp_guid and temp_guid not in self._outbound_attachments:
+                self._outbound_attachments[temp_guid] = (helper_file_path, mime_type)
+            while len(self._outbound_attachments) > 4096:
+                self._outbound_attachments.pop(next(iter(self._outbound_attachments)), None)
+            while len(self.temp_guid_by_guid) > 4096:
+                self.temp_guid_by_guid.pop(next(iter(self.temp_guid_by_guid)), None)
 
         measured_bars: List[float] = []
         measured_dur: float = 0.0
@@ -6171,7 +6222,10 @@ end run
         chat_guid = self._resolve_active_send_chat_guid(requested_chat_guid)
         selected_guid = (body.get("selectedMessageGuid") or "").strip()
         raw_reaction = (body.get("reaction") or "love").strip()
-        part_index = int(body.get("partIndex", 0) or 0)
+        try:
+            part_index = int(body.get("partIndex", 0) or 0)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("Invalid partIndex") from exc
 
         classic_emoji_aliases = {
             "❤️": "love",
@@ -6364,7 +6418,10 @@ end run
         chat_guid = self._message_action_chat_guid(msg_guid, body)
         if not chat_guid:
             return 404, {}, "Message not found"
-        part_index = int(body.get("partIndex", 0) or 0)
+        try:
+            part_index = int(body.get("partIndex", 0) or 0)
+        except (TypeError, ValueError):
+            return 400, {}, "Invalid partIndex"
         status, err = self._run_message_action(
             "edit-message",
             {
@@ -6382,7 +6439,10 @@ end run
         chat_guid = self._message_action_chat_guid(msg_guid, body)
         if not chat_guid:
             return 404, {}, "Message not found"
-        part_index = int(body.get("partIndex", 0) or 0)
+        try:
+            part_index = int(body.get("partIndex", 0) or 0)
+        except (TypeError, ValueError):
+            return 400, {}, "Invalid partIndex"
         status, err = self._run_message_action(
             "unsend-message",
             {"chatGuid": chat_guid, "messageGuid": msg_guid, "partIndex": part_index},
@@ -6446,11 +6506,13 @@ end run
                         conn.execute(f"DELETE FROM chat_message_join WHERE chat_id IN ({id_ph})", chat_ids)
                         conn.execute(f"DELETE FROM chat_handle_join WHERE chat_id IN ({id_ph})", chat_ids)
                         if msg_ids:
-                            m_ph = ",".join("?" for _ in msg_ids)
-                            conn.execute(
-                                f"DELETE FROM message WHERE ROWID IN ({m_ph}) AND ROWID NOT IN (SELECT message_id FROM chat_message_join)",
-                                msg_ids,
-                            )
+                            for batch_i in range(0, len(msg_ids), 500):
+                                batch_ids = msg_ids[batch_i : batch_i + 500]
+                                m_ph = ",".join("?" for _ in batch_ids)
+                                conn.execute(
+                                    f"DELETE FROM message WHERE ROWID IN ({m_ph}) AND ROWID NOT IN (SELECT message_id FROM chat_message_join)",
+                                    batch_ids,
+                                )
                         cur = conn.execute(f"DELETE FROM chat WHERE ROWID IN ({id_ph})", chat_ids)
                         db_deleted_chats = cur.rowcount if cur.rowcount is not None else len(chat_ids)
                         conn.commit()
@@ -6463,9 +6525,9 @@ end run
             for tg in target_guids:
                 self._send_helper_payload("delete-chat", {"chatGuid": tg})
             try:
-                esc_cg = cg.replace('\\', '\\\\').replace('"', '\\"')
+                del_script = 'on run argv\n  tell application "Messages" to delete chat id (item 1 of argv)\nend run'
                 subprocess.run(
-                    ["osascript", "-e", f'tell application "Messages" to delete chat id "{esc_cg}"'],
+                    ["/usr/bin/osascript", "-e", del_script, "--", cg],
                     capture_output=True,
                     timeout=3.0,
                 )
@@ -6520,59 +6582,61 @@ end run
         return {"deleted": True, "chatGuid": cg, "messageGuid": norm_mg, "dbDeleted": db_deleted}
 
     def get_chat_state(self) -> Dict[str, Any]:
-        return {
-            "pinnedChatGuids": list(self.pinned_chat_guids),
-            "mutedChatGuids": sorted(self.muted_chat_guids),
-            "archivedChatGuids": sorted(self.archived_chat_guids),
-            "displayNames": dict(self.chat_display_names_override),
-            "participants": dict(self.group_participants_override),
-            "messageEffects": dict(self.message_effects),
-        }
+        with self._chat_state_lock:
+            return {
+                "pinnedChatGuids": list(self.pinned_chat_guids),
+                "mutedChatGuids": sorted(self.muted_chat_guids),
+                "archivedChatGuids": sorted(self.archived_chat_guids),
+                "displayNames": dict(self.chat_display_names_override),
+                "participants": {k: list(v) for k, v in self.group_participants_override.items()},
+                "messageEffects": dict(self.message_effects),
+            }
 
     def update_chat_state(self, body: Dict[str, Any]) -> Dict[str, Any]:
-        if isinstance(body.get("pinnedChatGuids"), list):
-            self.pinned_chat_guids = [
-                str(x).strip() for x in body["pinnedChatGuids"] if str(x).strip()
-            ]
-            self.unpinned_chat_guids.difference_update(self.pinned_chat_guids)
-        if isinstance(body.get("mutedChatGuids"), list):
-            self.muted_chat_guids = {
-                str(x).strip() for x in body["mutedChatGuids"] if str(x).strip()
-            }
-        if isinstance(body.get("archivedChatGuids"), list):
-            self.archived_chat_guids = {
-                str(x).strip() for x in body["archivedChatGuids"] if str(x).strip()
-            }
-        if isinstance(body.get("messageEffects"), dict):
-            for k, v in body["messageEffects"].items():
-                if isinstance(k, str) and isinstance(v, str):
-                    self.message_effects[k] = v
-            self.chat_state["messageEffects"] = self.message_effects
-        cg = str(body.get("chatGuid") or "").strip()
-        if cg:
-            if "pin" in body:
-                if bool(body["pin"]):
-                    self.unpinned_chat_guids.discard(cg)
-                    if cg not in self.pinned_chat_guids:
-                        self.pinned_chat_guids.append(cg)
-                else:
-                    self.pinned_chat_guids = [x for x in self.pinned_chat_guids if x != cg]
-                    self.unpinned_chat_guids.add(cg)
-            if "mute" in body:
-                if bool(body["mute"]):
-                    self.muted_chat_guids.add(cg)
-                else:
-                    self.muted_chat_guids.discard(cg)
-            if "archive" in body:
-                if bool(body["archive"]):
-                    self.archived_chat_guids.add(cg)
-                else:
-                    self.archived_chat_guids.discard(cg)
-            if "displayName" in body and isinstance(body["displayName"], str):
-                self.chat_display_names_override[cg] = body["displayName"].strip()
-        self._save_chat_state()
-        self._save_pin_overrides()
-        state = self.get_chat_state()
+        with self._chat_state_lock:
+            if isinstance(body.get("pinnedChatGuids"), list):
+                self.pinned_chat_guids = [
+                    str(x).strip() for x in body["pinnedChatGuids"] if str(x).strip()
+                ]
+                self.unpinned_chat_guids.difference_update(self.pinned_chat_guids)
+            if isinstance(body.get("mutedChatGuids"), list):
+                self.muted_chat_guids = {
+                    str(x).strip() for x in body["mutedChatGuids"] if str(x).strip()
+                }
+            if isinstance(body.get("archivedChatGuids"), list):
+                self.archived_chat_guids = {
+                    str(x).strip() for x in body["archivedChatGuids"] if str(x).strip()
+                }
+            if isinstance(body.get("messageEffects"), dict):
+                for k, v in body["messageEffects"].items():
+                    if isinstance(k, str) and isinstance(v, str):
+                        self.message_effects[k] = v
+                self.chat_state["messageEffects"] = self.message_effects
+            cg = str(body.get("chatGuid") or "").strip()
+            if cg:
+                if "pin" in body:
+                    if bool(body["pin"]):
+                        self.unpinned_chat_guids.discard(cg)
+                        if cg not in self.pinned_chat_guids:
+                            self.pinned_chat_guids.append(cg)
+                    else:
+                        self.pinned_chat_guids = [x for x in self.pinned_chat_guids if x != cg]
+                        self.unpinned_chat_guids.add(cg)
+                if "mute" in body:
+                    if bool(body["mute"]):
+                        self.muted_chat_guids.add(cg)
+                    else:
+                        self.muted_chat_guids.discard(cg)
+                if "archive" in body:
+                    if bool(body["archive"]):
+                        self.archived_chat_guids.add(cg)
+                    else:
+                        self.archived_chat_guids.discard(cg)
+                if "displayName" in body and isinstance(body["displayName"], str):
+                    self.chat_display_names_override[cg] = body["displayName"].strip()
+            self._save_chat_state()
+            self._save_pin_overrides()
+            state = self.get_chat_state()
         self.broadcast_socketio("chat-state-updated", state)
         return state
 
@@ -6592,7 +6656,10 @@ end run
         chat_guid = str(body.get("chatGuid") or "").strip()
         message = str(body.get("message") or body.get("text") or "").strip()
         now_ms = int(time.time() * 1000)
-        send_at = int(body.get("sendAt") or body.get("sendAtMs") or body.get("scheduledAt") or (now_ms + 900_000))
+        try:
+            send_at = int(body.get("sendAt") or body.get("sendAtMs") or body.get("scheduledAt") or (now_ms + 900_000))
+        except (TypeError, ValueError) as exc:
+            raise ValueError("Invalid sendAt timestamp") from exc
         effect_id = self._normalize_effect_id(body.get("effectId") or body.get("expressiveSendStyleId") or "")
         reply_to = str(body.get("selectedMessageGuid") or body.get("replyToGuid") or "").strip()
         sched_id = str(body.get("id") or f"sched-{uuid.uuid4().hex[:12]}").strip()
@@ -6683,7 +6750,7 @@ end run
                         self.broadcast_socketio("scheduled-message-failed", item_failed)
                     else:
                         backoff_ms = min(300_000, 15_000 * (2 ** (retries - 1)))
-                        item_failed["scheduledFor"] = int(time.time() * 1000) + backoff_ms
+                        item_failed["sendAt"] = int(time.time() * 1000) + backoff_ms
                         failed_due.append(item_failed)
         finally:
             with self._scheduled_lock:
@@ -6714,12 +6781,14 @@ end run
         if not cg or not addr:
             return {"chatGuid": cg, "address": addr, "action": act, "participants": []}
 
-        cur_list = list(self.group_participants_override.get(cg, []))
-        if os.path.exists(self.db_path) and not cur_list:
+        db_seeded: Optional[List[str]] = None
+        with self._chat_state_lock:
+            has_override = cg in self.group_participants_override
+        if not has_override and os.path.exists(self.db_path):
             try:
                 chats = self.query_chats(limit=1, offset=0, chat_guid=cg, with_participants=True)
                 if chats:
-                    cur_list = [
+                    db_seeded = [
                         str(p.get("address") or "").strip()
                         for p in (chats[0].get("participants") or [])
                         if str(p.get("address") or "").strip()
@@ -6727,14 +6796,15 @@ end run
             except Exception:
                 pass
 
-        if act == "add":
-            if addr not in cur_list:
-                cur_list.append(addr)
-        else:
-            cur_list = [x for x in cur_list if x.lower() != addr.lower()]
         with self._chat_state_lock:
+            cur_list = list(self.group_participants_override.get(cg, db_seeded or []))
+            if act == "add":
+                if addr not in cur_list:
+                    cur_list.append(addr)
+            else:
+                cur_list = [x for x in cur_list if x.lower() != addr.lower()]
             self.group_participants_override[cg] = cur_list
-        self._save_chat_state()
+            self._save_chat_state()
 
         if os.path.exists(self.db_path):
             try:
@@ -7057,20 +7127,31 @@ end run
                     return real_cand
         return None
 
+    def _cache_photos_entry(self, cache: Dict[str, Tuple[str, str]], key: str, val: Tuple[str, str]) -> None:
+        with self._photos_cache_lock:
+            if key in cache:
+                cache.pop(key, None)
+            cache[key] = val
+            while len(cache) > 4096:
+                cache.pop(next(iter(cache)), None)
+
     def _resolve_photos_library_asset(
         self, guid: str, preview_only: bool = False
     ) -> Optional[Tuple[str, str]]:
+        if not self.enable_photos:
+            return None
         clean_guid = urllib.parse.unquote(guid).strip()
         if not clean_guid:
             return None
-        if preview_only:
-            cached_poster = self._photos_poster_cache.get(clean_guid)
-            if cached_poster and os.path.exists(cached_poster[0]):
-                return cached_poster
-        elif clean_guid in self._photos_library_assets:
-            cached_p, cached_m = self._photos_library_assets[clean_guid]
-            if os.path.exists(cached_p):
-                return cached_p, cached_m
+        with self._photos_cache_lock:
+            if preview_only:
+                cached_poster = self._photos_poster_cache.get(clean_guid)
+                if cached_poster and os.path.exists(cached_poster[0]):
+                    return cached_poster
+            else:
+                cached_lib = self._photos_library_assets.get(clean_guid)
+                if cached_lib and os.path.exists(cached_lib[0]):
+                    return cached_lib
         photos_lib = os.path.expanduser(self.photos_library_path)
         photos_db = os.path.join(photos_lib, "database", "Photos.sqlite")
         if not os.path.exists(photos_db):
@@ -7102,7 +7183,7 @@ end run
                 if preview_only and is_vid:
                     poster_cand = self._find_photos_library_poster_file(photos_lib, clean_guid, zdir)
                     if poster_cand:
-                        self._photos_poster_cache[clean_guid] = (poster_cand, "image/jpeg")
+                        self._cache_photos_entry(self._photos_poster_cache, clean_guid, (poster_cand, "image/jpeg"))
                         return poster_cand, "image/jpeg"
                 real_cand = self._find_photos_library_asset_file(
                     photos_lib,
@@ -7116,9 +7197,9 @@ end run
                     default_mime = "video/quicktime" if (is_vid and not preview_only) else "image/jpeg"
                     mime = mimetypes.guess_type(real_cand)[0] or default_mime
                     if preview_only and mime.startswith("image/"):
-                        self._photos_poster_cache[clean_guid] = (real_cand, mime)
+                        self._cache_photos_entry(self._photos_poster_cache, clean_guid, (real_cand, mime))
                     elif not preview_only:
-                        self._photos_library_assets[clean_guid] = (real_cand, mime)
+                        self._cache_photos_entry(self._photos_library_assets, clean_guid, (real_cand, mime))
                     return real_cand, mime
             finally:
                 pconn.close()
@@ -7190,9 +7271,9 @@ end run
         allow_helper: Optional[bool] = None,
     ) -> Dict[str, Any]:
         clean_guid = urllib.parse.unquote(guid).strip()
-        already = self.resolve_attachment_file(clean_guid)
+        already = self.resolve_attachment_file(clean_guid, allow_photos_library=self.enable_photos)
         if already:
-            return {"guid": clean_guid, "downloaded": True, "path": already[0], "mimeType": already[1]}
+            return {"guid": clean_guid, "downloaded": True, "mimeType": already[1]}
 
         should_try_helper = self._is_chat_attachment_guid(clean_guid) if allow_helper is None else bool(allow_helper)
         helper_ok = (
@@ -7245,7 +7326,7 @@ end run
 
             photos_lib = os.path.expanduser(self.photos_library_path)
             photos_db = os.path.join(photos_lib, "database", "Photos.sqlite")
-            if not fallback_used and os.path.exists(photos_db) and os.path.exists("/usr/bin/brctl"):
+            if self.enable_photos and not fallback_used and os.path.exists(photos_db) and os.path.exists("/usr/bin/brctl"):
                 try:
                     pconn = sqlite3.connect(f"file:{urllib.parse.quote(os.path.abspath(photos_db))}?mode=ro", uri=True)
                     try:
@@ -7281,13 +7362,13 @@ end run
         if (helper_ok or fallback_used) and sys.platform == "darwin":
             for _ in range(max(1, int(wait_attempts))):
                 time.sleep(0.35)
-                resolved = self.resolve_attachment_file(clean_guid)
+                resolved = self.resolve_attachment_file(clean_guid, allow_photos_library=self.enable_photos)
                 if resolved:
-                    return {"guid": clean_guid, "downloaded": True, "path": resolved[0], "mimeType": resolved[1]}
+                    return {"guid": clean_guid, "downloaded": True, "mimeType": resolved[1]}
 
-        resolved = self.resolve_attachment_file(clean_guid)
+        resolved = self.resolve_attachment_file(clean_guid, allow_photos_library=self.enable_photos)
         if resolved:
-            return {"guid": clean_guid, "downloaded": True, "path": resolved[0], "mimeType": resolved[1]}
+            return {"guid": clean_guid, "downloaded": True, "mimeType": resolved[1]}
         return {
             "guid": clean_guid,
             "downloaded": False,
@@ -7297,7 +7378,6 @@ end run
                 if not (helper_ok or fallback_used)
                 else "Attachment not yet downloaded from iCloud"
             ),
-            "path": "",
             "mimeType": "",
         }
 
@@ -7379,15 +7459,17 @@ end run
             real_p = os.path.realpath(file_path)
             st = os.stat(real_p)
             cache_key = (real_p, int(st.st_mtime_ns), int(st.st_size))
-            cached = self._image_dims_cache.get(cache_key)
+            with self._photos_cache_lock:
+                cached = self._image_dims_cache.get(cache_key)
             if cached is not None:
                 return cached
         except OSError:
             return 0, 0, False
         dims = self._get_image_dimensions(real_p)
-        if len(self._image_dims_cache) >= 4096:
-            self._image_dims_cache.clear()
-        self._image_dims_cache[cache_key] = dims
+        with self._photos_cache_lock:
+            if len(self._image_dims_cache) >= 4096:
+                self._image_dims_cache.clear()
+            self._image_dims_cache[cache_key] = dims
         return dims
 
     def query_icloud_photos(
@@ -7403,7 +7485,7 @@ end run
             return []
         effective_max = max(1, min(int(_max_limit or 250), 251))
         clamped_limit = max(1, min(int(limit or 48), effective_max))
-        clamped_offset = max(0, int(offset or 0))
+        clamped_offset = max(0, min(int(offset or 0), 10000))
         use_cursor = _cursor_state is not None
         window_limit = clamped_limit if use_cursor else (clamped_offset + clamped_limit)
         photos_lib = os.path.expanduser(self.photos_library_path)
@@ -7615,20 +7697,22 @@ end run
                                 raw_zdur = float(ar["_zdur"] or 0.0) if is_video else 0.0
                                 resolved_poster: Optional[str] = None
                                 if is_video:
-                                    cached_pair = self._photos_library_assets.get(zuuid)
+                                    with self._photos_cache_lock:
+                                        cached_pair = self._photos_library_assets.get(zuuid)
                                     if cached_pair and os.path.exists(cached_pair[0]):
                                         resolved_asset: Optional[str] = cached_pair[0]
                                     else:
                                         resolved_asset = self._find_photos_library_asset_file(
                                             photos_lib, zuuid, zfn, zdir, is_video=True, preview_only=False
                                         )
-                                    cached_poster = self._photos_poster_cache.get(zuuid)
+                                    with self._photos_cache_lock:
+                                        cached_poster = self._photos_poster_cache.get(zuuid)
                                     if cached_poster and os.path.exists(cached_poster[0]):
                                         resolved_poster = cached_poster[0]
                                     else:
                                         resolved_poster = self._find_photos_library_poster_file(photos_lib, zuuid, zdir)
                                         if resolved_poster:
-                                            self._photos_poster_cache[zuuid] = (resolved_poster, "image/jpeg")
+                                            self._cache_photos_entry(self._photos_poster_cache, zuuid, (resolved_poster, "image/jpeg"))
                                     dedup_key = resolved_asset or resolved_poster
                                     if dedup_key and photos_only:
                                         if dedup_key in seen_lib_paths:
@@ -7636,7 +7720,8 @@ end run
                                         seen_lib_paths.add(dedup_key)
                                     mime = mimetypes.guess_type(resolved_asset or zfn)[0] or "video/quicktime"
                                 else:
-                                    cached_pair = self._photos_library_assets.get(zuuid)
+                                    with self._photos_cache_lock:
+                                        cached_pair = self._photos_library_assets.get(zuuid)
                                     if cached_pair and os.path.exists(cached_pair[0]):
                                         resolved_asset = cached_pair[0]
                                     else:
@@ -7655,7 +7740,7 @@ end run
                                 zw = int(ar["_zw"] or 0)
                                 zh = int(ar["_zh"] or 0)
                                 if resolved_asset:
-                                    self._photos_library_assets[zuuid] = (resolved_asset, mime)
+                                    self._cache_photos_entry(self._photos_library_assets, zuuid, (resolved_asset, mime))
                                     try:
                                         size_bytes = int(os.path.getsize(resolved_asset))
                                     except OSError:
@@ -8960,11 +9045,22 @@ end run
             "METHOD:PUBLISH",
         ]
         now_dt = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        def _ics_escape(raw_val: Any, multiline: bool = False) -> str:
+            s = str(raw_val or "").replace("\r\n", "\n").replace("\r", "\n")
+            s = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", "", s)
+            s = s.replace("\\", "\\\\").replace(";", "\\;").replace(",", "\\,")
+            if multiline:
+                s = s.replace("\n", "\\n")
+            else:
+                s = s.replace("\n", " ")
+            return s.strip()
+
         for ev in events:
-            eid = ev.get("id", str(uuid.uuid4()))
-            title = str(ev.get("title", "")).replace("\n", " ").strip()
-            notes = str(ev.get("notes", "")).replace("\n", "\\n").strip()
-            loc = str(ev.get("location", "")).replace("\n", " ").strip()
+            raw_eid = str(ev.get("id") or uuid.uuid4())
+            eid = re.sub(r"[\r\n\x00-\x1f\x7f\s]+", "", raw_eid) or str(uuid.uuid4())
+            title = _ics_escape(ev.get("title", ""), multiline=False)
+            notes = _ics_escape(ev.get("notes", ""), multiline=True)
+            loc = _ics_escape(ev.get("location", ""), multiline=False)
             start_ms = int(ev.get("startMs", 0))
             end_ms = int(ev.get("endMs", start_ms + 3600000))
             all_day = bool(ev.get("allDay", False))
@@ -9206,6 +9302,10 @@ end run
         host = (parsed.hostname or "").strip().lower()
         if scheme != "https" or not host:
             raise ValueError(f"Untrusted update URL: {url!r}")
+        if host == "github.com":
+            if parsed.path.startswith("/nertwork/bluepill/releases/"):
+                return parsed.geturl()
+            raise ValueError(f"Untrusted GitHub update path: {parsed.path!r}")
         if (
             host in cls._TRUSTED_UPDATE_HOSTS
             or (host.endswith(".bluepill.app") and len(host) > len(".bluepill.app"))
@@ -9496,7 +9596,9 @@ end run
             raise ValueError('Explicit confirmation required ({"confirm": true})')
         status = self.get_update_status()
         method = str(status.get("method") or "standalone")
-        target_version = str(status.get("latest_version") or VERSION)
+        target_version = self._validate_update_version(str(status.get("latest_version") or VERSION))
+        if "-" in target_version or self._parse_semver(target_version) <= self._parse_semver(VERSION):
+            raise ValueError(f"No newer stable update available (current={VERSION}, target={target_version})")
         with self._update_lock:
             if self._update_state.get("applying"):
                 return {
@@ -9523,6 +9625,8 @@ end run
     def auto_update_once(self) -> Dict[str, Any]:
         if not self.auto_update or self._auto_update_pref is False:
             return {"checked": False, "applied": False, "reason": "disabled"}
+        if not self._is_cloud_relay_logged_in():
+            return {"checked": False, "applied": False, "reason": "not_cloud_logged_in"}
         st = self._fetch_updates_feed()
         latest = str(st.get("latest_version") or VERSION)
         if not st.get("update_available") or "-" in latest:
@@ -10362,7 +10466,16 @@ WEB_UI_HTML = r"""<!DOCTYPE html>
     }
     const BASE_PATH = detectBasePath();
     const KEY_STORAGE = BASE_PATH ? ('bluepill_key_' + BASE_PATH) : 'bluepill_key';
-    let apiKey = new URLSearchParams(location.search).get('password') || localStorage.getItem(KEY_STORAGE) || '';
+    const _urlParams = new URLSearchParams((typeof location !== 'undefined' && location.search) ? location.search : '');
+    const _queryPw = _urlParams.get('password') || '';
+    if (_queryPw && typeof window !== 'undefined' && window.history && typeof window.history.replaceState === 'function' && typeof URL !== 'undefined' && window.location && window.location.href) {
+      try {
+        const _cleanUrl = new URL(window.location.href);
+        _cleanUrl.searchParams.delete('password');
+        window.history.replaceState(null, '', _cleanUrl.pathname + _cleanUrl.search + _cleanUrl.hash);
+      } catch (_) {}
+    }
+    let apiKey = _queryPw || localStorage.getItem(KEY_STORAGE) || '';
     document.getElementById('apiKeyInput').value = apiKey;
     let activeChatGuid = '';
     let contactMap = {};
@@ -10907,6 +11020,7 @@ WEB_UI_HTML = r"""<!DOCTYPE html>
             img.onerror = () => {
               const fallback = document.createElement('a');
               fallback.href = apiUrl(`/api/v1/attachment/${encodeURIComponent(a.guid)}/download`);
+              fallback.download = tname;
               fallback.target = '_blank';
               fallback.rel = 'noopener noreferrer';
               fallback.className = 'pill';
@@ -10933,6 +11047,7 @@ WEB_UI_HTML = r"""<!DOCTYPE html>
           } else {
             const dl = document.createElement('a');
             dl.href = apiUrl(`/api/v1/attachment/${encodeURIComponent(a.guid)}/download`);
+            dl.download = tname;
             dl.target = '_blank';
             dl.rel = 'noopener noreferrer';
             dl.className = 'pill';
@@ -11874,7 +11989,7 @@ WEB_UI_HTML = r"""<!DOCTYPE html>
       const inp = document.getElementById('msgInput');
       if (inp) { inp.value = '📅 ' + ev.title + (d ? ' on ' + d : '') + (ev.location ? ' at ' + ev.location : ''); inp.focus(); }
     }
-    function downloadCalendarIcs() { window.open(apiUrl('/api/v1/icloud/calendar.ics'), '_blank'); }
+    function downloadCalendarIcs() { window.open(apiUrl('/api/v1/icloud/calendar.ics'), '_blank', 'noopener,noreferrer'); }
     function changeEventsPage(delta) { eventsPage = Math.max(0, eventsPage + delta); renderEventsList(); }
     function changeEventsPageSize(val) { eventsPageSize = Math.max(5, Number(val) || 25); eventsPage = 0; renderEventsList(); }
 
@@ -11988,7 +12103,7 @@ WEB_UI_HTML = r"""<!DOCTYPE html>
           previewBox.style.cssText = 'width:100%;height:170px;border-radius:10px;background:rgba(0,0,0,0.28);display:flex;align-items:center;justify-content:center;overflow:hidden;position:relative;cursor:pointer;';
           previewBox.addEventListener('click', () => {
             if (!isEvicted) {
-              if (isVideo) window.open(liveUrl, '_blank');
+              if (isVideo) window.open(liveUrl, '_blank', 'noopener,noreferrer');
               else openLightbox(p.name || p.guid, liveUrl);
             }
           });
@@ -12025,7 +12140,7 @@ WEB_UI_HTML = r"""<!DOCTYPE html>
             liveBtn.textContent = 'iCloud Only'; liveBtn.disabled = true;
           } else {
             liveBtn.textContent = isEvicted ? 'Unpurge' : (isVideo ? 'Play' : 'Open');
-            liveBtn.onclick = () => isVideo && !isEvicted ? window.open(liveUrl, '_blank') : downloadAttachmentLive(p.guid);
+            liveBtn.onclick = () => isVideo && !isEvicted ? window.open(liveUrl, '_blank', 'noopener,noreferrer') : downloadAttachmentLive(p.guid);
           }
           footerRow.appendChild(badgeEl); footerRow.appendChild(liveBtn);
           card.appendChild(previewBox); card.appendChild(nameEl); card.appendChild(footerRow);
@@ -12138,12 +12253,7 @@ def save_relay_config(cfg: Dict[str, Any], path: Optional[str] = None) -> str:
         "url": str(cfg.get("url") or DEFAULT_CLOUD_RELAY_URL).strip(),
         "token": str(cfg.get("token") or "").strip(),
     }
-    tmp_path = f"{cfg_path}.tmp.{os.getpid()}"
-    with open(tmp_path, "w", encoding="utf-8") as f:
-        json.dump(payload, f, indent=2)
-        f.write("\n")
-    os.chmod(tmp_path, 0o600)
-    os.replace(tmp_path, cfg_path)
+    _atomic_write_json_file(cfg_path, payload, mode=0o600, trailing_newline=True)
     return cfg_path
 
 
@@ -12166,12 +12276,7 @@ def save_server_password(password: str, path: Optional[str] = None) -> str:
         except Exception:
             existing = {}
     existing["password"] = str(password)
-    tmp_path = f"{cfg_path}.tmp.{os.getpid()}"
-    with open(tmp_path, "w", encoding="utf-8") as f:
-        json.dump(existing, f, indent=2)
-        f.write("\n")
-    os.chmod(tmp_path, 0o600)
-    os.replace(tmp_path, cfg_path)
+    _atomic_write_json_file(cfg_path, existing, mode=0o600, trailing_newline=True)
     return cfg_path
 
 
@@ -12451,10 +12556,7 @@ class BluePillTunnelClient:
         host = parsed.hostname or ""
         port = parsed.port or (443 if parsed.scheme == "wss" else 80)
         path = parsed.path if parsed.path and parsed.path != "/" else "/tunnel/connect"
-        query_dict = urllib.parse.parse_qs(parsed.query)
-        query_dict["token"] = [self.token]
-        query = urllib.parse.urlencode(query_dict, doseq=True)
-        request_target = f"{path}?{query}"
+        request_target = f"{path}?{parsed.query}" if parsed.query else path
 
         raw_sock = socket.create_connection((host, port), timeout=timeout_s)
         if parsed.scheme == "wss":
@@ -12468,11 +12570,13 @@ class BluePillTunnelClient:
 
         sec_key = base64.b64encode(os.urandom(16)).decode("ascii")
         host_header = f"{host}:{port}" if parsed.port else host
+        auth_line = f"Authorization: Bearer {self.token}\r\n" if self.token else ""
         req = (
             f"GET {request_target} HTTP/1.1\r\n"
             f"Host: {host_header}\r\n"
             f"Upgrade: websocket\r\n"
             f"Connection: Upgrade\r\n"
+            f"{auth_line}"
             f"Sec-WebSocket-Key: {sec_key}\r\n"
             f"Sec-WebSocket-Version: 13\r\n"
             f"User-Agent: bluepill-server/{VERSION}\r\n"
@@ -12608,7 +12712,7 @@ class BluePillTunnelClient:
         req_id = frame_msg.get("id", "")
         method = str(frame_msg.get("method", "GET")).upper()
         path = str(frame_msg.get("path", "/"))
-        headers = frame_msg.get("headers") or {}
+        raw_headers = frame_msg.get("headers")
         body_b64 = frame_msg.get("body_b64") or ""
 
         def _send_bad_req(err_code: str, message: str) -> None:
@@ -12628,6 +12732,14 @@ class BluePillTunnelClient:
             except OSError:
                 pass
 
+        if raw_headers is None:
+            headers: Dict[str, Any] = {}
+        elif not isinstance(raw_headers, dict):
+            _send_bad_req("invalid_headers", "Request headers must be a JSON object")
+            return
+        else:
+            headers = raw_headers
+
         if not path.startswith("/") or path.startswith("//"):
             _send_bad_req("invalid_path", "Invalid request path")
             return
@@ -12646,14 +12758,23 @@ class BluePillTunnelClient:
         fwd_headers = {
             str(k): str(v)
             for k, v in headers.items()
-            if str(k).lower() not in {"host", "content-length", "connection"}
+            if str(k).lower() not in {"host", "content-length", "connection", "transfer-encoding", "x-forwarded-proto"}
         }
         req = urllib.request.Request(target_url, data=body, headers=fwd_headers, method=method)
         ctx = self._local_ssl_context()
+
+        class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, req_obj, fp, code, msg, hdrs, newurl):  # type: ignore[override]
+                return None
+
+        handlers: List[Any] = [_NoRedirectHandler]
+        if ctx is not None:
+            handlers.append(urllib.request.HTTPSHandler(context=ctx))
+        opener = urllib.request.build_opener(*handlers)
         chunk_threshold = 262_144  # 256 KiB raw -> ~349 KiB base64 per WS frame
         max_ws = max(1_048_576, int(self._max_ws_bytes))
         try:
-            with urllib.request.urlopen(req, timeout=40.0, context=ctx) as resp:
+            with opener.open(req, timeout=40.0) as resp:
                 resp_status = resp.status
                 resp_headers = dict(resp.headers.items())
                 resp_body = resp.read(max_ws + 1)
@@ -12764,6 +12885,7 @@ class BluePillTunnelClient:
         hb_thread.start()
 
         fragments: List[bytes] = []
+        fragment_bytes = 0
         try:
             while not self._stop_event.is_set():
                 fin, opcode, payload = decode_ws_frame(sock)
@@ -12775,11 +12897,22 @@ class BluePillTunnelClient:
                     self.logger.info("[relay] Server requested WebSocket close")
                     break
                 if opcode in {WS_OPCODE_TEXT, WS_OPCODE_BINARY, WS_OPCODE_CONT}:
+                    if opcode in {WS_OPCODE_TEXT, WS_OPCODE_BINARY} and fragments:
+                        fragments.clear()
+                        fragment_bytes = 0
+                    elif opcode == WS_OPCODE_CONT and not fragments:
+                        continue
+                    fragment_bytes += len(payload)
+                    if fragment_bytes > MAX_WS_FRAME_BYTES or len(fragments) >= 1024:
+                        raise ValueError(
+                            f"Fragmented WebSocket message exceeds maximum {MAX_WS_FRAME_BYTES} bytes"
+                        )
                     fragments.append(payload)
                     if not fin:
                         continue
                     full_payload = b"".join(fragments)
                     fragments.clear()
+                    fragment_bytes = 0
                     try:
                         msg = json.loads(full_payload.decode("utf-8"))
                     except (ValueError, UnicodeDecodeError):
@@ -12841,7 +12974,12 @@ class FastThreadingHTTPServer(ThreadingHTTPServer):
     """Avoid reverse-DNS getfqdn() stall inside HTTPServer.server_bind() on macOS."""
 
     allow_reuse_address = True
+    daemon_threads = True
     ssl_context: Optional[ssl.SSLContext] = None
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        self._conn_sem = threading.BoundedSemaphore(128)
+        super().__init__(*args, **kwargs)
 
     def server_bind(self) -> None:
         self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -12851,23 +12989,36 @@ class FastThreadingHTTPServer(ThreadingHTTPServer):
         self.server_port = int(self.server_address[1])
 
     def finish_request(self, request: Any, client_address: Any) -> None:
-        if self.ssl_context is not None:
+        if not self._conn_sem.acquire(timeout=2.0):
             try:
-                request.settimeout(10.0)
-                tls_conn = self.ssl_context.wrap_socket(
-                    request,
-                    server_side=True,
-                    do_handshake_on_connect=False,
-                )
-                tls_conn.do_handshake()
-                request = tls_conn
-            except (ssl.SSLError, OSError):
+                request.close()
+            except OSError:
+                pass
+            return
+        try:
+            try:
+                request.settimeout(15.0)
+            except OSError:
+                pass
+            if self.ssl_context is not None:
                 try:
-                    request.close()
-                except OSError:
-                    pass
-                return
-        super().finish_request(request, client_address)
+                    request.settimeout(10.0)
+                    tls_conn = self.ssl_context.wrap_socket(
+                        request,
+                        server_side=True,
+                        do_handshake_on_connect=False,
+                    )
+                    tls_conn.do_handshake()
+                    request = tls_conn
+                except (ssl.SSLError, OSError):
+                    try:
+                        request.close()
+                    except OSError:
+                        pass
+                    return
+            super().finish_request(request, client_address)
+        finally:
+            self._conn_sem.release()
 
 
 class BluePillHTTPHandler(BaseHTTPRequestHandler):
@@ -12889,6 +13040,33 @@ class BluePillHTTPHandler(BaseHTTPRequestHandler):
                 elapsed_ms,
             )
 
+    def _allowed_cors_origin(self) -> Optional[str]:
+        origin = str(self.headers.get("Origin") or "").strip()
+        if not origin:
+            return None
+        explicit_raw = os.environ.get("BLUEPILL_CORS_ORIGINS", "").strip()
+        if explicit_raw:
+            allowed = {o.strip().rstrip("/") for o in explicit_raw.split(",") if o.strip()}
+            if origin.rstrip("/") in allowed:
+                return origin
+        try:
+            parsed_orig = urllib.parse.urlsplit(origin)
+            host_hdr = str(self.headers.get("Host") or "").strip().lower()
+            if parsed_orig.scheme in ("http", "https") and parsed_orig.netloc and host_hdr:
+                if parsed_orig.netloc.lower() == host_hdr:
+                    return origin
+        except Exception:
+            pass
+        return None
+
+    def _send_cors_headers(self) -> None:
+        origin = str(self.headers.get("Origin") or "").strip()
+        if origin:
+            self.send_header("Vary", "Origin")
+            allowed_origin = self._allowed_cors_origin()
+            if allowed_origin:
+                self.send_header("Access-Control-Allow-Origin", allowed_origin)
+
     def _send_json(
         self,
         status: int,
@@ -12904,7 +13082,8 @@ class BluePillHTTPHandler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self._send_cors_headers()
         self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-BlueBubbles-Auth, X-Password")
         self.end_headers()
@@ -12916,6 +13095,15 @@ class BluePillHTTPHandler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
+        self.send_header(
+            "Content-Security-Policy",
+            "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; "
+            "img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; "
+            "object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
+        )
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("X-Content-Type-Options", "nosniff")
         self.end_headers()
         if not head_only:
             self.wfile.write(body)
@@ -12961,7 +13149,7 @@ class BluePillHTTPHandler(BaseHTTPRequestHandler):
     def _check_auth(self, parsed_url: urllib.parse.ParseResult) -> bool:
         expected = self.engine.password
         if not expected:
-            return True
+            return False
         qs = urllib.parse.parse_qs(parsed_url.query)
         for key in ("password", "guid", "token", "api_key"):
             vals = qs.get(key)
@@ -13049,16 +13237,39 @@ class BluePillHTTPHandler(BaseHTTPRequestHandler):
                     fields[field_name] = payload.decode("utf-8", errors="replace")
         return fields
 
+    _SAFE_INLINE_IMAGE_MIMES = frozenset({
+        "image/jpeg",
+        "image/jpg",
+        "image/png",
+        "image/gif",
+        "image/webp",
+        "image/heic",
+        "image/heif",
+    })
+    _UNSAFE_INLINE_EXTS = (".svg", ".svgz", ".html", ".htm", ".xhtml", ".xml", ".mhtml", ".mht")
+
     def _send_attachment_common_headers(self, mime: str, file_path: str, content_len: int) -> None:
-        self.send_header("Content-Type", mime)
+        base_mime = str(mime or "application/octet-stream").split(";", 1)[0].strip().lower()
+        lower_path = str(file_path or "").lower()
+        is_safe_inline = (
+            not lower_path.endswith(self._UNSAFE_INLINE_EXTS)
+            and (
+                base_mime in self._SAFE_INLINE_IMAGE_MIMES
+                or base_mime.startswith("audio/")
+                or base_mime.startswith("video/")
+            )
+        )
+        served_mime = mime if is_safe_inline else "application/octet-stream"
+        self.send_header("Content-Type", served_mime)
         self.send_header("Accept-Ranges", "bytes")
         self.send_header("Content-Length", str(content_len))
         self.send_header("Cache-Control", "private, no-store")
-        self.send_header("Access-Control-Allow-Origin", "*")
+        self._send_cors_headers()
         self.send_header("X-Content-Type-Options", "nosniff")
-        if mime.lower().startswith("image/svg") or file_path.lower().endswith(".svg"):
-            self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; sandbox")
-            self.send_header("Content-Disposition", 'attachment; filename="attachment.svg"')
+        self.send_header("Content-Security-Policy", "default-src 'none'; sandbox")
+        if not is_safe_inline:
+            safe_dl_name = re.sub(r'[^A-Za-z0-9._-]', '_', os.path.basename(file_path or "attachment.bin")) or "attachment.bin"
+            self.send_header("Content-Disposition", f'attachment; filename="{safe_dl_name}"')
 
     def do_OPTIONS(self) -> None:
         self._req_t0 = time.time()
@@ -13136,7 +13347,17 @@ class BluePillHTTPHandler(BaseHTTPRequestHandler):
             sid = (qs.get("sid") or [""])[0]
             if not sid:
                 sid = uuid.uuid4().hex
+                now_ts = time.time()
                 with self.engine._sessions_lock:
+                    dead_sids = [
+                        k for k, v in self.engine._sessions.items()
+                        if (now_ts - v.last_seen) > 120.0
+                    ]
+                    for dk in dead_sids:
+                        self.engine._sessions.pop(dk, None)
+                    if len(self.engine._sessions) >= 256:
+                        self._send_json(503, None, "Too many active Socket.IO sessions")
+                        return
                     self.engine._sessions[sid] = SocketIOSession(sid, icloud_authorized=icloud_auth)
                 handshake = "0" + json.dumps(
                     {
@@ -13157,10 +13378,9 @@ class BluePillHTTPHandler(BaseHTTPRequestHandler):
             with self.engine._sessions_lock:
                 sess = self.engine._sessions.get(sid)
                 if not sess:
-                    sess = SocketIOSession(sid, icloud_authorized=icloud_auth)
-                    self.engine._sessions[sid] = sess
-                else:
-                    sess.icloud_authorized = icloud_auth
+                    self._send_json(400, None, "Invalid or expired Socket.IO session")
+                    return
+                sess.icloud_authorized = icloud_auth
             pkts = sess.pop_packets(timeout=self.engine.socketio_poll_timeout)
             if not icloud_auth:
                 pkts = [
@@ -13344,7 +13564,7 @@ class BluePillHTTPHandler(BaseHTTPRequestHandler):
                         self._log_http(416)
                         self.send_response(416)
                         self.send_header("Content-Range", f"bytes */{file_size}")
-                        self.send_header("Access-Control-Allow-Origin", "*")
+                        self._send_cors_headers()
                         self.end_headers()
                         return
                     remaining = (end_b - start_b) + 1
@@ -13423,7 +13643,7 @@ class BluePillHTTPHandler(BaseHTTPRequestHandler):
                 return
             qs = urllib.parse.parse_qs(parsed.query)
             lim = self._parse_int((qs.get("limit") or [None])[0], 48, lo=1, hi=250)
-            off = self._parse_int((qs.get("offset") or [None])[0], 0, lo=0)
+            off = self._parse_int((qs.get("offset") or [None])[0], 0, lo=0, hi=10000)
             src_param = str((qs.get("source") or [""])[0] or "").strip().lower()
             if not src_param:
                 photos_db_cand = os.path.join(
@@ -13552,7 +13772,7 @@ class BluePillHTTPHandler(BaseHTTPRequestHandler):
                 with self.engine._sessions_lock:
                     sess = self.engine._sessions.get(sid)
                     if sess:
-                        sess.enqueue(f'40{{"sid":"{sid}"}}')
+                        sess.enqueue('40' + json.dumps({'sid': sid}))
             raw = b"ok"
             self.send_response(200)
             self.send_header("Content-Type", "text/plain; charset=UTF-8")
@@ -13646,12 +13866,17 @@ class BluePillHTTPHandler(BaseHTTPRequestHandler):
         if path in ("/api/v1/message/text", "/api/v1/message/multipart"):
             try:
                 self._send_json(200, self.engine.send_text(body))
+            except ValueError as exc:
+                self._send_json(400, None, str(exc))
             except RuntimeError as exc:
                 self._send_json(500, None, str(exc))
             return
 
         if path == "/api/v1/message/react":
-            self._send_json(200, self.engine.send_reaction(body))
+            try:
+                self._send_json(200, self.engine.send_reaction(body))
+            except ValueError as exc:
+                self._send_json(400, None, str(exc))
             return
 
         m_edit = re.match(r"^/api/v1/message/([^/]+)/edit$", path)
@@ -13707,7 +13932,10 @@ class BluePillHTTPHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/v1/message/schedule":
-            self._send_json(200, self.engine.schedule_message(body), "Message scheduled")
+            try:
+                self._send_json(200, self.engine.schedule_message(body), "Message scheduled")
+            except ValueError as exc:
+                self._send_json(400, None, str(exc))
             return
 
         if path == "/api/v1/chat/state":
@@ -17325,8 +17553,13 @@ const collectText = (el) => [el.textContent || '', ...(el.children || []).map(co
         assert loaded_relay["enabled"] is True and loaded_relay["token"] == "bp_selftest_tok_123456"
 
         # Spin up a tiny loopback HTTP target + tiny RFC 6455 WS server to verify end-to-end tunnel forwarding
+        relay_eng = BluePillEngine(
+            db_path="/nonexistent/relay_selftest.db",
+            password="relay-selftest-secret",
+            enable_background_daemons=False,
+        )
         relay_http_srv = FastThreadingHTTPServer(("127.0.0.1", 0), BluePillHTTPHandler)
-        BluePillHTTPHandler.engine = engine
+        BluePillHTTPHandler.engine = relay_eng
         relay_http_port = relay_http_srv.server_address[1]
         threading.Thread(target=relay_http_srv.serve_forever, daemon=True).start()
 
@@ -17358,12 +17591,14 @@ const collectText = (el) => [el.textContent || '', ...(el.children || []).map(co
                 _f, _op, hb_raw = decode_ws_frame(conn)
                 ws_results["heartbeat"] = json.loads(hb_raw.decode("utf-8"))
                 conn.sendall(encode_ws_frame(json.dumps({"type": "heartbeat_ack"}).encode("utf-8"), mask=False))
+                ws_results["auth_hdr"] = re.search(r"Authorization:\s*Bearer\s+([^\r\n]+)", hdrs, re.I)
+                ws_results["req_line"] = hdrs.splitlines()[0] if hdrs else ""
                 # Forward /api/v1/ping through the tunnel
                 req_frame = {
                     "type": "http_req",
                     "id": "selftest-req-1",
                     "method": "GET",
-                    "path": f"/api/v1/ping?password={urllib.parse.quote(engine.password)}",
+                    "path": f"/api/v1/ping?password={urllib.parse.quote(relay_eng.password)}",
                     "headers": {},
                     "body_b64": "",
                 }
@@ -17378,7 +17613,7 @@ const collectText = (el) => [el.textContent || '', ...(el.children || []).map(co
             url=f"ws://127.0.0.1:{ws_port}/tunnel/connect",
             token="bp_selftest_tok_123456",
             local_url=f"http://127.0.0.1:{relay_http_port}",
-            local_password=engine.password,
+            local_password=relay_eng.password,
             heartbeat_interval=5.0,
         )
         try:
@@ -17389,7 +17624,10 @@ const collectText = (el) => [el.textContent || '', ...(el.children || []).map(co
             ws_srv_sock.close()
             relay_http_srv.shutdown()
             relay_http_srv.server_close()
+            shutil.rmtree(relay_eng._config_dir, ignore_errors=True)
 
+        assert ws_results.get("auth_hdr") and ws_results["auth_hdr"].group(1).strip() == "bp_selftest_tok_123456", ws_results
+        assert "token=" not in ws_results.get("req_line", ""), f"Token leaked in WS query string: {ws_results}"
         assert ws_results.get("heartbeat", {}).get("server_version") == VERSION, f"Bad tunnel heartbeat: {ws_results}"
         res_obj = ws_results.get("http_res") or {}
         assert res_obj.get("id") == "selftest-req-1" and res_obj.get("status") == 200, f"Bad tunnel http_res: {res_obj}"
@@ -17956,11 +18194,16 @@ const collectText = (el) => [el.textContent || '', ...(el.children || []).map(co
         try:
             os.environ["BLUEPILL_ALLOW_AUTO_UPDATE"] = "1"
             eng83 = BluePillEngine(db_path="/nonexistent/feat83.db", password="pw83", enable_background_daemons=False)
+            eng83._relay_config_path_override = os.path.join(eng83._config_dir, "relay.json")
             eng83._updates_feed_url = f"http://127.0.0.1:{feed_port}/api/v1/updates/latest"
             eng83._updates_feed_opener = lambda url, timeout: urllib.request.urlopen(url, timeout=timeout)  # type: ignore[attr-defined]
             eng83._detect_update_method = lambda: "homebrew"  # type: ignore[method-assign]
             applied_calls: List[Tuple[str, str, str]] = []
             eng83._run_server_update_worker = lambda m, v, c: applied_calls.append((m, v, c))  # type: ignore[method-assign]
+            # Must skip when not logged into BluePill Cloud
+            au_unauth = eng83.auto_update_once()
+            assert au_unauth.get("applied") is False and au_unauth.get("reason") == "not_cloud_logged_in", au_unauth
+            save_relay_config({"enabled": True, "url": DEFAULT_CLOUD_RELAY_URL, "token": "bp_83_tok"}, path=eng83._relay_config_path_override)
             au_res = eng83.auto_update_once()
             assert au_res.get("applied") is True and applied_calls == [(
                 "homebrew",
@@ -17975,6 +18218,228 @@ const collectText = (el) => [el.textContent || '', ...(el.children || []).map(co
                 os.environ["BLUEPILL_ALLOW_AUTO_UPDATE"] = orig_allow_auto
             feed_srv.shutdown()
             feed_srv.server_close()
+
+    # --- Selftest: Security hardening (C1 non-SVG attachment XSS, C2 BLUEPILL_SERVER_CONFIG + CORS + fail-closed, C3 osascript --, H1 WS fragment cap, H2 macOS 13/14 SQL, H3 containment + Photos gate, M2 backoff, M4 int validation, M5 ICS escape) ---
+    with tempfile.TemporaryDirectory(prefix="bp_sec_selftest_") as sec_dir:
+        sec_cfg = os.path.join(sec_dir, "custom_server.json")
+        save_server_password("cfg-env-secret", path=sec_cfg)
+        assert (os.stat(sec_cfg).st_mode & 0o777) == 0o600
+        old_env_cfg = os.environ.get("BLUEPILL_SERVER_CONFIG")
+        os.environ["BLUEPILL_SERVER_CONFIG"] = sec_cfg
+        try:
+            env_eng = BluePillEngine(db_path="/nonexistent/sec_env.db", password="", enable_background_daemons=False)
+            assert env_eng.password == "cfg-env-secret", f"BLUEPILL_SERVER_CONFIG ignored: {env_eng.password!r}"
+            env_eng.server_config_path = sec_cfg
+            env_eng.set_module_config(notes=False, persist=True)
+            assert (os.stat(sec_cfg).st_mode & 0o777) == 0o600
+            shutil.rmtree(env_eng._config_dir, ignore_errors=True)
+        finally:
+            if old_env_cfg is None:
+                os.environ.pop("BLUEPILL_SERVER_CONFIG", None)
+            else:
+                os.environ["BLUEPILL_SERVER_CONFIG"] = old_env_cfg
+
+        # C1 + C2 HTTP assertions (non-SVG HTML attachment sandbox/disposition, HTML security headers, fail-closed empty pw, CORS)
+        sec_db = os.path.join(sec_dir, "chat.db")
+        sconn = sqlite3.connect(sec_db)
+        sconn.executescript(
+            "CREATE TABLE chat (ROWID INTEGER PRIMARY KEY, guid TEXT, chat_identifier TEXT, display_name TEXT, style INTEGER, is_archived INTEGER DEFAULT 0, last_read_message_timestamp INTEGER DEFAULT 0);"
+            "CREATE TABLE message (ROWID INTEGER PRIMARY KEY, guid TEXT, text TEXT, attributedBody BLOB, subject TEXT, handle_id INTEGER, error INTEGER, date INTEGER, date_read INTEGER, date_delivered INTEGER, is_from_me INTEGER, is_read INTEGER, is_delivered INTEGER, is_sent INTEGER, item_type INTEGER, service TEXT);"
+            "CREATE TABLE handle (ROWID INTEGER PRIMARY KEY, id TEXT, service TEXT, country TEXT);"
+            "CREATE TABLE chat_message_join (chat_id INTEGER, message_id INTEGER, message_date INTEGER);"
+            "CREATE TABLE attachment (ROWID INTEGER PRIMARY KEY, guid TEXT, original_guid TEXT, created_date INTEGER DEFAULT 0, filename TEXT, uti TEXT, mime_type TEXT, total_bytes INTEGER, transfer_state INTEGER, transfer_name TEXT, is_outgoing INTEGER DEFAULT 0, is_sticker INTEGER DEFAULT 0, hide_attachment INTEGER DEFAULT 0);"
+            "CREATE TABLE message_attachment_join (message_id INTEGER, attachment_id INTEGER);"
+            "INSERT INTO chat VALUES (1, 'iMessage;-;+14155550100', '+14155550100', '', 45, 0, 0);"
+            "INSERT INTO message VALUES (1, 'm13-1', 'hello', NULL, '', 0, 0, 700000000000000000, 0, 0, 1, 1, 1, 1, 0, 'iMessage');"
+            "INSERT INTO chat_message_join VALUES (1, 1, 700000000000000000);"
+        )
+        evil_html = os.path.join(sec_dir, "payload.html")
+        with open(evil_html, "wb") as hf:
+            hf.write(b"<script>alert(1)</script>")
+        sconn.execute(
+            "INSERT INTO attachment VALUES (1, 'att-html-1', 'att-html-1', 0, ?, 'public.html', 'text/html', 25, 5, 'payload.html', 0, 0, 0)",
+            (evil_html,),
+        )
+        sconn.execute(
+            "INSERT INTO attachment VALUES (2, 'att-etc-1', 'att-etc-1', 0, '/etc/passwd', 'public.plain-text', 'text/plain', 10, 5, 'passwd', 0, 0, 0)"
+        )
+        sconn.commit()
+        sconn.close()
+
+        sec_eng = BluePillEngine(db_path=sec_db, password="sec-pw", enable_background_daemons=False)
+        sec_eng._is_ephemeral = True
+        sec_eng._config_dir = sec_dir
+        # H2: macOS 13/14 schema lacking optional columns must NOT raise OperationalError
+        m13_rows = sec_eng.query_messages({"limit": 10})
+        assert len(m13_rows) == 1 and m13_rows[0]["guid"] == "m13-1", m13_rows
+        # H3: attachment containment blocks /etc/passwd while allowing db_dir attachment
+        assert sec_eng.resolve_attachment_file("att-etc-1", allow_photos_library=False) is None
+        assert sec_eng.resolve_attachment_file("att-html-1", allow_photos_library=False) is not None
+        # H3: Photos disabled blocks Photos library resolution and waveform fallback
+        sec_eng.enable_photos = False
+        assert sec_eng._resolve_photos_library_asset("any-uuid") is None
+
+        # C3: osascript invocations include "--" delimiter before user args
+        osa_cmds: List[List[str]] = []
+        orig_plat_osa = sys.platform
+        orig_run_osa = subprocess.run
+        try:
+            sys.platform = "darwin"  # type: ignore[misc]
+            subprocess.run = lambda cmd, **_kw: osa_cmds.append(list(cmd)) or subprocess.CompletedProcess(cmd, 0, "", "")  # type: ignore[assignment]
+            sec_eng._send_via_applescript("-e", "-eEvil")
+            sec_eng.delete_chat("-eEvil")
+            assert len(osa_cmds) == 2 and "--" in osa_cmds[0] and "--" in osa_cmds[1], osa_cmds
+            assert osa_cmds[0][osa_cmds[0].index("--") + 1] == "-e", osa_cmds[0]
+            assert osa_cmds[1][osa_cmds[1].index("--") + 1] == "-eEvil", osa_cmds[1]
+        finally:
+            sys.platform = orig_plat_osa  # type: ignore[misc]
+            subprocess.run = orig_run_osa  # type: ignore[assignment]
+
+        # M2: scheduled retry backoff writes sendAt
+        sec_eng.scheduled_messages = [{
+            "id": "sched-retry-1",
+            "chatGuid": "iMessage;-;+14155550100",
+            "message": "retry",
+            "sendAt": int(time.time() * 1000) - 1000,
+            "status": "scheduled",
+        }]
+        orig_sec_send_text = sec_eng.send_text
+        sec_eng.send_text = lambda _b: (_ for _ in ()).throw(RuntimeError("Private API helper disconnected"))  # type: ignore[method-assign]
+        try:
+            sec_eng.dispatch_due_scheduled_messages()
+        finally:
+            sec_eng.send_text = orig_sec_send_text
+        assert len(sec_eng.scheduled_messages) == 1
+        assert sec_eng.scheduled_messages[0]["sendAt"] > int(time.time() * 1000) + 5000, sec_eng.scheduled_messages[0]
+
+        # M5: ICS escaping prevents CRLF property injection
+        sec_eng.query_icloud_events = lambda **kw: [{  # type: ignore[method-assign]
+            "id": "evt-1\r\nX-INJECT:bad",
+            "title": "Team\r\nSUMMARY:Fake",
+            "notes": "line1\nline2;a,b",
+            "location": "Room 1\r\nATTENDEE:evil",
+            "startMs": 1700000000000,
+            "endMs": 1700003600000,
+        }]
+        ics_safe = sec_eng.generate_calendar_ics()
+        assert "\nX-INJECT:" not in ics_safe and "\nATTENDEE:" not in ics_safe and "\nSUMMARY:Fake" not in ics_safe, ics_safe
+
+        BluePillHTTPHandler.engine = sec_eng
+        sec_srv = FastThreadingHTTPServer(("127.0.0.1", 0), BluePillHTTPHandler)
+        sec_port = sec_srv.server_address[1]
+        threading.Thread(target=sec_srv.serve_forever, daemon=True).start()
+        try:
+            # C1: HTML attachment gets sandbox CSP + attachment disposition + octet-stream
+            with urllib.request.urlopen(
+                f"http://127.0.0.1:{sec_port}/api/v1/attachment/att-html-1/download?password=sec-pw",
+                timeout=5.0,
+            ) as att_r:
+                assert "sandbox" in (att_r.headers.get("Content-Security-Policy") or "")
+                assert "attachment" in (att_r.headers.get("Content-Disposition") or "")
+                assert att_r.headers.get("Content-Type") == "application/octet-stream"
+                assert att_r.headers.get("Access-Control-Allow-Origin") is None
+
+            # C1: Web UI HTML includes security headers
+            with urllib.request.urlopen(f"http://127.0.0.1:{sec_port}/web", timeout=5.0) as web_r:
+                assert web_r.headers.get("X-Frame-Options") == "DENY"
+                assert web_r.headers.get("Referrer-Policy") == "no-referrer"
+                assert web_r.headers.get("X-Content-Type-Options") == "nosniff"
+                assert "object-src 'none'" in (web_r.headers.get("Content-Security-Policy") or "")
+
+            # C2: Cross-origin Origin rejected, same-origin allowed
+            cross_req = urllib.request.Request(
+                f"http://127.0.0.1:{sec_port}/api/v1/ping?password=sec-pw",
+                headers={"Origin": "https://evil.example.com"},
+            )
+            with urllib.request.urlopen(cross_req, timeout=5.0) as cr:
+                assert cr.headers.get("Access-Control-Allow-Origin") is None
+            same_req = urllib.request.Request(
+                f"http://127.0.0.1:{sec_port}/api/v1/ping?password=sec-pw",
+                headers={"Origin": f"http://127.0.0.1:{sec_port}"},
+            )
+            with urllib.request.urlopen(same_req, timeout=5.0) as sr:
+                assert sr.headers.get("Access-Control-Allow-Origin") == f"http://127.0.0.1:{sec_port}"
+
+            # C2: Empty password fails closed (401)
+            sec_eng.password = ""
+            try:
+                urllib.request.urlopen(f"http://127.0.0.1:{sec_port}/api/v1/ping", timeout=5.0)
+                raise AssertionError("Expected 401 when engine.password is empty")
+            except urllib.error.HTTPError as herr:
+                assert herr.code == 401
+            sec_eng.password = "sec-pw"
+
+            # M4: Invalid partIndex returns 400 (not 500)
+            bad_int_req = urllib.request.Request(
+                f"http://127.0.0.1:{sec_port}/api/v1/message/text?password=sec-pw",
+                data=json.dumps({"chatGuid": "iMessage;-;+1", "message": "hi", "partIndex": "abc"}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            try:
+                urllib.request.urlopen(bad_int_req, timeout=5.0)
+                raise AssertionError("Expected 400 on invalid partIndex")
+            except urllib.error.HTTPError as herr:
+                assert herr.code == 400, f"Expected 400, got {herr.code}"
+
+            # M3: Unknown Socket.IO sid rejected with 400
+            try:
+                urllib.request.urlopen(
+                    f"http://127.0.0.1:{sec_port}/socket.io?EIO=4&transport=polling&sid=forged-sid&password=sec-pw",
+                    timeout=5.0,
+                )
+                raise AssertionError("Expected 400 for unknown Socket.IO sid")
+            except urllib.error.HTTPError as herr:
+                assert herr.code == 400, f"Expected 400, got {herr.code}"
+        finally:
+            sec_srv.shutdown()
+            sec_srv.server_close()
+
+        # C3: Untrusted GitHub repo URL rejected
+        try:
+            BluePillEngine._validate_update_url("https://github.com/evil/repo/releases/download/v1.0.0/x.tar.gz")
+            raise AssertionError("Expected ValueError for non-nertwork GitHub update URL")
+        except ValueError:
+            pass
+
+        # H1: Cumulative WS fragment cap in BluePillTunnelClient.run_once()
+        frag_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        frag_sock.bind(("127.0.0.1", 0))
+        frag_sock.listen(1)
+        frag_port = frag_sock.getsockname()[1]
+
+        def _frag_ws_srv() -> None:
+            conn, _ = frag_sock.accept()
+            with conn:
+                conn.settimeout(5.0)
+                buf = bytearray()
+                while b"\r\n\r\n" not in buf:
+                    buf.extend(conn.recv(4096))
+                m_key = re.search(r"Sec-WebSocket-Key:\s*([^\r\n]+)", buf.decode("iso-8859-1"), re.I)
+                acc = compute_ws_accept_key(m_key.group(1).strip()) if m_key else ""
+                conn.sendall(
+                    f"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {acc}\r\n\r\n".encode("ascii")
+                )
+                decode_ws_frame(conn)
+                chunk = b"A" * (9 * 1024 * 1024)
+                f1 = bytearray(encode_ws_frame(chunk, opcode=WS_OPCODE_TEXT, mask=False))
+                f1[0] &= 0x7F  # fin=0
+                f2 = encode_ws_frame(chunk, opcode=WS_OPCODE_CONT, mask=False)
+                conn.sendall(bytes(f1) + f2)
+
+        ft = threading.Thread(target=_frag_ws_srv, daemon=True)
+        ft.start()
+        frag_cli = BluePillTunnelClient(url=f"ws://127.0.0.1:{frag_port}/tunnel/connect", token="t", local_url="http://127.0.0.1:1")
+        try:
+            try:
+                frag_cli.run_once()
+                raise AssertionError("Expected ValueError for oversized fragmented WS message")
+            except ValueError as v_exc:
+                assert "Fragmented WebSocket message" in str(v_exc), v_exc
+        finally:
+            frag_cli.stop()
+            ft.join(timeout=3.0)
+            frag_sock.close()
 
     info = engine.get_server_info()
     print(

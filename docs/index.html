@@ -6,14 +6,14 @@
     <title>BluePill — Native Qt6 Linux iMessage Client, Web UI & Zero-Electron macOS Relay (BlueBubbles / OpenBubbles Alternative)</title>
     <meta name="description" content="BluePill is an ultra-fast, native Qt6 C++ / QML iMessage client for Linux (Wayland/X11) and zero-Electron macOS relay server. Direct SSH transport, voice memo waveforms, tapbacks, scheduled messages, and embedded Web UI.">
     <meta name="keywords" content="iMessage on Linux, BlueBubbles alternative, OpenBubbles Linux, Arch Linux iMessage, Wayland Hyprland iMessage client, macOS iMessage relay server, Qt6 iMessage, Apple iMessage on Ubuntu">
-    <link rel="canonical" href="https://bluepill.app/">
+    <link rel="canonical" href="https://nertwork.github.io/bluepill/">
     <link rel="icon" type="image/png" href="logo.png">
 
     <!-- Open Graph / Facebook -->
     <meta property="og:type" content="website">
     <meta property="og:url" content="https://nertwork.github.io/bluepill/">
     <meta property="og:title" content="BluePill — Native Qt6 Linux iMessage Client & Zero-Electron macOS Relay">
-    <meta property="og:description" content="Ultra-fast native Qt6 C++ / QML iMessage client for Linux (<35MB RAM) with a zero-Electron macOS relay server (<15MB RAM). Direct SSH, 28-bar voice memo waveforms, and full Wayland support.">
+    <meta property="og:description" content="Ultra-fast native Qt6 C++ / QML iMessage client for Linux (~48 MB RAM) with a zero-Electron macOS relay server (~18 MB RAM). Direct SSH, 28-bar voice memo waveforms, and full Wayland support.">
     <meta property="og:image" content="https://nertwork.github.io/bluepill/screenshot.png">
 
     <!-- Twitter Card -->
@@ -52,10 +52,10 @@
         {
           "@type": "TechArticle",
           "@id": "https://nertwork.github.io/bluepill/#article",
-          "headline": "Why We Built BluePill: Replacing 600 MB Electron BlueBubbles with a 15 MB Native Python & Qt6 Stack",
+          "headline": "Why We Built BluePill: Replacing 600 MB Electron BlueBubbles with an 18 MB Native Python & Qt6 Stack",
           "description": "A technical architectural review of why Electron and Flutter bridges struggle with iMessage on Linux and how a native Qt6 C++ and direct SQLite architecture delivers 10x lower memory and sub-second cold starts.",
           "datePublished": "2026-11-11T08:00:00Z",
-          "dateModified": "2026-11-11T08:00:00Z",
+          "dateModified": "2026-11-30T08:00:00Z",
           "author": {
             "@type": "Person",
             "name": "James Gomez",
@@ -79,7 +79,7 @@
               "name": "How do I run Apple iMessage on Linux?",
               "acceptedAnswer": {
                 "@type": "Answer",
-                "text": "BluePill connects your Linux desktop (Arch Linux, Ubuntu, Fedora, Debian) to your own Mac acting as a lightweight zero-Electron relay. The Linux desktop runs a native Qt6 client consuming under 35 MB RAM, connecting over end-to-end encrypted direct SSH tunnels or HTTPS."
+                "text": "BluePill connects your Linux desktop (Arch Linux, Ubuntu, Fedora, Debian) to your own Mac acting as a lightweight zero-Electron relay. The Linux desktop runs a native Qt6 client consuming ~48 MB RAM, connecting over end-to-end encrypted direct SSH tunnels or HTTPS."
               }
             },
             {
@@ -87,7 +87,7 @@
               "name": "How is BluePill different from BlueBubbles and OpenBubbles?",
               "acceptedAnswer": {
                 "@type": "Answer",
-                "text": "Unlike BlueBubbles (which requires a 500-700 MB Electron server on macOS and Electron/Flutter desktop clients), BluePill uses an ultra-lean native Python macOS relay (<15 MB RAM) reading chat.db via direct SQLite queries, paired with a compiled Qt6 C++ / QML native client for Linux. It launches in 200ms and uses negligible CPU."
+                "text": "Unlike BlueBubbles (which requires a 500-700 MB Electron server on macOS and Electron/Flutter desktop clients), BluePill uses an ultra-lean native Python macOS relay (~18 MB RAM) reading chat.db via direct SQLite queries, paired with a compiled Qt6 C++ / QML native client for Linux. It launches in 200ms and uses negligible CPU."
               }
             },
             {
@@ -178,8 +178,8 @@
         .stat-lbl { font-size: 0.85rem; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.05em; }
         .container { max-width: 1000px; margin: 0 auto; padding: 40px 20px; }
         .hero-img-container { text-align: center; margin: 40px 0; }
-        .hero-img { max-width: 100%; border-radius: 12px; border: 1px solid var(--border); box-shadow: 0 20px 40px rgba(0,0,0,0.6); }
-        .screenshot-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(380px, 1fr)); gap: 22px; margin: 24px 0 40px; }
+        .hero-img { max-width: 100%; height: auto; border-radius: 12px; border: 1px solid var(--border); box-shadow: 0 20px 40px rgba(0,0,0,0.6); }
+        .screenshot-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr)); gap: 22px; margin: 24px 0 40px; }
         .screenshot-card { background: var(--bg-card); border: 1px solid var(--border); border-radius: 12px; padding: 14px; }
         .screenshot-card img { width: 100%; height: auto; border-radius: 8px; border: 1px solid var(--border); display: block; }
         .screenshot-card .caption { margin-top: 10px; font-size: 0.9rem; color: var(--text-muted); text-align: center; }
@@ -194,7 +194,8 @@
         .card { background: var(--bg-card); padding: 24px; border-radius: 12px; border: 1px solid var(--border); }
         .card h4 { font-size: 1.15rem; margin-bottom: 10px; color: #fff; }
         .card p { font-size: 0.95rem; margin-bottom: 0; color: var(--text-muted); }
-        .comparison-table { width: 100%; border-collapse: collapse; margin: 30px 0; border: 1px solid var(--border); border-radius: 10px; overflow: hidden; }
+        .table-scroll { width: 100%; overflow-x: auto; margin: 30px 0; -webkit-overflow-scrolling: touch; }
+        .comparison-table { width: 100%; border-collapse: collapse; margin: 0; border: 1px solid var(--border); border-radius: 10px; overflow: hidden; }
         .comparison-table th, .comparison-table td { padding: 14px 18px; text-align: left; border-bottom: 1px solid var(--border); }
         .comparison-table th { background: var(--bg-secondary); color: var(--accent-cyan); font-weight: 600; }
         .comparison-table tr:last-child td { border-bottom: none; }
@@ -289,11 +290,11 @@
             <a href="https://github.com/nertwork/bluepill/releases/latest" class="btn btn-secondary">Downloads (.exe / .deb / .rpm)</a>
             <a href="https://github.com/nertwork/bluepill" class="btn btn-secondary">GitHub (BluePill v1.2.17)</a>
             <a href="INSTALLATION_AND_OPERATIONS_GUIDE.html" class="btn btn-secondary">Install Guide</a>
-            <a href="https://aur.archlinux.org/packages/bluepill" class="btn btn-secondary">Arch AUR</a>
+            <a href="https://aur.archlinux.org/packages/bluepill-bin" class="btn btn-secondary">Arch AUR</a>
         </div>
         <div class="stats-banner">
-            <div class="stat-item"><div class="stat-val">&lt; 35 MB</div><div class="stat-lbl">Linux RAM</div></div>
-            <div class="stat-item"><div class="stat-val">&lt; 15 MB</div><div class="stat-lbl">macOS RAM</div></div>
+            <div class="stat-item"><div class="stat-val">~48 MB</div><div class="stat-lbl">Linux RAM</div></div>
+            <div class="stat-item"><div class="stat-val">~18 MB</div><div class="stat-lbl">macOS RAM</div></div>
             <div class="stat-item"><div class="stat-val">200 ms</div><div class="stat-lbl">Cold Startup</div></div>
             <div class="stat-item"><div class="stat-val">0</div><div class="stat-lbl">Electron Bloat</div></div>
             <div class="stat-item"><div class="stat-val">Native</div><div class="stat-lbl">Wayland / SSH</div></div>
@@ -303,7 +304,7 @@
 
 <div class="container">
     <div class="hero-img-container">
-        <img src="screenshot.png" alt="BluePill Native Desktop Client — Active Conversation with Upper-Corner Tapbacks, 2FA OTP Pill & Sleek Pill Composer" class="hero-img">
+        <img src="screenshot.png" width="2360" height="1640" alt="BluePill Native Desktop Client — Active Conversation with Upper-Corner Tapbacks, 2FA OTP Pill & Sleek Pill Composer" class="hero-img">
     </div>
 
     <section>
@@ -334,6 +335,7 @@
         <p>For engineers, Linux desktop users, and power enthusiasts, staying connected to Apple ecosystem communication has historically required heavy Electron or Flutter bridges like BlueBubbles. While functional, BlueBubbles carries a staggering footprint: 400 MB to 700 MB of RAM, sluggish startup times, choppy scrolling, and frequent sync stalls when processing multi-gigabyte message databases.</p>
         <p><strong>BluePill</strong> was designed from first principles to be the uncompromising, high-performance alternative: a compiled native Qt6 C++ / QML Linux client paired with an ultra-lean, native Python macOS relay service that directly interfaces with Apple's <code>chat.db</code> SQLite engine.</p>
 
+        <div class="table-scroll">
         <table class="comparison-table">
             <thead>
                 <tr>
@@ -351,12 +353,12 @@
                 <tr>
                     <td><strong>Desktop Client Memory</strong></td>
                     <td>450 MB – 800 MB RAM</td>
-                    <td><strong>&lt; 35 MB RAM</strong></td>
+                    <td><strong>~48 MB RAM</strong></td>
                 </tr>
                 <tr>
                     <td><strong>macOS Server Memory</strong></td>
                     <td>350 MB – 650 MB RAM</td>
-                    <td><strong>&lt; 15 MB RAM</strong></td>
+                    <td><strong>~18 MB RAM</strong></td>
                 </tr>
                 <tr>
                     <td><strong>Launch Time</strong></td>
@@ -385,6 +387,7 @@
                 </tr>
             </tbody>
         </table>
+        </div>
     </section>
 
     <section>
@@ -396,7 +399,7 @@
             </div>
             <div class="card">
                 <h4>Zero-Electron macOS Daemon</h4>
-                <p>Ultra-lean headless Python server running natively on Intel & Apple Silicon (macOS Big Sur through macOS Tahoe). Uses under 15 MB RAM.</p>
+                <p>Ultra-lean headless Python server running natively on Intel & Apple Silicon (macOS Big Sur through macOS Tahoe). Uses ~18 MB RAM.</p>
             </div>
             <div class="card">
                 <h4>Direct SSH Transport</h4>
@@ -489,11 +492,11 @@ sudo cmake --install build</code></pre>
         <h2>Frequently Asked Questions</h2>
         <div class="faq-item">
             <h4>How do I run Apple iMessage on Linux?</h4>
-            <p>BluePill connects your Linux desktop (Arch Linux, Ubuntu, Fedora, Debian) to your own Mac acting as a lightweight zero-Electron relay. The Linux desktop runs a native Qt6 client consuming under 35 MB RAM, connecting over end-to-end encrypted direct SSH tunnels or HTTPS.</p>
+            <p>BluePill connects your Linux desktop (Arch Linux, Ubuntu, Fedora, Debian) to your own Mac acting as a lightweight zero-Electron relay. The Linux desktop runs a native Qt6 client consuming ~48 MB RAM, connecting over end-to-end encrypted direct SSH tunnels or HTTPS.</p>
         </div>
         <div class="faq-item">
             <h4>How is BluePill different from BlueBubbles and OpenBubbles?</h4>
-            <p>Unlike BlueBubbles (which requires a 500-700 MB Electron server on macOS and Electron/Flutter desktop clients), BluePill uses an ultra-lean native Python macOS relay (&lt;15 MB RAM) reading chat.db via direct SQLite queries, paired with a compiled Qt6 C++ / QML native client for Linux. It launches in 200ms and uses negligible CPU.</p>
+            <p>Unlike BlueBubbles (which requires a 500-700 MB Electron server on macOS and Electron/Flutter desktop clients), BluePill uses an ultra-lean native Python macOS relay (~18 MB RAM) reading chat.db via direct SQLite queries, paired with a compiled Qt6 C++ / QML native client for Linux. It launches in 200ms and uses negligible CPU.</p>
         </div>
         <div class="faq-item">
             <h4>Does BluePill require port forwarding or public cloud servers?</h4>

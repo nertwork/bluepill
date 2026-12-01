@@ -821,11 +821,23 @@ ApplicationWindow {
         root.threadChatGuid = ""
     }
     // A thread belongs to the conversation it was opened from
+    function isDemoServerUrl(url) {
+        return /^https?:\/\/[^/]+\/demo(?:\/|\?|$)/i.test((url || "").trim())
+    }
+    function closeTransientComposerPopups() {
+        composerAppsMenu.visible = false
+        effectMenuPopup.visible = false
+        scheduleMenuPopup.visible = false
+        filterMenuPopup.visible = false
+        chatContextMenuPopup.visible = false
+        renameChatPopup.visible = false
+        if (composerSpellMenu.visible) composerSpellMenu.close()
+    }
     Connections {
         target: backend
         function onSelectedChatChanged() {
             if (root.showThreadView && backend.selectedChatGuid !== root.threadChatGuid) root.closeThread()
-            if (composerSpellMenu.visible) composerSpellMenu.close()
+            root.closeTransientComposerPopups()
         }
     }
     property string highlightGuid: ""
@@ -886,7 +898,10 @@ ApplicationWindow {
             root.reconcileAudioDeviceSelections()
             root.loadPrimaryServerFields(backend.configuredServerUrl)
             secondaryServerUrlInput.text = backend.secondaryServerUrl
-            serverPasswordInput.text = backend.serverPassword
+            serverPasswordInput.text = ""
+            root.showServerPassword = false
+        } else {
+            serverPasswordInput.text = ""
             root.showServerPassword = false
         }
     }
@@ -922,6 +937,10 @@ ApplicationWindow {
         return true
     }
     function connectToLiveDemo() {
+        if (backend.connected && !root.isDemoServerUrl(backend.serverUrl)) {
+            root.showToast(i18n.tr("Already connected to a server. Disconnect or edit Settings manually to switch to Demo."))
+            return
+        }
         root.loadPrimaryServerFields("https://api.bluepill.app/demo")
         secondaryServerUrlInput.text = ""
         serverPasswordInput.text = "demo"
@@ -969,7 +988,7 @@ ApplicationWindow {
         root.reconcileAudioDeviceSelections()
         root.loadPrimaryServerFields(backend.configuredServerUrl)
         secondaryServerUrlInput.text = backend.secondaryServerUrl
-        serverPasswordInput.text = backend.serverPassword
+        serverPasswordInput.text = ""
         if (root.settingsActiveTab !== "server" && root.settingsActiveTab !== "appearance" && root.settingsActiveTab !== "notifications") {
             root.settingsActiveTab = "server"
         }
@@ -1078,6 +1097,8 @@ ApplicationWindow {
 
     function closePhotoViewer() {
         root.showPhotoViewer = false
+        root.photoViewerItems = []
+        root.photoViewerIndex = 0
         root.photoViewerZoom = 1.0
         root.photoViewerPanX = 0
         root.photoViewerPanY = 0
@@ -1874,14 +1895,15 @@ ApplicationWindow {
             }
         }
     }
+    readonly property bool _blockingModalOrPopupOpen: firstRunOnboardingModal.visible || root.showPhotoViewer || root.showServerConfigModal || root.showUpdateModal || root.showNewChatModal || root.showContactModal || root.showDeleteChatModal || root.showShortcutsModal || effectMenuPopup.visible || scheduleMenuPopup.visible || composerAppsMenu.visible || filterMenuPopup.visible || renameChatPopup.visible || chatContextMenuPopup.visible || icloudNotesPopup.visible || icloudCalendarPopup.visible || icloudPhotosPopup.visible
     Shortcut {
         sequences: ["Alt+Down", "Ctrl+J", "Ctrl+Tab"]
-        enabled: !firstRunOnboardingModal.visible
+        enabled: !root._blockingModalOrPopupOpen
         onActivated: backend.selectNextChat()
     }
     Shortcut {
         sequences: ["Alt+Up", "Ctrl+Shift+Tab"]
-        enabled: !firstRunOnboardingModal.visible
+        enabled: !root._blockingModalOrPopupOpen
         onActivated: backend.selectPrevChat()
     }
     Shortcut {
@@ -1985,7 +2007,7 @@ ApplicationWindow {
             required property int modelData
             Shortcut {
                 sequences: ["Alt+" + modelData, "Ctrl+" + modelData]
-                enabled: !firstRunOnboardingModal.visible
+                enabled: !root._blockingModalOrPopupOpen
                 onActivated: {
                     var chs = backend.chats
                     if (modelData - 1 < chs.length) {
@@ -2006,9 +2028,10 @@ ApplicationWindow {
     }
     Shortcut {
         sequences: ["Ctrl+H", "Alt+Home"]
-        enabled: !firstRunOnboardingModal.visible
+        enabled: !root._blockingModalOrPopupOpen
         onActivated: {
             root.clearActionMenu()
+            root.closeTransientComposerPopups()
             root.showShortcutsModal = false
             root.showContactModal = false
             root.showNewChatModal = false
@@ -2136,7 +2159,7 @@ ApplicationWindow {
     }
     Shortcut {
         sequence: "Delete"
-        enabled: !firstRunOnboardingModal.visible && !composerInput.activeFocus && !searchInput.activeFocus && !root.showNewChatModal && !root.showContactModal && !root.showServerConfigModal && !root.showUpdateModal && !root.showPhotoViewer && !root.showThreadView && !root.showContactInfo && !root.showShortcutsModal && !root.showDeleteChatModal && !renameChatPopup.visible && !icloudNotesPopup.visible && !icloudCalendarPopup.visible && !icloudPhotosPopup.visible && !chatContextMenuPopup.visible && !composerSpellMenu.visible && backend.selectedChatGuid.length > 0
+        enabled: !firstRunOnboardingModal.visible && !composerInput.activeFocus && !searchInput.activeFocus && !root.showNewChatModal && !root.showContactModal && !root.showServerConfigModal && !root.showUpdateModal && !root.showPhotoViewer && !root.showThreadView && !root.showContactInfo && !root.showShortcutsModal && !root.showDeleteChatModal && !root.showEmojiPicker && !root.showTapbackEmojiPicker && !filterMenuPopup.visible && !composerAppsMenu.visible && !effectMenuPopup.visible && !scheduleMenuPopup.visible && !renameChatPopup.visible && !icloudNotesPopup.visible && !icloudCalendarPopup.visible && !icloudPhotosPopup.visible && !chatContextMenuPopup.visible && !composerSpellMenu.visible && backend.selectedChatGuid.length > 0
         onActivated: {
             root.pendingDeleteChatGuid = backend.selectedChatGuid
             root.pendingDeleteChatTitle = backend.selectedChatTitle || backend.selectedChatGuid
@@ -2248,6 +2271,7 @@ ApplicationWindow {
                                 }
                                 Text {
                                     id: topStatusPillText
+                                    textFormat: Text.PlainText
                                     objectName: "topStatusPillText"
                                     text: {
                                         var statusMatch = (backend.serverStatus || "").match(/v\d+\.\d+(?:\.\d+)?/i)
@@ -2293,6 +2317,7 @@ ApplicationWindow {
                             anchors.centerIn: parent
                             spacing: 5
                             Text {
+                                textFormat: Text.PlainText
                                 text: "↑ " + (backend.clientUpdateAvailable && backend.serverUpdateAvailable
                                       ? i18n.tr("App & Server Update")
                                       : (backend.clientUpdateAvailable
@@ -2983,6 +3008,7 @@ ApplicationWindow {
                                             }
 
                                             Text {
+                                                textFormat: Text.PlainText
                                                 Layout.alignment: Qt.AlignHCenter
                                                 Layout.maximumWidth: Math.max(60, parent.parent.width - 6)
                                                 elide: Text.ElideRight
@@ -3378,6 +3404,7 @@ ApplicationWindow {
                                             radius: 19
                                             color: modelData.avatarColor || theme.accent
                                             Text {
+                                                textFormat: Text.PlainText
                                                 anchors.centerIn: parent
                                                 text: modelData.initials || "💬"
                                                 font.pixelSize: theme.fontSize - 2
@@ -3391,6 +3418,7 @@ ApplicationWindow {
                                             spacing: 2
 
                                             Text {
+                                                textFormat: Text.PlainText
                                                 Layout.fillWidth: true
                                                 text: modelData.displayName || modelData.name || modelData.address
                                                 font.pixelSize: theme.fontSize
@@ -3400,6 +3428,7 @@ ApplicationWindow {
                                             }
 
                                             Text {
+                                                textFormat: Text.PlainText
                                                 Layout.fillWidth: true
                                                 text: modelData.formattedAddress || modelData.displayHandle || modelData.address
                                                 font.pixelSize: theme.fontSize - 3
@@ -3570,6 +3599,8 @@ ApplicationWindow {
                                 }
                                 Rectangle {
                                     objectName: "welcomeTryDemoBtn"
+                                    visible: !backend.connected || root.isDemoServerUrl(backend.serverUrl)
+                                    enabled: visible
                                     Layout.preferredWidth: welcomeDemoTxt.implicitWidth + 28
                                     height: 38
                                     radius: 8
@@ -3659,7 +3690,7 @@ ApplicationWindow {
                                         MouseArea {
                                             anchors.fill: parent
                                             cursorShape: Qt.PointingHandCursor
-                                            onClicked: if (backend.cloudSignInBrowserUrl.length > 0) Qt.openUrlExternally(backend.cloudSignInBrowserUrl)
+                                            onClicked: if (/^https?:\/\//i.test(backend.cloudSignInBrowserUrl)) Qt.openUrlExternally(backend.cloudSignInBrowserUrl)
                                         }
                                     }
                                     Rectangle {
@@ -3702,6 +3733,7 @@ ApplicationWindow {
                                 anchors.margins: 8
                                 spacing: 8
                                 Text {
+                                    textFormat: Text.PlainText
                                     objectName: "welcomeCloudSignedInText"
                                     Layout.fillWidth: true
                                     horizontalAlignment: Text.AlignHCenter
@@ -3761,6 +3793,7 @@ ApplicationWindow {
                             }
                         }
                         Text {
+                            textFormat: Text.PlainText
                             objectName: "welcomeCloudSignInErrorText"
                             visible: backend.cloudSignInError.length > 0
                             Layout.fillWidth: true
@@ -3918,6 +3951,7 @@ ApplicationWindow {
                                 }
 
                                 Text {
+                                    textFormat: Text.PlainText
                                     id: contactSubtitleText
                                     objectName: "contactSubtitleText"
                                     property string baseAddr: backend.selectedChatSubtitle.length > 0
@@ -4576,6 +4610,7 @@ ApplicationWindow {
                         required property int index
                         objectName: "messageDelegate"
                         readonly property string messageGuid: modelData.guid || ""
+                        readonly property bool isFromMe: Boolean(modelData && modelData.isFromMe)
                         property bool invisibleInkRevealed: false
                         readonly property bool isGreenService: Boolean(modelData.isGreenBubble || modelData.service === "RCS" || modelData.service === "SMS" || (!modelData.service && root.selectedChatIsGreen))
                         readonly property bool isInvisibleInkMsg: (modelData.expressiveEffect === "🕵️ Invisible Ink") || ((modelData.sendEffectLabel || "").toLowerCase().indexOf("invisible ink") !== -1)
@@ -4648,9 +4683,36 @@ ApplicationWindow {
                             }
                         }
 
+                        property string downloadedAttachmentGuid: ""
                         property string downloadedAttachmentUrl: ""
                         property var downloadedAttachmentUrls: ({})
-                        readonly property string liveAttachmentUrl: (downloadedAttachmentUrl.length > 0) ? downloadedAttachmentUrl : (modelData.attachmentLocalUrl || "")
+                        readonly property string liveAttachmentUrl: (downloadedAttachmentUrl.length > 0 && downloadedAttachmentGuid === (modelData.attachmentGuid || "")) ? downloadedAttachmentUrl : (modelData.attachmentLocalUrl || "")
+                        onModelDataChanged: {
+                            downloadedAttachmentGuid = ""
+                            downloadedAttachmentUrl = ""
+                            if (Object.keys(downloadedAttachmentUrls || {}).length > 0) {
+                                downloadedAttachmentUrls = ({})
+                            }
+                        }
+                        function attachmentMatchesMessage(guid) {
+                            if (!guid || guid.length === 0) return false
+                            var prefix = guid.length >= 16 ? guid.substring(0, 16) : ""
+                            function matchesGuid(candidate) {
+                                if (!candidate || candidate.length === 0) return false
+                                if (candidate === guid) return true
+                                return prefix.length === 16 && candidate.length >= 16 && candidate.substring(0, 16) === prefix
+                            }
+                            if (matchesGuid(modelData.attachmentGuid || "")) return true
+                            var lists = [modelData.imageAttachments, modelData.fileAttachments, modelData.attachments]
+                            for (var li = 0; li < lists.length; ++li) {
+                                var arr = lists[li]
+                                if (!arr || !arr.length) continue
+                                for (var i = 0; i < arr.length; ++i) {
+                                    if (arr[i] && matchesGuid(arr[i].guid || "")) return true
+                                }
+                            }
+                            return false
+                        }
                         property var updatedLinkPreview: null
                         property string updatedLinkPreviewGuid: ""
                         readonly property var liveLinkPreview: (updatedLinkPreviewGuid.length > 0 && updatedLinkPreviewGuid === (modelData.guid || "") && updatedLinkPreview !== null) ? updatedLinkPreview : (modelData.linkPreview || null)
@@ -4707,18 +4769,18 @@ ApplicationWindow {
                         Connections {
                             target: backend
                             function onAttachmentReady(guid, localUrl) {
+                                if (!msgDelegate.attachmentMatchesMessage(guid)) return
                                 var attGuid = modelData.attachmentGuid || ""
                                 if (attGuid === guid || (attGuid.length >= 16 && guid.length >= 16 && attGuid.substring(0, 16) === guid.substring(0, 16))) {
+                                    msgDelegate.downloadedAttachmentGuid = attGuid
                                     msgDelegate.downloadedAttachmentUrl = localUrl
                                 }
-                                if (guid && guid.length > 0) {
-                                    var updated = Object.assign({}, msgDelegate.downloadedAttachmentUrls || {})
-                                    updated[guid] = localUrl
-                                    if (guid.length >= 16) {
-                                        updated[guid.substring(0, 16)] = localUrl
-                                    }
-                                    msgDelegate.downloadedAttachmentUrls = updated
+                                var updated = Object.assign({}, msgDelegate.downloadedAttachmentUrls || {})
+                                updated[guid] = localUrl
+                                if (guid.length >= 16) {
+                                    updated[guid.substring(0, 16)] = localUrl
                                 }
+                                msgDelegate.downloadedAttachmentUrls = updated
                             }
                             function onLinkPreviewUpdated(guid, previewData) {
                                 if (modelData.guid === guid) {
@@ -4740,6 +4802,7 @@ ApplicationWindow {
                             implicitWidth: dateHdrTxt.implicitWidth + 20
 
                             Text {
+                                textFormat: Text.PlainText
                                 id: dateHdrTxt
                                 anchors.centerIn: parent
                                 text: modelData.dateHeaderText || ""
@@ -5156,6 +5219,7 @@ ApplicationWindow {
                                                     color: theme.accent
                                                 }
                                                 Text {
+                                                    textFormat: Text.PlainText
                                                     Layout.fillWidth: true
                                                     text: i18n.tr("Copy Code") + " (" + (msgDelegate.modelData.verificationCode || "") + ")"
                                                     font.pixelSize: theme.fontSize - 2
@@ -5530,6 +5594,7 @@ ApplicationWindow {
                                                 }
 
                                                 Text {
+                                                    textFormat: Text.PlainText
                                                     anchors.centerIn: parent
                                                     visible: !parent.mediaReady
                                                     text: "📷 " + (modelData.name || "Loading image...")
@@ -5718,6 +5783,7 @@ ApplicationWindow {
                                                 width: attFileTxt.implicitWidth + 20
 
                                                 Text {
+                                                    textFormat: Text.PlainText
                                                     id: attFileTxt
                                                     anchors.centerIn: parent
                                                     text: "📎 " + (modelData.name || "Attachment")
@@ -5795,6 +5861,7 @@ ApplicationWindow {
                                                         implicitWidth: domainTxt.implicitWidth + 8
 
                                                         Text {
+                                                            textFormat: Text.PlainText
                                                             id: domainTxt
                                                             anchors.centerIn: parent
                                                             text: (msgDelegate.liveLinkPreview && msgDelegate.liveLinkPreview.domain) ? msgDelegate.liveLinkPreview.domain : ""
@@ -5869,10 +5936,10 @@ ApplicationWindow {
                                                 text: {
                                                     var rawHtml = modelData.formattedText || root.linkifyText(modelData.text || "")
                                                     if (modelData.isFromMe && rawHtml.indexOf("#64B5F6") !== -1) {
-                                                        return rawHtml.replace(/color:\s*#64B5F6;/gi, "color: #FFFFFF; font-weight: 600;")
+                                                        return rawHtml.replace(/(<a\s+href="[^"]*"\s+style=")color:\s*#64B5F6;/gi, "$1color: #FFFFFF; font-weight: 600;")
                                                     }
                                                     if (!modelData.isFromMe && !theme.isDark && rawHtml.indexOf("#64B5F6") !== -1) {
-                                                        return rawHtml.replace(/color:\s*#64B5F6;/gi, "color: #0369a1; font-weight: 600;")
+                                                        return rawHtml.replace(/(<a\s+href="[^"]*"\s+style=")color:\s*#64B5F6;/gi, "$1color: #0369a1; font-weight: 600;")
                                                     }
                                                     return rawHtml
                                                 }
@@ -6039,6 +6106,7 @@ ApplicationWindow {
                                                 anchors.centerIn: parent
                                                 spacing: 6
                                                 Text {
+                                                    textFormat: Text.PlainText
                                                     text: otpCopyPill.justCopied
                                                           ? ("󰄬 " + i18n.tr("Copied") + " " + (modelData.verificationCode || ""))
                                                           : ("󰆏 " + i18n.tr("Copy Code:") + " " + (modelData.verificationCode || ""))
@@ -6068,6 +6136,7 @@ ApplicationWindow {
                                             implicitHeight: metaBadgeTextItem.implicitHeight
 
                                             Text {
+                                                textFormat: Text.PlainText
                                                 id: metaBadgeTextItem
                                                 anchors.fill: parent
                                                 text: (modelData.metaBadgeText && modelData.metaBadgeText.length > 0)
@@ -6187,6 +6256,7 @@ ApplicationWindow {
                                                 anchors.centerIn: parent
                                                 spacing: 4
                                                 Text {
+                                                    textFormat: Text.PlainText
                                                     text: modelData.emoji
                                                     font.pixelSize: theme.fontSize - 2
                                                 }
@@ -6217,6 +6287,7 @@ ApplicationWindow {
                                                 z: 200
 
                                                 Text {
+                                                    textFormat: Text.PlainText
                                                     id: reactionTooltipText
                                                     objectName: "reactionTooltipText"
                                                     anchors.centerIn: parent
@@ -6302,6 +6373,7 @@ ApplicationWindow {
 
                         // Delivered / Read Receipt under latest outgoing message
                         Text {
+                            textFormat: Text.PlainText
                             visible: (modelData.receiptText || "").length > 0
                             Layout.alignment: Qt.AlignRight
                             Layout.rightMargin: 26
@@ -6459,6 +6531,7 @@ ApplicationWindow {
                                 width: Math.min(implicitWidth, pendingEffectBar.width - 46)
                                 spacing: 8
                                 Text {
+                                    textFormat: Text.PlainText
                                     Layout.fillWidth: true
                                     elide: Text.ElideRight
                                     text: pendingEffectBar.hasStagedAttachment
@@ -6507,6 +6580,7 @@ ApplicationWindow {
                         spacing: 8
 
                         Text {
+                            textFormat: Text.PlainText
                             Layout.fillWidth: true
                             text: "⚠ " + i18n.tr("Unsent attachment caption:") + " \"" + rejectedCaptionRecoveryBar.recoveredText + "\""
                             font.pixelSize: theme.fontSize - 2
@@ -6591,6 +6665,7 @@ ApplicationWindow {
                         spacing: 6
 
                         Text {
+                            textFormat: Text.PlainText
                             text: ":" + root.emojiShortcodePrefix
                             font.pixelSize: theme.fontSize - 2
                             font.bold: true
@@ -6892,6 +6967,7 @@ ApplicationWindow {
                             Layout.fillWidth: true
                             spacing: 2
                             Text {
+                                textFormat: Text.PlainText
                                 Layout.fillWidth: true
                                 readonly property int stagedCount: (root.stagedAttachments && root.stagedAttachments.length > 0) ? root.stagedAttachments.length : (root.stagedAttachmentPath.length > 0 ? 1 : 0)
                                 text: stagedCount > 1
@@ -7896,6 +7972,7 @@ ApplicationWindow {
                 spacing: 12
 
                 Text {
+                    textFormat: Text.PlainText
                     id: noteDetailHeadlineText
                     objectName: "noteDetailHeadlineText"
                     Layout.fillWidth: true
@@ -8668,6 +8745,7 @@ ApplicationWindow {
                                         font.pixelSize: theme.fontSize - 2
                                     }
                                     Text {
+                                        textFormat: Text.PlainText
                                         Layout.fillWidth: true
                                         text: modelData.title || i18n.tr("Untitled Note")
                                         font.bold: true
@@ -8683,6 +8761,7 @@ ApplicationWindow {
                                         radius: 4
                                         color: Qt.rgba(1, 1, 1, 0.06)
                                         Text {
+                                            textFormat: Text.PlainText
                                             id: folderTagTxt
                                             anchors.centerIn: parent
                                             width: parent.width - 6
@@ -8695,6 +8774,7 @@ ApplicationWindow {
                                     }
                                 }
                                 Text {
+                                    textFormat: Text.PlainText
                                     Layout.fillWidth: true
                                     Layout.fillHeight: true
                                     text: {
@@ -8743,6 +8823,7 @@ ApplicationWindow {
                             spacing: 6
 
                             Text {
+                                textFormat: Text.PlainText
                                 id: notePopupHeadlineText
                                 objectName: "notePopupHeadlineText"
                                 Layout.fillWidth: true
@@ -9525,6 +9606,7 @@ ApplicationWindow {
                             Layout.fillWidth: true
                             spacing: 2
                             Text {
+                                textFormat: Text.PlainText
                                 text: modelData.title || i18n.tr("Untitled Event")
                                 font.bold: true
                                 font.pixelSize: theme.fontSize
@@ -9532,6 +9614,7 @@ ApplicationWindow {
                                 elide: Text.ElideRight
                             }
                             Text {
+                                textFormat: Text.PlainText
                                 text: {
                                     var d = new Date(modelData.startMs || Date.now())
                                     return (modelData.calendarTitle || "Calendar") + " · " + d.toLocaleString(Qt.locale(), "ddd, MMM d h:mm AP")
@@ -10181,6 +10264,8 @@ ApplicationWindow {
             border.width: 1
             border.color: theme.accent
 
+            MouseArea { anchors.fill: parent }
+
             ColumnLayout {
                 anchors.fill: parent
                 anchors.margins: 20
@@ -10243,6 +10328,7 @@ ApplicationWindow {
                                     width: Math.min(implicitWidth, parent.width - 12)
                                     spacing: 6
                                     Text {
+                                        textFormat: Text.PlainText
                                         Layout.fillWidth: true
                                         text: typeof modelData === "string" ? modelData : (modelData.label || modelData.address || "")
                                         font.pixelSize: theme.fontSize - 2
@@ -10391,6 +10477,7 @@ ApplicationWindow {
                                     radius: 16
                                     color: modelData.avatarColor || theme.accent
                                     Text {
+                                        textFormat: Text.PlainText
                                         anchors.centerIn: parent
                                         text: modelData.initials || "💬"
                                         font.pixelSize: theme.fontSize - 3
@@ -10403,6 +10490,7 @@ ApplicationWindow {
                                     Layout.fillWidth: true
                                     spacing: 1
                                     Text {
+                                        textFormat: Text.PlainText
                                         Layout.fillWidth: true
                                         text: modelData.displayName || modelData.name || modelData.address
                                         font.pixelSize: theme.fontSize - 1
@@ -10411,6 +10499,7 @@ ApplicationWindow {
                                         elide: Text.ElideRight
                                     }
                                     Text {
+                                        textFormat: Text.PlainText
                                         Layout.fillWidth: true
                                         text: modelData.formattedAddress || modelData.displayHandle || modelData.address
                                         font.pixelSize: theme.fontSize - 3
@@ -10515,6 +10604,7 @@ ApplicationWindow {
                         radius: 7
                         color: theme.accent
                         Text {
+                            textFormat: Text.PlainText
                             anchors.centerIn: parent
                             text: {
                                 // Reference reactive properties so QML re-evaluates on chip or input edits
@@ -10701,6 +10791,7 @@ ApplicationWindow {
                                 width: ListView.view.width
                                 spacing: 10
                                 Text {
+                                    textFormat: Text.PlainText
                                     Layout.preferredWidth: 130
                                     Layout.alignment: Qt.AlignTop
                                     text: modelData.label
@@ -10896,6 +10987,7 @@ ApplicationWindow {
                                         Layout.fillWidth: true
                                         spacing: 1
                                         Text {
+                                            textFormat: Text.PlainText
                                             Layout.fillWidth: true
                                             text: modelData.name || i18n.tr("Attachment")
                                             font.pixelSize: theme.fontSize - 1
@@ -10903,6 +10995,7 @@ ApplicationWindow {
                                             elide: Text.ElideMiddle
                                         }
                                         Text {
+                                            textFormat: Text.PlainText
                                             text: (modelData.fromMe ? i18n.tr("You") : backend.selectedChatTitle) + "  ·  " + Qt.formatDate(new Date(Number(modelData.date || 0)), "MMM d, yyyy")
                                             font.pixelSize: theme.fontSize - 3
                                             color: theme.darkForeground
@@ -11150,6 +11243,8 @@ ApplicationWindow {
             color: theme.darkBackground
             border.width: 1
             border.color: theme.accent
+
+            MouseArea { anchors.fill: parent }
 
             ColumnLayout {
                 anchors.fill: parent
@@ -11542,6 +11637,7 @@ ApplicationWindow {
                                     color: theme.darkForeground
                                 }
                                 Text {
+                                    textFormat: Text.PlainText
                                     id: settingsRelayStatusText
                                     objectName: "settingsRelayStatusText"
                                     Layout.fillWidth: true
@@ -11554,6 +11650,7 @@ ApplicationWindow {
                             }
 
                             Text {
+                                textFormat: Text.PlainText
                                 id: settingsEndpointText
                                 objectName: "settingsEndpointText"
                                 Layout.fillWidth: true
@@ -11673,6 +11770,7 @@ ApplicationWindow {
                                 Layout.fillWidth: true
                                 spacing: 2
                                 Text {
+                                    textFormat: Text.PlainText
                                     Layout.fillWidth: true
                                     text: backend.cloudAccountEmail.length > 0
                                           ? (i18n.tr("BluePill Cloud") + " · " + backend.cloudAccountEmail)
@@ -11683,6 +11781,7 @@ ApplicationWindow {
                                     elide: Text.ElideRight
                                 }
                                 Text {
+                                    textFormat: Text.PlainText
                                     Layout.fillWidth: true
                                     text: backend.serverUrl && backend.serverUrl.length > 0 ? backend.serverUrl : backend.serverStatus
                                     font.pixelSize: theme.fontSize - 3
@@ -11726,7 +11825,9 @@ ApplicationWindow {
                         Text {
                             visible: backend.cloudAccountEmail.length === 0
                             Layout.fillWidth: true
-                            text: i18n.tr("Sign in with BluePill Cloud to connect automatically, or try the live demo.")
+                            text: (backend.connected && !root.isDemoServerUrl(backend.serverUrl))
+                                  ? i18n.tr("Sign in with BluePill Cloud to connect automatically.")
+                                  : i18n.tr("Sign in with BluePill Cloud to connect automatically, or try the live demo.")
                             font.pixelSize: theme.fontSize - 2
                             color: theme.foreground
                             wrapMode: Text.WordWrap
@@ -11809,6 +11910,8 @@ ApplicationWindow {
                                 Rectangle {
                                     id: tryLiveDemoBtn
                                     objectName: "tryLiveDemoBtn"
+                                    visible: !backend.connected || root.isDemoServerUrl(backend.serverUrl)
+                                    enabled: visible
                                     Layout.preferredWidth: tryDemoTxt.implicitWidth + 24
                                     height: 34
                                     radius: 7
@@ -11864,7 +11967,7 @@ ApplicationWindow {
                                     MouseArea {
                                         anchors.fill: parent
                                         cursorShape: Qt.PointingHandCursor
-                                        onClicked: if (backend.cloudSignInBrowserUrl.length > 0) Qt.openUrlExternally(backend.cloudSignInBrowserUrl)
+                                        onClicked: if (/^https?:\/\//i.test(backend.cloudSignInBrowserUrl)) Qt.openUrlExternally(backend.cloudSignInBrowserUrl)
                                     }
                                 }
                                 Rectangle {
@@ -11961,6 +12064,7 @@ ApplicationWindow {
                             }
                         }
                         Text {
+                            textFormat: Text.PlainText
                             objectName: "settingsCloudSignInErrorText"
                             visible: backend.cloudSignInError.length > 0
                             Layout.fillWidth: true
@@ -12268,6 +12372,7 @@ ApplicationWindow {
                         }
 
                         Text {
+                            textFormat: Text.PlainText
                             Layout.fillWidth: true
                             visible: backend.updateStatusText.length > 0
                             text: backend.updateStatusText
@@ -12724,7 +12829,7 @@ ApplicationWindow {
                                 anchors.rightMargin: 10
                                 clip: true
                                 verticalAlignment: TextInput.AlignVCenter
-                                text: backend.serverPassword
+                                text: ""
                                 echoMode: root.showServerPassword ? TextInput.Normal : TextInput.Password
                                 color: theme.brightForeground
                                 font.pixelSize: theme.fontSize
@@ -13931,6 +14036,7 @@ ApplicationWindow {
                                         elide: Text.ElideRight
                                     }
                                     Text {
+                                        textFormat: Text.PlainText
                                         Layout.fillWidth: true
                                         text: backend.clientUpdateAvailable
                                               ? ("v" + (Qt.application.version || "1.2.17") + " → v" + backend.clientLatestVersion)
@@ -14006,6 +14112,7 @@ ApplicationWindow {
                                         elide: Text.ElideRight
                                     }
                                     Text {
+                                        textFormat: Text.PlainText
                                         Layout.fillWidth: true
                                         text: backend.serverUpdateAvailable
                                               ? ("v" + (backend.serverCurrentVersion || "?") + " → v" + backend.serverLatestVersion)
@@ -14054,6 +14161,7 @@ ApplicationWindow {
                         }
 
                         Text {
+                            textFormat: Text.PlainText
                             id: updateStatusLabel
                             objectName: "updateStatusLabel"
                             Layout.fillWidth: true
@@ -15270,7 +15378,7 @@ ApplicationWindow {
                 anchors.verticalCenterOffset: root.photoViewerPanY
                 width: Math.max(120, parent.width - (root.photoViewerItems.length > 1 ? 96 : 8))
                 height: Math.max(120, parent.height - 4)
-                source: parent.fullPhotoIsAnimated ? "" : parent.fullPhotoSource
+                source: (root.showPhotoViewer && !parent.fullPhotoIsAnimated) ? parent.fullPhotoSource : ""
                 asynchronous: true
                 cache: true
                 autoTransform: true
@@ -15398,7 +15506,7 @@ ApplicationWindow {
                 spacing: 10
                 clip: true
                 boundsBehavior: Flickable.StopAtBounds
-                model: root.photoViewerItems
+                model: root.showPhotoViewer ? root.photoViewerItems : []
                 currentIndex: root.photoViewerIndex
 
                 onCurrentIndexChanged: {
@@ -15430,7 +15538,9 @@ ApplicationWindow {
                     Image {
                         anchors.fill: parent
                         anchors.margins: 2
-                        source: modelData.localUrl || modelData.previewUrl || modelData.sourceUrl || ((modelData.guid && !modelData.isCloudEvicted) ? backend.attachmentDownloadUrl(modelData.guid) : "")
+                        readonly property int thumbDecodePx: Math.ceil(66 * Math.max(1, Screen.devicePixelRatio))
+                        source: root.showPhotoViewer ? (modelData.localUrl || modelData.previewUrl || modelData.sourceUrl || ((modelData.guid && !modelData.isCloudEvicted) ? backend.attachmentDownloadUrl(modelData.guid) : "")) : ""
+                        sourceSize: Qt.size(thumbDecodePx, thumbDecodePx)
                         asynchronous: true
                         cache: true
                         autoTransform: true
@@ -15485,6 +15595,7 @@ ApplicationWindow {
         z: 999
 
         Text {
+            textFormat: Text.PlainText
             id: toastLabel
             anchors.centerIn: parent
             text: root.activeToastText
@@ -15790,7 +15901,7 @@ ApplicationWindow {
                         enabled: !parent.hasStagedAttachment
                         cursorShape: parent.hasStagedAttachment ? Qt.ArrowCursor : Qt.PointingHandCursor
                         onClicked: {
-                            if (parent.hasStagedAttachment || root.editTargetGuid !== "") return;
+                            if (backend.selectedChatGuid.length === 0 || parent.hasStagedAttachment || root.editTargetGuid !== "") return;
                             effectMenuPopup.visible = false;
                             var txt = composerInput.text.trim();
                             if (txt.length === 0) {
@@ -16206,6 +16317,7 @@ ApplicationWindow {
                                     visible: !backend.cloudSignInPending && backend.cloudAccountEmail.length > 0
                                     spacing: 8
                                     Text {
+                                        textFormat: Text.PlainText
                                         Layout.fillWidth: true
                                         text: "✓ " + backend.cloudAccountEmail
                                         font.pixelSize: theme.fontSize - 2
@@ -16351,6 +16463,8 @@ ApplicationWindow {
                         // Card (c): Try Live Demo
                         Rectangle {
                             id: onboardingDemoBtn
+                            visible: !backend.connected || root.isDemoServerUrl(backend.serverUrl)
+                            enabled: visible
                             Layout.fillWidth: true
                             height: 44
                             radius: 10
@@ -16497,6 +16611,7 @@ ApplicationWindow {
                         }
 
                         Text {
+                            textFormat: Text.PlainText
                             Layout.fillWidth: true
                             horizontalAlignment: Text.AlignHCenter
                             text: backend.cloudAccountEmail.length > 0
@@ -16607,7 +16722,7 @@ ApplicationWindow {
                         cursorShape: Qt.PointingHandCursor
                         onClicked: {
                             scheduleMenuPopup.visible = false;
-                            if (root.editTargetGuid !== "") return;
+                            if (backend.selectedChatGuid.length === 0 || root.editTargetGuid !== "") return;
                             var txt = composerInput.text.trim();
                             if (txt.length === 0) {
                                 root.showToast("Type a message to schedule");
@@ -16817,6 +16932,7 @@ ApplicationWindow {
                     radius: 6
                     color: spellSugMouse.containsMouse ? theme.selection : "transparent"
                     Text {
+                        textFormat: Text.PlainText
                         anchors.fill: parent
                         anchors.leftMargin: 8
                         anchors.rightMargin: 8
