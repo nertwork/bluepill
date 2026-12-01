@@ -13040,60 +13040,47 @@ class BluePillHTTPHandler(BaseHTTPRequestHandler):
                 elapsed_ms,
             )
 
-    _CORS_HOST_RE = re.compile(r"^(?:[A-Za-z0-9.-]+|\[[0-9a-fA-F:]+\])$")
+    def _allowed_cors_origins_map(self) -> Dict[str, str]:
+        allowed_map: Dict[str, str] = {}
+        explicit_raw = os.environ.get("BLUEPILL_CORS_ORIGINS", "")
+        for item in explicit_raw.split(","):
+            clean = item.strip().rstrip("/")
+            if clean and not any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in clean):
+                allowed_map[clean] = clean
+        scheme = "https" if getattr(self.server, "ssl_context", None) is not None else "http"
+        srv_addr = getattr(self.server, "server_address", None)
+        if isinstance(srv_addr, tuple) and len(srv_addr) >= 2:
+            bound_host = str(srv_addr[0] or "").strip().lower()
+            try:
+                port = int(srv_addr[1])
+            except (TypeError, ValueError):
+                port = 0
+            if 1 <= port <= 65535:
+                hosts = ["127.0.0.1", "localhost", "[::1]"]
+                if bound_host and bound_host not in ("0.0.0.0", "::", "*"):
+                    fmt_host = f"[{bound_host}]" if ":" in bound_host and not bound_host.startswith("[") else bound_host
+                    if fmt_host not in hosts:
+                        hosts.append(fmt_host)
+                default_port = 443 if scheme == "https" else 80
+                for h in hosts:
+                    with_port = f"{scheme}://{h}:{port}"
+                    allowed_map[with_port] = with_port
+                    if port == default_port:
+                        no_port = f"{scheme}://{h}"
+                        allowed_map[no_port] = no_port
+        return allowed_map
 
     def _allowed_cors_origin(self) -> Optional[str]:
-        origin = str(self.headers.get("Origin") or "").strip()
+        origin = str(self.headers.get("Origin") or "").strip().rstrip("/")
         if not origin or any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in origin):
             return None
-        explicit_raw = os.environ.get("BLUEPILL_CORS_ORIGINS", "").strip()
-        if explicit_raw:
-            allowed_map = {
-                o.strip().rstrip("/"): o.strip().rstrip("/")
-                for o in explicit_raw.split(",")
-                if o.strip() and not any(c in o for c in ("\r", "\n"))
-            }
-            matched = allowed_map.get(origin.rstrip("/"))
-            if matched:
-                return matched
-        try:
-            parsed_orig = urllib.parse.urlsplit(origin)
-            if (
-                parsed_orig.scheme not in ("http", "https")
-                or not parsed_orig.netloc
-                or parsed_orig.path
-                or parsed_orig.query
-                or parsed_orig.fragment
-                or parsed_orig.username is not None
-                or parsed_orig.password is not None
-            ):
-                return None
-            scheme = "https" if parsed_orig.scheme == "https" else "http"
-            orig_host = (parsed_orig.hostname or "").strip().lower()
-            if not orig_host:
-                return None
-            host_fmt = f"[{orig_host}]" if ":" in orig_host else orig_host
-            if not self._CORS_HOST_RE.fullmatch(host_fmt):
-                return None
-            orig_port = parsed_orig.port
-            if orig_port is not None and not (1 <= int(orig_port) <= 65535):
-                return None
-            reconstructed_netloc = f"{host_fmt}:{int(orig_port)}" if orig_port is not None else host_fmt
-            host_hdr = str(self.headers.get("Host") or "").strip().lower()
-            if not host_hdr or any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in host_hdr):
-                return None
-            if reconstructed_netloc == host_hdr:
-                return f"{scheme}://{reconstructed_netloc}".replace("\r", "").replace("\n", "")
-        except Exception:
-            pass
-        return None
+        return self._allowed_cors_origins_map().get(origin)
 
     def _send_cors_headers(self) -> None:
-        origin = str(self.headers.get("Origin") or "").strip()
-        if origin:
+        if self.headers.get("Origin"):
             self.send_header("Vary", "Origin")
             allowed_origin = self._allowed_cors_origin()
-            if allowed_origin and "\r" not in allowed_origin and "\n" not in allowed_origin:
+            if allowed_origin is not None:
                 self.send_header("Access-Control-Allow-Origin", allowed_origin)
 
     def _send_json(

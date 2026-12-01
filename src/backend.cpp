@@ -3608,10 +3608,6 @@ void Backend::downloadVerifiedClientPackage(
             return;
         }
         const QString expectedHash = sums.value(fileName);
-        if (expectedHash.isEmpty() && requireChecksum) {
-            failDownload(QStringLiteral("SHA256 checksum missing for %1.").arg(fileName));
-            return;
-        }
 
         auto tempDir = std::make_shared<QTemporaryDir>(QDir::tempPath() + QStringLiteral("/bluepill-upd-XXXXXX"));
         if (!tempDir->isValid()) {
@@ -3743,7 +3739,7 @@ void Backend::downloadVerifiedClientPackage(
             }
         });
         connect(reply, &QNetworkReply::finished, this,
-                [this, reply, redirectRejected, stream, drainToStream, tempDir, outPath, fileName, expectedHash, updGen, epGen, failDownload, onReady]() {
+                [this, reply, redirectRejected, stream, drainToStream, tempDir, outPath, fileName, expectedHash, requireChecksum, updGen, epGen, failDownload, onReady]() {
             if (!stream->writeError && !stream->sizeExceeded && !stream->closed && reply->error() == QNetworkReply::NoError) {
                 drainToStream(reply);
             }
@@ -3781,7 +3777,13 @@ void Backend::downloadVerifiedClientPackage(
                 failDownload(QStringLiteral("Downloaded package %1 was invalid.").arg(fileName));
                 return;
             }
-            if (!expectedHash.isEmpty()) {
+            if (expectedHash.isEmpty()) {
+                if (requireChecksum) {
+                    tempDir->remove();
+                    failDownload(QStringLiteral("SHA256 checksum missing for %1.").arg(fileName));
+                    return;
+                }
+            } else {
                 const QString actualHash = QString::fromLatin1(stream->hash.result().toHex()).toLower();
                 if (actualHash != expectedHash) {
                     tempDir->remove();

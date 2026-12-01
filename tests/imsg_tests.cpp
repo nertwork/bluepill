@@ -13854,7 +13854,7 @@ private slots:
         // 2. Cross-origin HTTP(S) server must NEVER receive m_password from toggleAudioPlayback
         QTcpServer relaySrv;
         QVERIFY(relaySrv.listen(QHostAddress::LocalHost, 0));
-        QByteArray relayReqLine;
+        QList<QByteArray> audioReqLines;
         const QByteArray tinyWav = []() {
             QByteArray w;
             w.append("RIFF", 4);
@@ -13871,14 +13871,18 @@ private slots:
                 QObject::connect(s, &QTcpSocket::readyRead, s, [&, s]() {
                     const QByteArray raw = s->readAll();
                     const QByteArray firstLine = raw.left(raw.indexOf('\n')).trimmed();
-                    if (firstLine.contains("/api/v1/ping")) {
+                    if (firstLine.contains("/api/v1/attachment/") || firstLine.contains("/secret")) {
+                        audioReqLines.append(firstLine);
+                        s->write("HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: " +
+                                 QByteArray::number(tinyWav.size()) + "\r\nConnection: close\r\n\r\n" + tinyWav);
+                    } else if (firstLine.contains("/api/v1/ping")) {
                         const QByteArray body = R"({"status":200,"message":"pong","data":"pong"})";
                         s->write("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " +
                                  QByteArray::number(body.size()) + "\r\nConnection: close\r\n\r\n" + body);
                     } else {
-                        relayReqLine = firstLine;
-                        s->write("HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: " +
-                                 QByteArray::number(tinyWav.size()) + "\r\nConnection: close\r\n\r\n" + tinyWav);
+                        const QByteArray body = R"({"status":200,"data":[]})";
+                        s->write("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " +
+                                 QByteArray::number(body.size()) + "\r\nConnection: close\r\n\r\n" + body);
                     }
                     s->flush();
                     s->disconnectFromHost();
@@ -13912,12 +13916,12 @@ private slots:
 
         b.toggleAudioPlayback(QStringLiteral("aud-trav-1"), QStringLiteral("/api/v1/attachment/../../secret?x=1"));
         QTest::qWait(50);
-        QVERIFY(relayReqLine.isEmpty());
+        QVERIFY(audioReqLines.isEmpty());
 
         // Same-origin download succeeds and enforces 0600 permissions
         b.toggleAudioPlayback(QStringLiteral("aud-ok-1"), QStringLiteral("/api/v1/attachment/aud-ok-1/download"));
-        QTRY_VERIFY_WITH_TIMEOUT(!relayReqLine.isEmpty(), 3000);
-        QVERIFY(relayReqLine.contains("password=super-secret-pw"));
+        QTRY_COMPARE_WITH_TIMEOUT(audioReqLines.size(), 1, 3000);
+        QVERIFY(audioReqLines.first().contains("password=super-secret-pw"));
         QTRY_VERIFY_WITH_TIMEOUT(!b.cachedAttachmentUrl(QStringLiteral("aud-ok-1")).isEmpty(), 3000);
 #ifndef Q_OS_WIN
         const QString localAudio = QUrl(b.cachedAttachmentUrl(QStringLiteral("aud-ok-1"))).toLocalFile();
@@ -14342,13 +14346,16 @@ private slots:
 
         // Stray /favicon.ico and empty /callback must NOT tear down m_cloudAuthServer
         QTcpSocket stray;
+        QByteArray resp;
+        QObject::connect(&stray, &QTcpSocket::connected, &stray, [&]() {
+            stray.write("GET /callback HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+            stray.flush();
+        });
+        QObject::connect(&stray, &QTcpSocket::readyRead, &stray, [&]() {
+            resp.append(stray.readAll());
+        });
         stray.connectToHost(QHostAddress::LocalHost, port);
-        QVERIFY(stray.waitForConnected(2000));
-        stray.write("GET /callback HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
-        stray.flush();
-        QVERIFY(stray.waitForReadyRead(2000));
-        const QByteArray resp = stray.readAll();
-        QVERIFY(resp.startsWith("HTTP/1.1 400"));
+        QTRY_VERIFY_WITH_TIMEOUT(resp.startsWith("HTTP/1.1 400"), 3000);
         QCOMPARE(b.cloudSignInPending(), true);
         QCOMPARE(b.cloudSignInListenPortForTest(), port);
         b.cancelCloudSignIn();
