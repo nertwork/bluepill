@@ -12483,6 +12483,11 @@ private slots:
             QVERIFY(b.cachedMessageForTest(chatB, QStringLiteral("gw-deleted-tb")).isEmpty());
             QVERIFY(!b.cachedMessageForTest(chatB, QStringLiteral("gw-pending")).isEmpty());
             QVERIFY(!b.cachedMessageForTest(chatB, QStringLiteral("gw-inflight")).isEmpty());
+
+            // Cold-start in-flight sync dispatched when obsSeq == 0 MUST NOT prune messages observed after dispatch (seq >= 1)
+            b.reconcileGlobalMessagesWindowForTest(QSet<QString>{}, floorMs, quint64(0));
+            QVERIFY(!b.cachedMessageForTest(chatB, QStringLiteral("gw-kept")).isEmpty());
+            QVERIFY(!b.cachedMessageForTest(chatB, QStringLiteral("gw-inflight")).isEmpty());
         }
 
         // 4. reconcileChatMessages prunes <60s iPhone-sent isFromMe message, canonicalizes sibling chatGuid, and prunes orphaned tapbacks

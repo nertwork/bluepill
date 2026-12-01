@@ -890,7 +890,7 @@ public:
     static QString normalizeServiceName(const QString &raw);
     void reconcileUnreadMessagesForTest(const QJsonArray &unreadMessages);
     void reconcileChatMessagesForTest(const QString &chatGuid, const QJsonArray &serverMessages);
-    void reconcileGlobalMessagesWindowForTest(const QSet<QString> &serverGuids, qint64 floorMs, quint64 obsSeqAtDispatch = 0);
+    void reconcileGlobalMessagesWindowForTest(const QSet<QString> &serverGuids, qint64 floorMs, std::optional<quint64> obsSeqAtDispatch = std::nullopt);
     quint64 deliveryObservationCounterForTest() const { return m_deliveryObservationCounter; }
     void handleSocketIoPayloadForTest(const QByteArray &rawPayload);
     void pollDeltaForTest() { pollDelta(); }
@@ -1042,8 +1042,8 @@ private:
     void reconcileServerUnreadMessages(const QJsonArray &unreadMessages);
     void pollDelta();
     void loadChatMessages(const QString &chatGuid);
-    void reconcileChatMessages(const QString &chatGuid, const QJsonArray &serverMessages, bool isFullWindow = true, quint64 obsSeqAtDispatch = 0);
-    void reconcileGlobalMessagesWindow(const QSet<QString> &serverGuids, qint64 floorMs, quint64 obsSeqAtDispatch = 0);
+    void reconcileChatMessages(const QString &chatGuid, const QJsonArray &serverMessages, bool isFullWindow = true, std::optional<quint64> obsSeqAtDispatch = std::nullopt);
+    void reconcileGlobalMessagesWindow(const QSet<QString> &serverGuids, qint64 floorMs, std::optional<quint64> obsSeqAtDispatch = std::nullopt);
     bool removeMessageFromCacheByGuid(const QString &msgGuid, const QString &chatGuid = QString(), bool markPermanentTombstone = false);
     void removeChatFromCacheByGuid(const QString &chatGuid);
     void refreshChatPreviewFromCache(const QString &chatGuid);

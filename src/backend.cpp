@@ -11161,7 +11161,7 @@ void Backend::reconcileChatMessagesForTest(const QString &chatGuid, const QJsonA
     }
 }
 
-void Backend::reconcileGlobalMessagesWindowForTest(const QSet<QString> &serverGuids, qint64 floorMs, quint64 obsSeqAtDispatch) {
+void Backend::reconcileGlobalMessagesWindowForTest(const QSet<QString> &serverGuids, qint64 floorMs, std::optional<quint64> obsSeqAtDispatch) {
     reconcileGlobalMessagesWindow(serverGuids, floorMs, obsSeqAtDispatch);
     if (!m_stateFilePath.isEmpty()) {
         flushMessagesCacheNow(false);
@@ -11326,7 +11326,7 @@ void Backend::removeChatFromCacheByGuid(const QString &chatGuid) {
     emit selectedChatChanged();
 }
 
-void Backend::reconcileGlobalMessagesWindow(const QSet<QString> &serverGuids, qint64 floorMs, quint64 obsSeqAtDispatch) {
+void Backend::reconcileGlobalMessagesWindow(const QSet<QString> &serverGuids, qint64 floorMs, std::optional<quint64> obsSeqAtDispatch) {
     if (floorMs <= 0) {
         return;
     }
@@ -11360,7 +11360,7 @@ void Backend::reconcileGlobalMessagesWindow(const QSet<QString> &serverGuids, qi
             if (cachedTs < floorMs) {
                 continue;
             }
-            if (obsSeqAtDispatch > 0 && m_messageObservationSeq.value(cachedGuid, 0) > obsSeqAtDispatch) {
+            if (obsSeqAtDispatch.has_value() && m_messageObservationSeq.value(cachedGuid, 0) > *obsSeqAtDispatch) {
                 continue;
             }
             const qint64 recentlySentAt = m_recentlySentMessageAtMs.value(cachedGuid, 0);
@@ -11415,7 +11415,7 @@ void Backend::reconcileGlobalMessagesWindow(const QSet<QString> &serverGuids, qi
     saveMessagesCache();
 }
 
-void Backend::reconcileChatMessages(const QString &chatGuid, const QJsonArray &serverMessages, bool isFullWindow, quint64 obsSeqAtDispatch) {
+void Backend::reconcileChatMessages(const QString &chatGuid, const QJsonArray &serverMessages, bool isFullWindow, std::optional<quint64> obsSeqAtDispatch) {
     const QString canonicalChatGuid = resolveCanonicalChatGuid(chatGuid);
     const QString targetChatGuid = canonicalChatGuid.isEmpty() ? chatGuid : canonicalChatGuid;
     if (targetChatGuid.isEmpty()) return;
@@ -11492,7 +11492,7 @@ void Backend::reconcileChatMessages(const QString &chatGuid, const QJsonArray &s
                 continue;
             }
             if (!validServerGuids.contains(cachedGuid)) {
-                if (obsSeqAtDispatch > 0 && m_messageObservationSeq.value(cachedGuid, 0) > obsSeqAtDispatch) {
+                if (obsSeqAtDispatch.has_value() && m_messageObservationSeq.value(cachedGuid, 0) > *obsSeqAtDispatch) {
                     continue;
                 }
                 const bool isFromMe = it.value().value(QStringLiteral("isFromMe")).toBool();
