@@ -630,6 +630,7 @@ public:
     void setAllowLocalhostCloudForTest(bool allow) { m_allowLocalhostCloudForTest = allow; }
     void setAllowLocalhostUpdatesForTest(bool allow) { m_allowLocalhostUpdatesForTest = allow; }
     void setAllowLocalhostLinkPreviewForTest(bool allow) { m_allowLocalhostLinkPreviewForTest = allow; }
+    void fetchLinkPreviewForTest(const QString &msgGuid, const QString &url) { fetchLinkPreview(msgGuid, url); }
     static bool isPathWithinDirForTest(const QString &path, const QString &dir);
     static void clearVerifiedTailnetHostsForTest();
     static QString normalizeExtractedHrefUrlForTest(const QString &rawUrl);

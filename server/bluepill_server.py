@@ -13040,21 +13040,50 @@ class BluePillHTTPHandler(BaseHTTPRequestHandler):
                 elapsed_ms,
             )
 
+    _CORS_HOST_RE = re.compile(r"^(?:[A-Za-z0-9.-]+|\[[0-9a-fA-F:]+\])$")
+
     def _allowed_cors_origin(self) -> Optional[str]:
         origin = str(self.headers.get("Origin") or "").strip()
-        if not origin:
+        if not origin or any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in origin):
             return None
         explicit_raw = os.environ.get("BLUEPILL_CORS_ORIGINS", "").strip()
         if explicit_raw:
-            allowed = {o.strip().rstrip("/") for o in explicit_raw.split(",") if o.strip()}
-            if origin.rstrip("/") in allowed:
-                return origin
+            allowed_map = {
+                o.strip().rstrip("/"): o.strip().rstrip("/")
+                for o in explicit_raw.split(",")
+                if o.strip() and not any(c in o for c in ("\r", "\n"))
+            }
+            matched = allowed_map.get(origin.rstrip("/"))
+            if matched:
+                return matched
         try:
             parsed_orig = urllib.parse.urlsplit(origin)
+            if (
+                parsed_orig.scheme not in ("http", "https")
+                or not parsed_orig.netloc
+                or parsed_orig.path
+                or parsed_orig.query
+                or parsed_orig.fragment
+                or parsed_orig.username is not None
+                or parsed_orig.password is not None
+            ):
+                return None
+            scheme = "https" if parsed_orig.scheme == "https" else "http"
+            orig_host = (parsed_orig.hostname or "").strip().lower()
+            if not orig_host:
+                return None
+            host_fmt = f"[{orig_host}]" if ":" in orig_host else orig_host
+            if not self._CORS_HOST_RE.fullmatch(host_fmt):
+                return None
+            orig_port = parsed_orig.port
+            if orig_port is not None and not (1 <= int(orig_port) <= 65535):
+                return None
+            reconstructed_netloc = f"{host_fmt}:{int(orig_port)}" if orig_port is not None else host_fmt
             host_hdr = str(self.headers.get("Host") or "").strip().lower()
-            if parsed_orig.scheme in ("http", "https") and parsed_orig.netloc and host_hdr:
-                if parsed_orig.netloc.lower() == host_hdr:
-                    return origin
+            if not host_hdr or any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in host_hdr):
+                return None
+            if reconstructed_netloc == host_hdr:
+                return f"{scheme}://{reconstructed_netloc}".replace("\r", "").replace("\n", "")
         except Exception:
             pass
         return None
@@ -13064,7 +13093,7 @@ class BluePillHTTPHandler(BaseHTTPRequestHandler):
         if origin:
             self.send_header("Vary", "Origin")
             allowed_origin = self._allowed_cors_origin()
-            if allowed_origin:
+            if allowed_origin and "\r" not in allowed_origin and "\n" not in allowed_origin:
                 self.send_header("Access-Control-Allow-Origin", allowed_origin)
 
     def _send_json(

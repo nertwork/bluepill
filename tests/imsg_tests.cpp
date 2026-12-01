@@ -13984,18 +13984,18 @@ private slots:
         Backend b(false);
         b.setStateFilePath(tempDir.filePath(QStringLiteral("state_lp.json")));
         // Blocked by default (no localhost SSRF)
-        b.fetchLinkPreview(QStringLiteral("m-ssrf"), QStringLiteral("http://127.0.0.1:%1/secret").arg(mockWeb.serverPort()));
+        b.fetchLinkPreviewForTest(QStringLiteral("m-ssrf"), QStringLiteral("http://127.0.0.1:%1/secret").arg(mockWeb.serverPort()));
         QTest::qWait(80);
         QCOMPARE(hits, 0);
 
         // With localhost enabled for test: oversized HTML (>512KB) aborts; file:// og:image is stripped
         b.setAllowLocalhostLinkPreviewForTest(true);
         QSignalSpy lpSpy(&b, &Backend::linkPreviewUpdated);
-        b.fetchLinkPreview(QStringLiteral("m-huge"), QStringLiteral("http://127.0.0.1:%1/huge").arg(mockWeb.serverPort()));
+        b.fetchLinkPreviewForTest(QStringLiteral("m-huge"), QStringLiteral("http://127.0.0.1:%1/huge").arg(mockWeb.serverPort()));
         QTest::qWait(120);
         QCOMPARE(lpSpy.count(), 0);
 
-        b.fetchLinkPreview(QStringLiteral("m-fileog"), QStringLiteral("http://127.0.0.1:%1/file-og").arg(mockWeb.serverPort()));
+        b.fetchLinkPreviewForTest(QStringLiteral("m-fileog"), QStringLiteral("http://127.0.0.1:%1/file-og").arg(mockWeb.serverPort()));
         QTRY_COMPARE_WITH_TIMEOUT(lpSpy.count(), 1, 3000);
         const QVariantMap preview = lpSpy.first().at(1).toMap();
         QCOMPARE(preview.value(QStringLiteral("title")).toString(), QStringLiteral("Safe Title"));
@@ -14298,7 +14298,7 @@ private slots:
         QVERIFY(QDir().mkpath(omarchyDir));
         QFile tomlFile(omarchyDir + QStringLiteral("/colors.toml"));
         QVERIFY(tomlFile.open(QIODevice::WriteOnly | QIODevice::Text));
-        tomlFile.write("background = "#11121a"\naccent = "#ff9e64"\n");
+        tomlFile.write("background = \"#11121a\"\naccent = \"#ff9e64\"\n");
         tomlFile.close();
 
         Theme theme;
@@ -14310,7 +14310,7 @@ private slots:
 
         // Accent-only colors.toml (no mode, no background) applies cleanly under Light system override
         QVERIFY(tomlFile.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text));
-        tomlFile.write("accent = "#123456"\n");
+        tomlFile.write("accent = \"#123456\"\n");
         tomlFile.close();
         changedSpy.clear();
         theme.setSystemColorSchemeForTest(true);
