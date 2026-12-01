@@ -2852,11 +2852,21 @@ private slots:
             for (auto it = savedEnv.cbegin(); it != savedEnv.cend(); ++it) qputenv(it.key().constData(), it.value());
         });
 
+        const QString chatGuid = QStringLiteral("iMessage;-;+15555550100");
+        const qint64 now = QDateTime::currentMSecsSinceEpoch();
+        auto mine = [&](const char *guid, const char *text) {
+            return QJsonObject{{QStringLiteral("guid"), QString::fromLatin1(guid)}, {QStringLiteral("text"), QString::fromUtf8(text)},
+                               {QStringLiteral("isFromMe"), true}, {QStringLiteral("isSent"), true},
+                               {QStringLiteral("service"), QStringLiteral("iMessage")}, {QStringLiteral("dateCreated"), now - 10000},
+                               {QStringLiteral("chats"), QJsonArray{QJsonObject{{QStringLiteral("guid"), chatGuid}, {QStringLiteral("style"), 45}}}}};
+        };
+
         // Fake relay: edit requests wait until the test answers them, keyed by the edited text
         QTcpServer server;
         QVERIFY(server.listen(QHostAddress::LocalHost, 0));
         QHash<QString, QTcpSocket *> pendingEdits;
         QHash<QTcpSocket *, QByteArray> buffers;
+        bool initialQueryServed = false;
         QObject::connect(&server, &QTcpServer::newConnection, &server, [&]() {
             while (QTcpSocket *sock = server.nextPendingConnection()) {
                 QObject::connect(sock, &QTcpSocket::readyRead, sock, [&, sock]() {
@@ -2876,7 +2886,14 @@ private slots:
                         pendingEdits.insert(QJsonDocument::fromJson(body).object().value(QStringLiteral("editedMessage")).toString(), sock);
                         return;
                     }
-                    const QByteArray ok = R"({"status":200,"data":[]})";
+                    QByteArray ok = R"({"status":200,"data":[]})";
+                    if (reqLine.contains("/message/query")) {
+                        initialQueryServed = true;
+                        ok = QJsonDocument(QJsonObject{
+                            {QStringLiteral("status"), 200},
+                            {QStringLiteral("data"), QJsonArray{mine("m-1", "Original"), mine("m-2", "Second original")}}
+                        }).toJson(QJsonDocument::Compact);
+                    }
                     sock->write("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: " +
                                 QByteArray::number(ok.size()) + "\r\n\r\n" + ok);
                     sock->disconnectFromHost();
@@ -2897,16 +2914,10 @@ private slots:
         b.setStateFilePath(tempDir.filePath(QStringLiteral("state_edits.json")));
         b.setConfigFilePath(tempDir.filePath(QStringLiteral("config_edits.json")));
         b.loadCredentials();
-        const QString chatGuid = QStringLiteral("iMessage;-;+15555550100");
-        const qint64 now = QDateTime::currentMSecsSinceEpoch();
-        auto mine = [&](const char *guid, const char *text) {
-            return QJsonObject{{QStringLiteral("guid"), QString::fromLatin1(guid)}, {QStringLiteral("text"), QString::fromUtf8(text)},
-                               {QStringLiteral("isFromMe"), true}, {QStringLiteral("isSent"), true},
-                               {QStringLiteral("service"), QStringLiteral("iMessage")}, {QStringLiteral("dateCreated"), now - 10000},
-                               {QStringLiteral("chats"), QJsonArray{QJsonObject{{QStringLiteral("guid"), chatGuid}, {QStringLiteral("style"), 45}}}}};
-        };
         b.ingestMessagesForTest(QJsonArray{mine("m-1", "Original"), mine("m-2", "Second original")}, true);
         b.selectChat(chatGuid);
+        QTRY_COMPARE_WITH_TIMEOUT(initialQueryServed, true, 3000);
+        QTest::qWait(30);
         auto textOf = [&](const QString &g) {
             for (const QVariant &v : b.messages())
                 if (v.toMap().value(QStringLiteral("guid")).toString() == g) return v.toMap().value(QStringLiteral("text")).toString();
@@ -11901,6 +11912,629 @@ private slots:
             QCOMPARE(s.kind, QStringLiteral("manual"));
             QCOMPARE(s.directSupported, false);
             QCOMPARE(s.silentSupported, false);
+        }
+
+        // 8. NoNewPrivs without privilege escape disables silentSupported while keeping directSupported
+        {
+            ClientUpdateEnv env;
+            env.platform = QStringLiteral("linux");
+            env.cpuArch = QStringLiteral("x86_64");
+            env.distroId = QStringLiteral("arch");
+            env.hasPacman = true;
+            env.hasTerminal = true;
+            env.aurHelper = QStringLiteral("yay");
+            env.bluepillBinInstalled = true;
+            env.noNewPrivs = true;
+            env.hasPrivilegeEscapeEnv = false;
+            const ClientUpdateStrategy sBlocked = Backend::detectClientUpdateStrategy(env);
+            QCOMPARE(sBlocked.kind, QStringLiteral("arch-aur"));
+            QCOMPARE(sBlocked.directSupported, true);
+            QCOMPARE(sBlocked.silentSupported, false);
+
+            env.hasPrivilegeEscapeEnv = true;
+            const ClientUpdateStrategy sEscaped = Backend::detectClientUpdateStrategy(env);
+            QCOMPARE(sEscaped.kind, QStringLiteral("arch-aur"));
+            QCOMPARE(sEscaped.silentSupported, true);
+        }
+    }
+
+    void testNoNewPrivsStatusParsingAndLaunchPlan() {
+        // 1. parseNoNewPrivsStatus
+        QVERIFY(Backend::parseNoNewPrivsStatus(
+            "Name:\tbluepill\nUid:\t1000\t1000\t1000\t1000\nNoNewPrivs:\t1\nCapEff:\t0000000000000000\n"));
+        QVERIFY(!Backend::parseNoNewPrivsStatus(
+            "Name:\tbluepill\nUid:\t1000\t1000\t1000\t1000\nNoNewPrivs:\t0\nCapEff:\t0000000000000000\n"));
+        QVERIFY(Backend::parseNoNewPrivsStatus("NoNewPrivs: 1\r\n"));
+        QVERIFY(!Backend::parseNoNewPrivsStatus("NoNewPrivs: 0\n"));
+        QVERIFY(!Backend::parseNoNewPrivsStatus("Name:\tbluepill\n"));
+        QVERIFY(!Backend::parseNoNewPrivsStatus("NoNewPrivs: invalid\n"));
+        QVERIFY(!Backend::parseNoNewPrivsStatus(QByteArray()));
+
+        // 2. hasSystemdUserBusEnv
+        QTemporaryDir rtDir;
+        QVERIFY(rtDir.isValid());
+        QVERIFY(!Backend::hasSystemdUserBusEnv(rtDir.path(), QStringLiteral("unix:path=/nonexistent")));
+        QVERIFY(!Backend::hasSystemdUserBusEnv(QString(), QString()));
+        QVERIFY(QDir(rtDir.path()).mkpath(QStringLiteral("systemd")));
+        {
+            QFile priv(rtDir.filePath(QStringLiteral("systemd/private")));
+            QVERIFY(priv.open(QIODevice::WriteOnly));
+            priv.write("sock");
+        }
+        QVERIFY(Backend::hasSystemdUserBusEnv(rtDir.path(), QStringLiteral("unix:path=/nonexistent")));
+
+        // 3. buildLinuxTerminalLaunchPlan
+        const QString script = QStringLiteral("echo hi");
+        {
+            LinuxTerminalLaunchEnv env;
+            env.noNewPrivs = false;
+            env.terminalPath = QStringLiteral("/usr/bin/ghostty");
+            const LinuxTerminalLaunchPlan p = Backend::buildLinuxTerminalLaunchPlan(env, script);
+            QCOMPARE(p.canLaunch, true);
+            QCOMPARE(p.usesWrapper, false);
+            QCOMPARE(p.launcherKind, QStringLiteral("direct"));
+            QCOMPARE(p.program, QStringLiteral("/usr/bin/ghostty"));
+            QCOMPARE(p.args, (QStringList{QStringLiteral("-e"), QStringLiteral("sh"), QStringLiteral("-c"), script}));
+        }
+        {
+            LinuxTerminalLaunchEnv env;
+            env.noNewPrivs = false;
+            env.terminalPath = QStringLiteral("/usr/bin/kitty");
+            const LinuxTerminalLaunchPlan p = Backend::buildLinuxTerminalLaunchPlan(env, script);
+            QCOMPARE(p.canLaunch, true);
+            QCOMPARE(p.args, (QStringList{QStringLiteral("--"), QStringLiteral("sh"), QStringLiteral("-c"), script}));
+        }
+        {
+            LinuxTerminalLaunchEnv env;
+            env.noNewPrivs = true;
+            env.terminalPath = QStringLiteral("/usr/bin/ghostty");
+            env.systemdRunPath = QStringLiteral("/usr/bin/systemd-run");
+            env.systemdUserCanEscape = true;
+            const LinuxTerminalLaunchPlan p = Backend::buildLinuxTerminalLaunchPlan(env, script);
+            QCOMPARE(p.canLaunch, true);
+            QCOMPARE(p.usesWrapper, true);
+            QCOMPARE(p.launcherKind, QStringLiteral("systemd-run"));
+            QCOMPARE(p.program, QStringLiteral("/usr/bin/systemd-run"));
+            QCOMPARE(p.args, (QStringList{
+                QStringLiteral("--user"), QStringLiteral("--quiet"), QStringLiteral("--collect"),
+                QStringLiteral("--"), QStringLiteral("/usr/bin/ghostty"),
+                QStringLiteral("-e"), QStringLiteral("sh"), QStringLiteral("-c"), script
+            }));
+        }
+        {
+            LinuxTerminalLaunchEnv env;
+            env.noNewPrivs = true;
+            env.terminalPath = QStringLiteral("/usr/bin/ghostty");
+            env.systemdRunPath = QStringLiteral("/usr/bin/systemd-run");
+            env.systemdUserCanEscape = false;
+            env.uwsmPath = QStringLiteral("/usr/bin/uwsm");
+            env.uwsmCanEscape = true;
+            const LinuxTerminalLaunchPlan p = Backend::buildLinuxTerminalLaunchPlan(env, script);
+            QCOMPARE(p.canLaunch, true);
+            QCOMPARE(p.usesWrapper, true);
+            QCOMPARE(p.launcherKind, QStringLiteral("uwsm"));
+            QCOMPARE(p.program, QStringLiteral("/usr/bin/uwsm"));
+            QCOMPARE(p.args, (QStringList{
+                QStringLiteral("app"), QStringLiteral("--"), QStringLiteral("/usr/bin/ghostty"),
+                QStringLiteral("-e"), QStringLiteral("sh"), QStringLiteral("-c"), script
+            }));
+        }
+        {
+            LinuxTerminalLaunchEnv env;
+            env.noNewPrivs = true;
+            env.terminalPath = QStringLiteral("/usr/bin/ghostty");
+            env.hyprctlPath = QStringLiteral("/usr/bin/hyprctl");
+            env.hyprctlCanEscape = true;
+            const LinuxTerminalLaunchPlan p = Backend::buildLinuxTerminalLaunchPlan(env, script);
+            QCOMPARE(p.canLaunch, true);
+            QCOMPARE(p.usesWrapper, true);
+            QCOMPARE(p.launcherKind, QStringLiteral("hyprctl"));
+            QCOMPARE(p.program, QStringLiteral("/usr/bin/hyprctl"));
+            QCOMPARE(p.args.size(), 4);
+            QCOMPARE(p.args.at(0), QStringLiteral("dispatch"));
+            QCOMPARE(p.args.at(1), QStringLiteral("exec"));
+            QCOMPARE(p.args.at(2), QStringLiteral("--"));
+            QVERIFY(p.args.at(3).contains(QStringLiteral("'/usr/bin/ghostty'")));
+        }
+        {
+            LinuxTerminalLaunchEnv env;
+            env.noNewPrivs = true;
+            env.terminalPath = QStringLiteral("/usr/bin/ghostty");
+            env.systemdRunPath = QStringLiteral("/usr/bin/systemd-run");
+            env.systemdUserCanEscape = false;
+            const LinuxTerminalLaunchPlan p = Backend::buildLinuxTerminalLaunchPlan(env, script);
+            QCOMPARE(p.canLaunch, false);
+            QCOMPARE(p.launcherKind, QStringLiteral("blocked-nonewprivs"));
+        }
+        {
+            LinuxTerminalLaunchEnv env;
+            env.noNewPrivs = true;
+            const LinuxTerminalLaunchPlan p = Backend::buildLinuxTerminalLaunchPlan(env, script);
+            QCOMPARE(p.canLaunch, false);
+            QCOMPARE(p.launcherKind, QStringLiteral("no-terminal"));
+        }
+    }
+
+    void testLinuxUpdaterNoNewPrivsFallbackAndWrapper() {
+        QTemporaryDir tempDir;
+        QVERIFY(tempDir.isValid());
+        ScopedTestHome testHome(tempDir.path());
+
+        Backend b(false);
+        b.setStateFilePath(tempDir.filePath(QStringLiteral("state_nnp.json")));
+        b.setConfigFilePath(tempDir.filePath(QStringLiteral("config_nnp.json")));
+        b.setNoNewPrivsOverrideForTest(true);
+        b.setSuppressRestartForTest(true);
+
+        // 1. Blocked NoNewPrivs (no escape launcher) -> populates clientUpdateManualCommand without spawning terminal
+        {
+            LinuxTerminalLaunchEnv env;
+            env.noNewPrivs = true;
+            env.terminalPath = QStringLiteral("/usr/bin/ghostty");
+            env.systemdUserCanEscape = false;
+            b.setLinuxTerminalLaunchEnvOverrideForTest(env);
+
+            auto pkgDir = std::make_shared<QTemporaryDir>(tempDir.filePath(QStringLiteral("pkg-XXXXXX")));
+            QVERIFY(pkgDir->isValid());
+            const QString pkgPath = pkgDir->filePath(QStringLiteral("bluepill-9.9.9-1-x86_64.pkg.tar.zst"));
+            {
+                QFile pf(pkgPath);
+                QVERIFY(pf.open(QIODevice::WriteOnly));
+                pf.write("pkg");
+            }
+            const QString cmd = QStringLiteral("sudo pacman -U --noconfirm '%1'").arg(pkgPath);
+            b.launchLinuxCommandInTerminalForTest(cmd, pkgDir, QStringLiteral("Installing..."));
+
+            QCOMPARE(b.clientUpdateApplyingForTest(), false);
+            QCOMPARE(b.clientUpdateManualCommand(), cmd);
+            QVERIFY(b.updateStatusText().contains(QStringLiteral("NoNewPrivs"), Qt::CaseInsensitive));
+            QVERIFY(QFileInfo::exists(pkgPath));
+
+            QSignalSpy toastSpy(&b, &Backend::toastMessage);
+            b.copyClientUpdateCommand();
+            QCOMPARE(QGuiApplication::clipboard()->text(), cmd);
+            QCOMPARE(toastSpy.count(), 1);
+            pkgDir->remove();
+        }
+
+        // 2. QML cloudUpdateModal shows manualUpdateCmdCard and copyClientUpdateCommandBtn within card bounds
+        {
+            Theme theme;
+            Translator i18n;
+            QQmlApplicationEngine engine;
+            engine.rootContext()->setContextProperty(QStringLiteral("backend"), &b);
+            engine.rootContext()->setContextProperty(QStringLiteral("theme"), &theme);
+            engine.rootContext()->setContextProperty(QStringLiteral("i18n"), &i18n);
+            engine.load(QUrl(QStringLiteral("qrc:/Main.qml")));
+            QVERIFY(!engine.rootObjects().isEmpty());
+
+            auto *win = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+            QVERIFY(win != nullptr);
+            win->resize(960, 720);
+            win->show();
+            win->setProperty("showUpdateModal", true);
+            QTest::qWait(80);
+
+            auto *card = win->findChild<QQuickItem *>(QStringLiteral("cloudUpdateModalCard"));
+            auto *cmdCard = win->findChild<QQuickItem *>(QStringLiteral("manualUpdateCmdCard"));
+            auto *copyBtn = win->findChild<QQuickItem *>(QStringLiteral("copyClientUpdateCommandBtn"));
+            auto *closeBtn = win->findChild<QQuickItem *>(QStringLiteral("closeCloudUpdateModalBtn"));
+            QVERIFY(card != nullptr);
+            QVERIFY(cmdCard != nullptr);
+            QVERIFY(copyBtn != nullptr);
+            QVERIFY(closeBtn != nullptr);
+            QCOMPARE(cmdCard->isVisible(), true);
+            QCOMPARE(copyBtn->isVisible(), true);
+
+            for (const QSize &sz : {QSize(960, 720), QSize(420, 620), QSize(280, 320)}) {
+                win->resize(sz);
+                QCoreApplication::processEvents();
+                QTest::qWait(50);
+                QVERIFY(cmdCard->width() <= card->width());
+                const QPointF copyPos = copyBtn->mapToItem(card, QPointF(0, 0));
+                const QPointF closePos = closeBtn->mapToItem(card, QPointF(0, 0));
+                QVERIFY(copyPos.x() >= 0 && copyPos.x() + copyBtn->width() <= card->width() + 0.5);
+                QVERIFY(closePos.y() >= 0 && closePos.y() + closeBtn->height() <= card->height() + 0.5);
+            }
+            win->setProperty("showUpdateModal", false);
+        }
+
+#ifndef Q_OS_WIN
+        // 3. Terminal script fails (exit != 0) -> populates clientUpdateManualCommand
+        {
+            const QString fakeTerm = tempDir.filePath(QStringLiteral("fake-term.sh"));
+            {
+                QFile f(fakeTerm);
+                QVERIFY(f.open(QIODevice::WriteOnly));
+                f.write("#!/bin/sh\n"
+                        "# Skip -e sh -c and run script with stdin closed\n"
+                        "while [ $# -gt 0 ]; do\n"
+                        "  if [ \"$1\" = \"-c\" ]; then shift; exec /bin/sh -c \"$1\" </dev/null; fi\n"
+                        "  shift\n"
+                        "done\n"
+                        "exit 1\n");
+                f.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+            }
+            LinuxTerminalLaunchEnv env;
+            env.noNewPrivs = false;
+            env.terminalPath = fakeTerm;
+            b.setLinuxTerminalLaunchEnvOverrideForTest(env);
+
+            const QString failCmd = QStringLiteral("yay -S --noconfirm bluepill-bin; false");
+            b.launchLinuxCommandInTerminalForTest(failCmd, nullptr, QStringLiteral("Updating..."));
+            QTRY_COMPARE_WITH_TIMEOUT(b.clientUpdateApplyingForTest(), false, 5000);
+            QCOMPARE(b.clientUpdateManualCommand(), failCmd);
+            QVERIFY(b.updateStatusText().contains(QStringLiteral("exited with code"), Qt::CaseInsensitive));
+        }
+
+        // 4. systemd-run wrapper exits 0 immediately while background terminal writes doneFile asynchronously
+        {
+            const QString fakeSystemdRun = tempDir.filePath(QStringLiteral("fake-systemd-run.sh"));
+            const QString fakeTerm = tempDir.filePath(QStringLiteral("fake-term-bg.sh"));
+            const QString markerFile = tempDir.filePath(QStringLiteral("ran.ok"));
+            {
+                QFile ft(fakeTerm);
+                QVERIFY(ft.open(QIODevice::WriteOnly));
+                ft.write("#!/bin/sh\n"
+                         "while [ $# -gt 0 ]; do\n"
+                         "  if [ \"$1\" = \"-c\" ]; then shift; exec /bin/sh -c \"$1\" </dev/null; fi\n"
+                         "  shift\n"
+                         "done\n"
+                         "exit 1\n");
+                ft.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+            }
+            {
+                QFile fs(fakeSystemdRun);
+                QVERIFY(fs.open(QIODevice::WriteOnly));
+                fs.write("#!/bin/sh\n"
+                         "while [ $# -gt 0 ]; do\n"
+                         "  if [ \"$1\" = \"--\" ]; then shift; break; fi\n"
+                         "  shift\n"
+                         "done\n"
+                         "(\"$@\") </dev/null >/dev/null 2>&1 &\n"
+                         "exit 0\n");
+                fs.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+            }
+
+            LinuxTerminalLaunchEnv env;
+            env.noNewPrivs = true;
+            env.terminalPath = fakeTerm;
+            env.systemdRunPath = fakeSystemdRun;
+            env.systemdUserCanEscape = true;
+            b.setLinuxTerminalLaunchEnvOverrideForTest(env);
+
+            const QString okCmd = QStringLiteral("sleep 0.2; printf 'ok' > '%1'").arg(markerFile);
+            b.launchLinuxCommandInTerminalForTest(okCmd, nullptr, QStringLiteral("Updating via wrapper..."));
+            QTRY_COMPARE_WITH_TIMEOUT(b.clientUpdateApplyingForTest(), false, 5000);
+            QVERIFY(QFileInfo::exists(markerFile));
+            QCOMPARE(b.clientUpdateManualCommand(), QString());
+            QVERIFY(b.updateStatusText().contains(QStringLiteral("installed"), Qt::CaseInsensitive));
+        }
+#endif
+    }
+
+    void testDeletedIphoneMessageSyncAndReconciliation() {
+        QTemporaryDir tempDir;
+        QVERIFY(tempDir.isValid());
+        ScopedTestHome testHome(tempDir.path());
+        const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+
+        // 1. processIncomingMessages & reconcileServerUnreadMessages with "chats": [] MUST NOT resurrect deleted messages
+        {
+            Backend b(false);
+            b.setStateFilePath(tempDir.filePath(QStringLiteral("state_del_1.json")));
+            b.setConfigFilePath(tempDir.filePath(QStringLiteral("config_del_1.json")));
+
+            const QString dmGuid = QStringLiteral("iMessage;-;+15555550101");
+            const QString grpGuid = QStringLiteral("iMessage;+;chat1001");
+            const QJsonObject dmChat{{QStringLiteral("guid"), dmGuid}, {QStringLiteral("chatIdentifier"), QStringLiteral("+15555550101")}, {QStringLiteral("style"), 45}};
+            const QJsonObject grpChat{{QStringLiteral("guid"), grpGuid}, {QStringLiteral("chatIdentifier"), QStringLiteral("chat1001")}, {QStringLiteral("style"), 43}};
+            b.ingestChatsMetadataForTest(QJsonArray{dmChat, grpChat});
+
+            const QJsonObject dmMsg{
+                {QStringLiteral("guid"), QStringLiteral("del-dm-1")},
+                {QStringLiteral("text"), QStringLiteral("Deleted DM")},
+                {QStringLiteral("isFromMe"), false},
+                {QStringLiteral("dateCreated"), nowMs - 10000},
+                {QStringLiteral("chats"), QJsonArray{dmChat}}
+            };
+            const QJsonObject grpMsg{
+                {QStringLiteral("guid"), QStringLiteral("del-grp-1")},
+                {QStringLiteral("text"), QStringLiteral("Deleted Group")},
+                {QStringLiteral("isFromMe"), false},
+                {QStringLiteral("dateCreated"), nowMs - 9000},
+                {QStringLiteral("chats"), QJsonArray{grpChat}}
+            };
+            b.ingestMessagesForTest(QJsonArray{dmMsg, grpMsg}, false);
+            QVERIFY(!b.cachedMessageForTest(dmGuid, QStringLiteral("del-dm-1")).isEmpty());
+            QVERIFY(!b.cachedMessageForTest(grpGuid, QStringLiteral("del-grp-1")).isEmpty());
+
+            // Remove both via reconcileChatMessages (simulating iPhone Recently Deleted)
+            b.reconcileChatMessagesForTest(dmGuid, QJsonArray{});
+            b.reconcileChatMessagesForTest(grpGuid, QJsonArray{});
+            QVERIFY(b.cachedMessageForTest(dmGuid, QStringLiteral("del-dm-1")).isEmpty());
+            QVERIFY(b.cachedMessageForTest(grpGuid, QStringLiteral("del-grp-1")).isEmpty());
+
+            // Older/unjoined payload with explicit "chats": [] + handle/cacheRoomnames MUST NOT resurrect
+            const QJsonObject unjoinedDm{
+                {QStringLiteral("guid"), QStringLiteral("del-dm-1")},
+                {QStringLiteral("text"), QStringLiteral("Deleted DM")},
+                {QStringLiteral("isFromMe"), false},
+                {QStringLiteral("isRead"), false},
+                {QStringLiteral("itemType"), 0},
+                {QStringLiteral("dateCreated"), nowMs - 10000},
+                {QStringLiteral("chats"), QJsonArray{}},
+                {QStringLiteral("handle"), QJsonObject{{QStringLiteral("address"), QStringLiteral("+15555550101")}, {QStringLiteral("service"), QStringLiteral("iMessage")}}}
+            };
+            const QJsonObject unjoinedGrp{
+                {QStringLiteral("guid"), QStringLiteral("del-grp-1")},
+                {QStringLiteral("text"), QStringLiteral("Deleted Group")},
+                {QStringLiteral("isFromMe"), false},
+                {QStringLiteral("isRead"), false},
+                {QStringLiteral("itemType"), 0},
+                {QStringLiteral("dateCreated"), nowMs - 9000},
+                {QStringLiteral("chats"), QJsonArray{}},
+                {QStringLiteral("cacheRoomnames"), QStringLiteral("chat1001")},
+                {QStringLiteral("service"), QStringLiteral("iMessage")}
+            };
+            b.ingestMessagesForTest(QJsonArray{unjoinedDm, unjoinedGrp}, false);
+            b.reconcileUnreadMessagesForTest(QJsonArray{unjoinedDm, unjoinedGrp});
+            QVERIFY(b.cachedMessageForTest(dmGuid, QStringLiteral("del-dm-1")).isEmpty());
+            QVERIFY(b.cachedMessageForTest(grpGuid, QStringLiteral("del-grp-1")).isEmpty());
+        }
+
+        // 2. Socket.IO message-deleted, chat-deleted, and chatless retracted updated-message
+        {
+            const QString statePath = tempDir.filePath(QStringLiteral("state_del_2.json"));
+            const QString cfgPath = tempDir.filePath(QStringLiteral("config_del_2.json"));
+            const QString chatA = QStringLiteral("iMessage;-;+15555550103");
+            const QString chatB = QStringLiteral("iMessage;-;+15555550104");
+            const QJsonObject chatAObj{{QStringLiteral("guid"), chatA}, {QStringLiteral("chatIdentifier"), QStringLiteral("+15555550103")}, {QStringLiteral("style"), 45}};
+            const QJsonObject chatBObj{{QStringLiteral("guid"), chatB}, {QStringLiteral("chatIdentifier"), QStringLiteral("+15555550104")}, {QStringLiteral("style"), 45}};
+
+            {
+                Backend b(false);
+                b.setStateFilePath(statePath);
+                b.setConfigFilePath(cfgPath);
+                b.ingestChatsMetadataForTest(QJsonArray{chatAObj, chatBObj});
+                b.selectChat(chatA);
+
+                const QJsonObject keepMsg{
+                    {QStringLiteral("guid"), QStringLiteral("msg-keep-1")},
+                    {QStringLiteral("text"), QStringLiteral("Kept earlier")},
+                    {QStringLiteral("isFromMe"), false},
+                    {QStringLiteral("dateCreated"), nowMs - 30000},
+                    {QStringLiteral("chats"), QJsonArray{chatAObj}}
+                };
+                const QJsonObject delTarget{
+                    {QStringLiteral("guid"), QStringLiteral("msg-del-sock-1")},
+                    {QStringLiteral("text"), QStringLiteral("Will be deleted")},
+                    {QStringLiteral("isFromMe"), false},
+                    {QStringLiteral("dateCreated"), nowMs - 20000},
+                    {QStringLiteral("chats"), QJsonArray{chatAObj}}
+                };
+                const QJsonObject delTapback{
+                    {QStringLiteral("guid"), QStringLiteral("tb-del-sock-1")},
+                    {QStringLiteral("text"), QString()},
+                    {QStringLiteral("isFromMe"), true},
+                    {QStringLiteral("associatedMessageType"), 2000},
+                    {QStringLiteral("associatedMessageGuid"), QStringLiteral("p:0/msg-del-sock-1")},
+                    {QStringLiteral("dateCreated"), nowMs - 19000},
+                    {QStringLiteral("chats"), QJsonArray{chatAObj}}
+                };
+                const QJsonObject retractTarget{
+                    {QStringLiteral("guid"), QStringLiteral("msg-retract-1")},
+                    {QStringLiteral("text"), QStringLiteral("Will be unsent")},
+                    {QStringLiteral("isFromMe"), true},
+                    {QStringLiteral("dateCreated"), nowMs - 10000},
+                    {QStringLiteral("chats"), QJsonArray{chatAObj}}
+                };
+                const QJsonObject chatBMsg{
+                    {QStringLiteral("guid"), QStringLiteral("msg-chatb-1")},
+                    {QStringLiteral("text"), QStringLiteral("Chat B message")},
+                    {QStringLiteral("isFromMe"), false},
+                    {QStringLiteral("dateCreated"), nowMs - 5000},
+                    {QStringLiteral("chats"), QJsonArray{chatBObj}}
+                };
+                b.ingestMessagesForTest(QJsonArray{keepMsg, delTarget, delTapback, retractTarget, chatBMsg}, false);
+                QCOMPARE(b.chats().size(), 2);
+                QVERIFY(!b.cachedMessageForTest(chatA, QStringLiteral("msg-del-sock-1")).isEmpty());
+                QVERIFY(!b.cachedMessageForTest(chatA, QStringLiteral("tb-del-sock-1")).isEmpty());
+
+                // Chatless retracted updated-message (dateRetracted > 0, empty chats)
+                b.handleSocketIoPayloadForTest(QJsonDocument(QJsonArray{
+                    QStringLiteral("updated-message"),
+                    QJsonObject{
+                        {QStringLiteral("guid"), QStringLiteral("msg-retract-1")},
+                        {QStringLiteral("dateRetracted"), nowMs},
+                        {QStringLiteral("chats"), QJsonArray{}}
+                    }
+                }).toJson(QJsonDocument::Compact).prepend("42"));
+                QVERIFY(b.cachedMessageForTest(chatA, QStringLiteral("msg-retract-1")).isEmpty());
+
+                // message-deleted (recoverable: true -> NOT permanently tombstoned, removes parent + child tapback + updates preview)
+                b.handleSocketIoPayloadForTest(QJsonDocument(QJsonArray{
+                    QStringLiteral("message-deleted"),
+                    QJsonObject{
+                        {QStringLiteral("guid"), QStringLiteral("msg-del-sock-1")},
+                        {QStringLiteral("chatGuid"), chatA},
+                        {QStringLiteral("recoverable"), true}
+                    }
+                }).toJson(QJsonDocument::Compact).prepend("42"));
+                QVERIFY(b.cachedMessageForTest(chatA, QStringLiteral("msg-del-sock-1")).isEmpty());
+                QVERIFY(b.cachedMessageForTest(chatA, QStringLiteral("tb-del-sock-1")).isEmpty());
+                QVERIFY(!b.cachedMessageForTest(chatA, QStringLiteral("msg-keep-1")).isEmpty());
+                QString previewA;
+                for (const QVariant &cv : b.chats()) {
+                    const QVariantMap cm = cv.toMap();
+                    if (cm.value(QStringLiteral("guid")).toString() == chatA) {
+                        previewA = cm.value(QStringLiteral("lastMessagePreview")).toString();
+                    }
+                }
+                QCOMPARE(previewA, QStringLiteral("Kept earlier"));
+
+                // Recover on iPhone -> new-message can re-ingest msg-del-sock-1 cleanly!
+                b.handleSocketIoPayloadForTest(QJsonDocument(QJsonArray{
+                    QStringLiteral("new-message"),
+                    delTarget
+                }).toJson(QJsonDocument::Compact).prepend("42"));
+                QVERIFY(!b.cachedMessageForTest(chatA, QStringLiteral("msg-del-sock-1")).isEmpty());
+
+                // Delete again before persisting & testing chat-deleted
+                b.handleSocketIoPayloadForTest(QJsonDocument(QJsonArray{
+                    QStringLiteral("message-deleted"),
+                    QJsonObject{{QStringLiteral("guid"), QStringLiteral("msg-del-sock-1")}, {QStringLiteral("chatGuid"), chatA}}
+                }).toJson(QJsonDocument::Compact).prepend("42"));
+                QVERIFY(b.cachedMessageForTest(chatA, QStringLiteral("msg-del-sock-1")).isEmpty());
+
+                // chat-deleted removes chatB from m_chats and cache
+                b.handleSocketIoPayloadForTest(QJsonDocument(QJsonArray{
+                    QStringLiteral("chat-deleted"),
+                    QJsonObject{{QStringLiteral("guid"), chatB}}
+                }).toJson(QJsonDocument::Compact).prepend("42"));
+                QCOMPARE(b.chats().size(), 1);
+                QCOMPARE(b.chats().first().toMap().value(QStringLiteral("guid")).toString(), chatA);
+                QVERIFY(b.cachedMessageForTest(chatB, QStringLiteral("msg-chatb-1")).isEmpty());
+
+                b.flushMessagesCacheNow(false);
+            }
+
+            // Reload from disk -> deleted/retracted messages stay gone
+            Backend bReload(false);
+            bReload.setStateFilePath(statePath);
+            bReload.setConfigFilePath(cfgPath);
+            QVERIFY(bReload.cachedMessageForTest(chatA, QStringLiteral("msg-del-sock-1")).isEmpty());
+            QVERIFY(bReload.cachedMessageForTest(chatA, QStringLiteral("msg-retract-1")).isEmpty());
+            QVERIFY(!bReload.cachedMessageForTest(chatA, QStringLiteral("msg-keep-1")).isEmpty());
+        }
+
+        // 3. reconcileGlobalMessagesWindow prunes non-selected chats while preserving obsSeq > dispatch, below floorMs, and pending sends
+        {
+            Backend b(false);
+            b.setStateFilePath(tempDir.filePath(QStringLiteral("state_del_3.json")));
+            b.setConfigFilePath(tempDir.filePath(QStringLiteral("config_del_3.json")));
+
+            const QString chatA = QStringLiteral("iMessage;-;+15555550105");
+            const QString chatB = QStringLiteral("iMessage;-;+15555550106");
+            const QJsonObject chatAObj{{QStringLiteral("guid"), chatA}, {QStringLiteral("style"), 45}};
+            const QJsonObject chatBObj{{QStringLiteral("guid"), chatB}, {QStringLiteral("style"), 45}};
+            b.ingestChatsMetadataForTest(QJsonArray{chatAObj, chatBObj});
+            b.selectChat(chatA);
+
+            const qint64 floorMs = nowMs - 100000;
+            const QJsonObject mOld{
+                {QStringLiteral("guid"), QStringLiteral("gw-old")},
+                {QStringLiteral("text"), QStringLiteral("Before floor")},
+                {QStringLiteral("isFromMe"), false},
+                {QStringLiteral("dateCreated"), floorMs - 5000},
+                {QStringLiteral("chats"), QJsonArray{chatBObj}}
+            };
+            const QJsonObject mKept{
+                {QStringLiteral("guid"), QStringLiteral("gw-kept")},
+                {QStringLiteral("text"), QStringLiteral("Still on server")},
+                {QStringLiteral("isFromMe"), false},
+                {QStringLiteral("dateCreated"), floorMs + 1000},
+                {QStringLiteral("chats"), QJsonArray{chatBObj}}
+            };
+            const QJsonObject mDeleted{
+                {QStringLiteral("guid"), QStringLiteral("gw-deleted")},
+                {QStringLiteral("text"), QStringLiteral("Deleted on iPhone")},
+                {QStringLiteral("isFromMe"), false},
+                {QStringLiteral("dateCreated"), floorMs + 2000},
+                {QStringLiteral("chats"), QJsonArray{chatBObj}}
+            };
+            const QJsonObject mDeletedTapback{
+                {QStringLiteral("guid"), QStringLiteral("gw-deleted-tb")},
+                {QStringLiteral("text"), QString()},
+                {QStringLiteral("isFromMe"), true},
+                {QStringLiteral("associatedMessageType"), 2001},
+                {QStringLiteral("associatedMessageGuid"), QStringLiteral("p:0/gw-deleted")},
+                {QStringLiteral("dateCreated"), floorMs + 2500},
+                {QStringLiteral("chats"), QJsonArray{chatBObj}}
+            };
+            const QJsonObject mPending{
+                {QStringLiteral("guid"), QStringLiteral("gw-pending")},
+                {QStringLiteral("text"), QStringLiteral("Local pending send")},
+                {QStringLiteral("isFromMe"), true},
+                {QStringLiteral("isSent"), false},
+                {QStringLiteral("dateCreated"), floorMs + 3000},
+                {QStringLiteral("chats"), QJsonArray{chatBObj}}
+            };
+            b.ingestMessagesForTest(QJsonArray{mOld, mKept, mDeleted, mDeletedTapback, mPending}, false);
+            b.addPendingDeliveryForTest(QStringLiteral("gw-pending"), chatB, nowMs);
+
+            const quint64 obsAtDispatch = b.deliveryObservationCounterForTest();
+
+            // Simulate message arriving via Socket.IO while HTTP poll was in flight
+            const QJsonObject mInFlight{
+                {QStringLiteral("guid"), QStringLiteral("gw-inflight")},
+                {QStringLiteral("text"), QStringLiteral("Arrived mid-flight")},
+                {QStringLiteral("isFromMe"), false},
+                {QStringLiteral("dateCreated"), floorMs + 4000},
+                {QStringLiteral("chats"), QJsonArray{chatBObj}}
+            };
+            b.ingestMessagesForTest(QJsonArray{mInFlight}, false);
+
+            b.reconcileGlobalMessagesWindowForTest(QSet<QString>{QStringLiteral("gw-kept")}, floorMs, obsAtDispatch);
+
+            QVERIFY(!b.cachedMessageForTest(chatB, QStringLiteral("gw-old")).isEmpty());
+            QVERIFY(!b.cachedMessageForTest(chatB, QStringLiteral("gw-kept")).isEmpty());
+            QVERIFY(b.cachedMessageForTest(chatB, QStringLiteral("gw-deleted")).isEmpty());
+            QVERIFY(b.cachedMessageForTest(chatB, QStringLiteral("gw-deleted-tb")).isEmpty());
+            QVERIFY(!b.cachedMessageForTest(chatB, QStringLiteral("gw-pending")).isEmpty());
+            QVERIFY(!b.cachedMessageForTest(chatB, QStringLiteral("gw-inflight")).isEmpty());
+        }
+
+        // 4. reconcileChatMessages prunes <60s iPhone-sent isFromMe message, canonicalizes sibling chatGuid, and prunes orphaned tapbacks
+        {
+            Backend b(false);
+            b.setStateFilePath(tempDir.filePath(QStringLiteral("state_del_4.json")));
+            b.setConfigFilePath(tempDir.filePath(QStringLiteral("config_del_4.json")));
+
+            const QString canonGuid = QStringLiteral("iMessage;-;+15555550107");
+            const QString siblingGuid = QStringLiteral("any;-;+15555550107");
+            const QJsonObject canonChat{
+                {QStringLiteral("guid"), canonGuid},
+                {QStringLiteral("style"), 45},
+                {QStringLiteral("siblingChatGuids"), QJsonArray{canonGuid, siblingGuid}}
+            };
+            b.ingestChatsMetadataForTest(QJsonArray{canonChat});
+            b.selectChat(canonGuid);
+
+            const QJsonObject retained{
+                {QStringLiteral("guid"), QStringLiteral("rc-keep")},
+                {QStringLiteral("text"), QStringLiteral("Retained")},
+                {QStringLiteral("isFromMe"), false},
+                {QStringLiteral("dateCreated"), nowMs - 20000},
+                {QStringLiteral("chats"), QJsonArray{canonChat}}
+            };
+            // Sent from iPhone <60s ago (NOT via this BluePill instance -> m_recentlySentMessageAtMs does not contain it)
+            const QJsonObject iphoneRecent{
+                {QStringLiteral("guid"), QStringLiteral("rc-iphone-recent")},
+                {QStringLiteral("text"), QStringLiteral("Sent on iPhone then deleted")},
+                {QStringLiteral("isFromMe"), true},
+                {QStringLiteral("isSent"), true},
+                {QStringLiteral("dateCreated"), nowMs - 5000},
+                {QStringLiteral("chats"), QJsonArray{canonChat}}
+            };
+            const QJsonObject iphoneTapback{
+                {QStringLiteral("guid"), QStringLiteral("rc-iphone-tb")},
+                {QStringLiteral("text"), QString()},
+                {QStringLiteral("isFromMe"), false},
+                {QStringLiteral("associatedMessageType"), 2000},
+                {QStringLiteral("associatedMessageGuid"), QStringLiteral("p:0/rc-iphone-recent")},
+                {QStringLiteral("dateCreated"), nowMs - 4000},
+                {QStringLiteral("chats"), QJsonArray{canonChat}}
+            };
+            b.ingestMessagesForTest(QJsonArray{retained, iphoneRecent, iphoneTapback}, false);
+            QVERIFY(!b.cachedMessageForTest(canonGuid, QStringLiteral("rc-iphone-recent")).isEmpty());
+            QVERIFY(!b.cachedMessageForTest(canonGuid, QStringLiteral("rc-iphone-tb")).isEmpty());
+
+            // Call reconcileChatMessagesForTest using siblingGuid; must resolve to canonGuid and prune <60s iPhone message + tapback
+            b.reconcileChatMessagesForTest(siblingGuid, QJsonArray{retained});
+            QVERIFY(!b.cachedMessageForTest(canonGuid, QStringLiteral("rc-keep")).isEmpty());
+            QVERIFY(b.cachedMessageForTest(canonGuid, QStringLiteral("rc-iphone-recent")).isEmpty());
+            QVERIFY(b.cachedMessageForTest(canonGuid, QStringLiteral("rc-iphone-tb")).isEmpty());
         }
     }
 

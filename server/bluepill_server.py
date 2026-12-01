@@ -231,6 +231,18 @@ def _sqlite_columns(conn: sqlite3.Connection, table: str) -> set:
         return set()
 
 
+def _sqlite_table_exists(conn: sqlite3.Connection, table: str) -> bool:
+    """Return True if table exists in sqlite_master."""
+    try:
+        row = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ? LIMIT 1",
+            (table,),
+        ).fetchone()
+        return row is not None
+    except sqlite3.Error:
+        return False
+
+
 def _clean_ab_label(raw: Any) -> str:
     """AddressBook labels look like "_$!<Mobile>!$_"; custom labels are plain text."""
     label = str(raw or "").strip()
@@ -572,6 +584,11 @@ class BluePillEngine:
         self._published_msg_rowids: Dict[int, float] = {}
         self._published_msg_guids: Dict[str, float] = {}
         self._wal_unjoined_first_seen: Dict[int, float] = {}
+        self._wal_state_lock = threading.Lock()
+        self._wal_recoverable_map: Optional[Dict[int, Tuple[str, str]]] = None
+        self._last_max_date_retracted: Optional[int] = None
+        self._wal_joined_snapshot: Optional[Dict[int, Tuple[str, str]]] = None
+        self._query_local = threading.local()
         self._delayed_caption_wait_s: float = 4.0
         self._delayed_caption_retry_delay_s: float = 0.15
         self._last_delayed_caption_thread: Optional[threading.Thread] = None
@@ -1775,6 +1792,79 @@ class BluePillEngine:
             except OSError:
                 pass
 
+    def _with_allow_unjoined(self):
+        """Context manager enabling transient unjoined message visibility for internal WAL/send polling."""
+        engine = self
+
+        class _AllowUnjoinedCtx:
+            def __init__(self) -> None:
+                self._prev = False
+
+            def __enter__(self) -> None:
+                self._prev = bool(getattr(engine._query_local, "allow_unjoined", False))
+                engine._query_local.allow_unjoined = True
+
+            def __exit__(self, _exc_type, _exc, _tb) -> None:
+                engine._query_local.allow_unjoined = self._prev
+
+        return _AllowUnjoinedCtx()
+
+    def _fetch_recoverable_map(self, conn: sqlite3.Connection) -> Dict[int, Tuple[str, str]]:
+        if not _sqlite_table_exists(conn, "chat_recoverable_message_join"):
+            return {}
+        crmj_cols = _sqlite_columns(conn, "chat_recoverable_message_join")
+        if "message_id" not in crmj_cols:
+            return {}
+        if "chat_id" in crmj_cols and _sqlite_table_exists(conn, "chat"):
+            rows = conn.execute(
+                """
+                SELECT crmj.message_id, COALESCE(m.guid, '') AS msg_guid, COALESCE(c.guid, '') AS chat_guid
+                FROM chat_recoverable_message_join crmj
+                LEFT JOIN message m ON m.ROWID = crmj.message_id
+                LEFT JOIN chat c ON c.ROWID = crmj.chat_id
+                """
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """
+                SELECT crmj.message_id, COALESCE(m.guid, '') AS msg_guid, '' AS chat_guid
+                FROM chat_recoverable_message_join crmj
+                LEFT JOIN message m ON m.ROWID = crmj.message_id
+                """
+            ).fetchall()
+        return {
+            int(r["message_id"]): (str(r["msg_guid"] or ""), str(r["chat_guid"] or ""))
+            for r in rows
+            if r["message_id"] is not None
+        }
+
+    def _fetch_max_date_retracted(self, conn: sqlite3.Connection) -> int:
+        msg_cols = _sqlite_columns(conn, "message")
+        if "date_retracted" not in msg_cols:
+            return 0
+        row = conn.execute("SELECT COALESCE(MAX(COALESCE(date_retracted, 0)), 0) FROM message;").fetchone()
+        return int(row[0] or 0) if row else 0
+
+    def _fetch_joined_snapshot(self, conn: sqlite3.Connection, limit: int = 500) -> Dict[int, Tuple[str, str]]:
+        if not _sqlite_table_exists(conn, "chat_message_join"):
+            return {}
+        rows = conn.execute(
+            """
+            SELECT cmj.message_id, COALESCE(m.guid, '') AS msg_guid, COALESCE(c.guid, '') AS chat_guid
+            FROM chat_message_join cmj
+            LEFT JOIN message m ON m.ROWID = cmj.message_id
+            LEFT JOIN chat c ON c.ROWID = cmj.chat_id
+            ORDER BY cmj.message_id DESC
+            LIMIT ?
+            """,
+            (limit,),
+        ).fetchall()
+        return {
+            int(r["message_id"]): (str(r["msg_guid"] or ""), str(r["chat_guid"] or ""))
+            for r in rows
+            if r["message_id"] is not None
+        }
+
     def _start_wal_watcher(self) -> None:
         if not os.path.exists(self.db_path):
             return
@@ -1783,6 +1873,10 @@ class BluePillEngine:
             try:
                 row = conn.execute("SELECT COALESCE(MAX(ROWID), 0) FROM message;").fetchone()
                 self._last_max_rowid = int(row[0] or 0) if row else 0
+                with self._wal_state_lock:
+                    self._wal_recoverable_map = self._fetch_recoverable_map(conn)
+                    self._last_max_date_retracted = self._fetch_max_date_retracted(conn)
+                    self._wal_joined_snapshot = self._fetch_joined_snapshot(conn, limit=500)
             finally:
                 conn.close()
         except Exception:
@@ -1947,6 +2041,9 @@ class BluePillEngine:
         batch_limit = 100
         raw_page_count = 0
         raw_page_max_rowid = 0
+        cur_rec_map: Dict[int, Tuple[str, str]] = {}
+        cur_joined_snapshot: Dict[int, Tuple[str, str]] = {}
+        retracted_rows: List[sqlite3.Row] = []
         conn = self._open_chat_db()
         try:
             row = conn.execute("SELECT COALESCE(MAX(ROWID), 0) FROM message;").fetchone()
@@ -1960,11 +2057,40 @@ class BluePillEngine:
                 raw_page_count = len(raw_rows)
                 if raw_rows:
                     raw_page_max_rowid = int(raw_rows[-1][0] or 0)
+            cur_rec_map = self._fetch_recoverable_map(conn)
+            cur_joined_snapshot = self._fetch_joined_snapshot(conn, limit=500)
+            msg_cols = _sqlite_columns(conn, "message")
+            with self._wal_state_lock:
+                prev_max_dr = self._last_max_date_retracted
+            if prev_max_dr is None:
+                init_dr = self._fetch_max_date_retracted(conn)
+                with self._wal_state_lock:
+                    if self._last_max_date_retracted is None:
+                        self._last_max_date_retracted = init_dr
+            elif "date_retracted" in msg_cols:
+                retracted_rows = conn.execute(
+                    """
+                    SELECT ROWID, COALESCE(guid, '') AS guid, COALESCE(date_retracted, 0) AS dr
+                    FROM message
+                    WHERE COALESCE(date_retracted, 0) > ?
+                    ORDER BY COALESCE(date_retracted, 0) ASC, ROWID ASC
+                    LIMIT 100
+                    """,
+                    (prev_max_dr,),
+                ).fetchall()
         finally:
             conn.close()
+
         if self._last_max_rowid is None:
             self._last_max_rowid = cur_max
+            with self._wal_state_lock:
+                if self._wal_recoverable_map is None:
+                    self._wal_recoverable_map = cur_rec_map
+                if self._wal_joined_snapshot is None:
+                    self._wal_joined_snapshot = cur_joined_snapshot
             return 0
+
+        emitted = 0
         if cur_max > self._last_max_rowid:
             prev_max = self._last_max_rowid
             q_body = {
@@ -1978,13 +2104,15 @@ class BluePillEngine:
                     }
                 ],
             }
-            new_msgs = self.query_messages(q_body)
+            with self._with_allow_unjoined():
+                new_msgs = self.query_messages(q_body)
             if any(prev_max < int(m.get("originalROWID") or 0) <= cur_max and not self._message_has_chat(m) for m in new_msgs):
                 time.sleep(0.18)
-                new_msgs = self.query_messages(q_body)
+                with self._with_allow_unjoined():
+                    new_msgs = self.query_messages(q_body)
             new_msgs.sort(key=lambda m: int(m.get("originalROWID") or 0))
             last_processed_rowid = prev_max
-            emitted = 0
+            new_emitted = 0
             try:
                 for m in new_msgs:
                     m_rid = int(m.get("originalROWID") or 0)
@@ -1998,13 +2126,13 @@ class BluePillEngine:
                         if m.get("isFromMe") and int(m.get("error") or 0) == 0 and not m.get("isDelivered"):
                             self._register_tracked_outgoing(m)
                         self.broadcast_socketio("new-message", m)
-                        emitted += 1
+                        new_emitted += 1
                     else:
                         self._wal_unjoined_first_seen.pop(m_rid, None)
                         if m.get("isFromMe") and int(m.get("error") or 0) == 0 and not m.get("isDelivered"):
                             self._register_tracked_outgoing(m)
                         if self._broadcast_new_message_once(m):
-                            emitted += 1
+                            new_emitted += 1
                     if m_rid > last_processed_rowid:
                         last_processed_rowid = m_rid
                 else:
@@ -2016,15 +2144,136 @@ class BluePillEngine:
                         last_processed_rowid = max(last_processed_rowid, cur_max)
             finally:
                 self._last_max_rowid = last_processed_rowid
-            if emitted > 0:
+            if new_emitted > 0:
                 self.logger.info(
                     "[wal] broadcast %d new message(s) rowid %d..%d",
-                    emitted,
+                    new_emitted,
                     prev_max + 1,
                     last_processed_rowid,
                 )
-            return emitted
-        return 0
+            emitted += new_emitted
+
+        # (a) Recently Deleted (chat_recoverable_message_join) inserts & iPhone Recover
+        emitted_deleted_ids: set[int] = set()
+        with self._wal_state_lock:
+            prev_rec_map = self._wal_recoverable_map
+            prev_joined_snapshot = self._wal_joined_snapshot
+
+        if prev_rec_map is None:
+            with self._wal_state_lock:
+                self._wal_recoverable_map = cur_rec_map
+        else:
+            added_rec_ids = sorted(set(cur_rec_map.keys()) - set(prev_rec_map.keys()))
+            for mid in added_rec_ids:
+                msg_guid, chat_guid = cur_rec_map[mid]
+                if not chat_guid and prev_joined_snapshot and mid in prev_joined_snapshot:
+                    chat_guid = prev_joined_snapshot[mid][1]
+                self._wal_unjoined_first_seen.pop(mid, None)
+                if msg_guid:
+                    self.broadcast_socketio(
+                        "message-deleted",
+                        {"guid": msg_guid, "chatGuid": chat_guid, "recoverable": True},
+                    )
+                    emitted += 1
+                emitted_deleted_ids.add(mid)
+
+            removed_rec_ids = sorted(set(prev_rec_map.keys()) - set(cur_rec_map.keys()))
+            for mid in removed_rec_ids:
+                if mid in cur_joined_snapshot:
+                    rec_msgs = self.query_messages(
+                        {"limit": 1, "where": [{"statement": "message.ROWID = :rid", "args": {"rid": mid}}]}
+                    )
+                    for rm in rec_msgs:
+                        rm_guid = str(rm.get("guid") or "").strip()
+                        with self._published_msg_lock:
+                            self._published_msg_rowids.pop(mid, None)
+                            if rm_guid:
+                                self._published_msg_guids.pop(rm_guid, None)
+                        if self._broadcast_new_message_once(rm):
+                            emitted += 1
+
+            with self._wal_state_lock:
+                self._wal_recoverable_map = cur_rec_map
+
+        # (b) Retracted messages (date_retracted > _last_max_date_retracted)
+        if retracted_rows:
+            with self._wal_state_lock:
+                max_dr = int(self._last_max_date_retracted or 0)
+            for rr in retracted_rows:
+                rid = int(rr["ROWID"])
+                dr = int(rr["dr"] or 0)
+                if dr > max_dr:
+                    max_dr = dr
+                with self._with_allow_unjoined():
+                    retracted_msgs = self.query_messages(
+                        {"limit": 1, "where": [{"statement": "message.ROWID = :rid", "args": {"rid": rid}}]}
+                    )
+                if retracted_msgs:
+                    for um in retracted_msgs:
+                        self.broadcast_socketio("updated-message", um)
+                        um_chats = um.get("chats") or []
+                        cg = (
+                            str(um_chats[0].get("guid") or "")
+                            if um_chats and isinstance(um_chats[0], dict)
+                            else ""
+                        )
+                        if not cg and prev_joined_snapshot and rid in prev_joined_snapshot:
+                            cg = prev_joined_snapshot[rid][1]
+                        mg = str(um.get("guid") or rr["guid"] or "")
+                        if mg and rid not in emitted_deleted_ids:
+                            self.broadcast_socketio(
+                                "message-deleted",
+                                {
+                                    "guid": mg,
+                                    "chatGuid": cg,
+                                    "dateRetracted": um.get("dateRetracted") or apple_ts_to_epoch_ms(dr),
+                                },
+                            )
+                            emitted_deleted_ids.add(rid)
+                        emitted += 1
+                else:
+                    mg = str(rr["guid"] or "")
+                    cg = (
+                        prev_joined_snapshot[rid][1]
+                        if (prev_joined_snapshot and rid in prev_joined_snapshot)
+                        else ""
+                    )
+                    if mg and rid not in emitted_deleted_ids:
+                        self.broadcast_socketio(
+                            "message-deleted",
+                            {
+                                "guid": mg,
+                                "chatGuid": cg,
+                                "dateRetracted": apple_ts_to_epoch_ms(dr),
+                            },
+                        )
+                        emitted_deleted_ids.add(rid)
+                        emitted += 1
+            with self._wal_state_lock:
+                self._last_max_date_retracted = max_dr
+
+        # (c) Sliding top-500 chat_message_join snapshot for permanent/hard deletes
+        if prev_joined_snapshot is None:
+            with self._wal_state_lock:
+                self._wal_joined_snapshot = cur_joined_snapshot
+        else:
+            min_new_id = min(cur_joined_snapshot.keys()) if cur_joined_snapshot else 0
+            window_full = len(cur_joined_snapshot) >= 500
+            for mid in sorted(prev_joined_snapshot.keys()):
+                if mid in cur_joined_snapshot or mid in emitted_deleted_ids:
+                    continue
+                if not window_full or mid > min_new_id:
+                    msg_guid, chat_guid = prev_joined_snapshot[mid]
+                    if msg_guid:
+                        self.broadcast_socketio(
+                            "message-deleted",
+                            {"guid": msg_guid, "chatGuid": chat_guid, "recoverable": False},
+                        )
+                        emitted += 1
+            with self._wal_state_lock:
+                self._wal_joined_snapshot = cur_joined_snapshot
+
+        return emitted
 
     def _wal_poll_loop(self) -> None:
         while not self._stop_event.is_set():
@@ -3336,6 +3585,27 @@ end run
                             if "item_type" in msg_cols
                             else ""
                         )
+                        retracted_filter_m2 = (
+                            "AND COALESCE(m2.date_retracted, 0) = 0"
+                            if "date_retracted" in msg_cols
+                            else ""
+                        )
+                        retracted_filter_m3 = (
+                            "AND COALESCE(m3.date_retracted, 0) = 0"
+                            if "date_retracted" in msg_cols
+                            else ""
+                        )
+                        has_recoverable = _sqlite_table_exists(conn, "chat_recoverable_message_join")
+                        recoverable_filter_m2 = (
+                            "AND NOT EXISTS (SELECT 1 FROM chat_recoverable_message_join crmj2 WHERE crmj2.message_id = m2.ROWID)"
+                            if has_recoverable
+                            else ""
+                        )
+                        recoverable_filter_m3 = (
+                            "AND NOT EXISTS (SELECT 1 FROM chat_recoverable_message_join crmj3 WHERE crmj3.message_id = m3.ROWID)"
+                            if has_recoverable
+                            else ""
+                        )
                         del_guids = sorted({g for g in deleted_msgs_snap if g})
                         del_filter_m2 = ""
                         del_filter_m3 = ""
@@ -3383,10 +3653,10 @@ end run
                                         SELECT cmj3.chat_id, MAX(COALESCE(cmj3.message_date, m3.date, 0)) AS max_dt
                                         FROM chat_message_join cmj3
                                         JOIN message m3 ON m3.ROWID = cmj3.message_id
-                                        WHERE cmj3.chat_id IN ({placeholders}) {assoc_filter_m3} {item_filter_m3} {del_filter_m3}
+                                        WHERE cmj3.chat_id IN ({placeholders}) {assoc_filter_m3} {item_filter_m3} {retracted_filter_m3} {recoverable_filter_m3} {del_filter_m3}
                                         GROUP BY cmj3.chat_id
                                     ) latest ON latest.chat_id = cmj2.chat_id AND latest.max_dt = COALESCE(cmj2.message_date, m2.date, 0)
-                                    WHERE 1=1 {assoc_filter_m2} {item_filter_m2} {del_filter_m2}
+                                    WHERE 1=1 {assoc_filter_m2} {item_filter_m2} {retracted_filter_m2} {recoverable_filter_m2} {del_filter_m2}
                                     GROUP BY cmj2.chat_id
                                 ) pick
                                 JOIN message m ON m.ROWID = pick.max_mid
@@ -3560,12 +3830,25 @@ end run
             conn.close()
 
     def _serialize_messages_from_rows(
-        self, conn: sqlite3.Connection, rows: List[sqlite3.Row]
+        self,
+        conn: sqlite3.Connection,
+        rows: List[sqlite3.Row],
+        allow_unjoined: bool = False,
     ) -> List[Dict[str, Any]]:
         if not rows:
             return []
         msg_ids = [int(r["ROWID"]) for r in rows]
         placeholders = ",".join("?" for _ in msg_ids)
+        recoverable_ids: set[int] = set()
+        if _sqlite_table_exists(conn, "chat_recoverable_message_join"):
+            try:
+                rec_rows = conn.execute(
+                    f"SELECT message_id FROM chat_recoverable_message_join WHERE message_id IN ({placeholders})",
+                    msg_ids,
+                ).fetchall()
+                recoverable_ids = {int(rr[0]) for rr in rec_rows if rr[0] is not None}
+            except sqlite3.Error:
+                recoverable_ids = set()
 
         chats_by_msg: Dict[int, List[Dict[str, Any]]] = {}
         chat_cols = self._chat_table_cols(conn)
@@ -3679,7 +3962,7 @@ end run
             row_keys = set(r.keys())
             cache_room = (r["cache_roomnames"] if "cache_roomnames" in row_keys else "") or ""
             msg_chats = list(chats_by_msg.get(mid, []))
-            if not msg_chats and cache_room:
+            if not msg_chats and cache_room and allow_unjoined and mid not in recoverable_ids:
                 try:
                     cr_fb = conn.execute(
                         "SELECT ROWID AS chat_rowid, guid, chat_identifier, display_name, style, is_archived, last_read_message_timestamp FROM chat WHERE chat_identifier = ? OR room_name = ? LIMIT 1",
@@ -3798,7 +4081,12 @@ end run
                     existing_custom_keys.add(cr_key)
         return out
 
-    def query_messages(self, body: Dict[str, Any]) -> List[Dict[str, Any]]:
+    def query_messages(
+        self, body: Dict[str, Any], allow_unjoined: bool = False
+    ) -> List[Dict[str, Any]]:
+        eff_allow_unjoined = bool(
+            allow_unjoined or getattr(self._query_local, "allow_unjoined", False)
+        )
         allowed_cols = {
             "message.is_read": "message.is_read",
             "message.is_from_me": "message.is_from_me",
@@ -3908,11 +4196,20 @@ end run
                             clauses.append(f"{allowed_cols[m.group(1)]} {m.group(2)} ?")
                             params.append(args[m.group(3)])
 
+            if _sqlite_table_exists(conn, "chat_recoverable_message_join"):
+                clauses.append(
+                    "NOT EXISTS (SELECT 1 FROM chat_recoverable_message_join crmj WHERE crmj.message_id = message.ROWID)"
+                )
+
             join_sql = ""
             if join_chat:
                 join_sql = (
                     "JOIN chat_message_join cmj_filter ON cmj_filter.message_id = message.ROWID "
                     "JOIN chat ON chat.ROWID = cmj_filter.chat_id"
+                )
+            elif not eff_allow_unjoined:
+                clauses.append(
+                    "EXISTS (SELECT 1 FROM chat_message_join cmj_act WHERE cmj_act.message_id = message.ROWID)"
                 )
 
             where_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""
@@ -3991,7 +4288,7 @@ end run
             """
             params.extend([limit, offset])
             rows = conn.execute(sql, params).fetchall()
-            return self._serialize_messages_from_rows(conn, rows)
+            return self._serialize_messages_from_rows(conn, rows, allow_unjoined=eff_allow_unjoined)
         finally:
             conn.close()
 
@@ -5022,12 +5319,13 @@ end run
                 break
             try:
                 if clean_helper_guid:
-                    recent = self.query_messages(
-                        {
-                            "limit": 5,
-                            "where": [{"statement": "message.guid = :g", "args": {"g": clean_helper_guid}}],
-                        }
-                    )
+                    with self._with_allow_unjoined():
+                        recent = self.query_messages(
+                            {
+                                "limit": 5,
+                                "where": [{"statement": "message.guid = :g", "args": {"g": clean_helper_guid}}],
+                            }
+                        )
                     for m in recent:
                         if not m.get("isFromMe"):
                             continue
@@ -5075,7 +5373,8 @@ end run
                             "orderBy": "rowid",
                             "where": [{"statement": "message.ROWID > :min_rid", "args": {"min_rid": page_cursor}}],
                         }
-                        recent = self.query_messages(q_body)
+                        with self._with_allow_unjoined():
+                            recent = self.query_messages(q_body)
                         ordered = sorted(recent, key=lambda item: int(item.get("originalROWID") or 0))
                         max_seen_in_page = page_cursor
                         for m in ordered:
@@ -5371,9 +5670,10 @@ end run
                     while time.time() < settle_deadline:
                         time.sleep(0.07)
                         try:
-                            refreshed = self.query_messages(
-                                {"limit": 1, "where": [{"statement": "message.ROWID = :rid", "args": {"rid": rid}}]}
-                            )
+                            with self._with_allow_unjoined():
+                                refreshed = self.query_messages(
+                                    {"limit": 1, "where": [{"statement": "message.ROWID = :rid", "args": {"rid": rid}}]}
+                                )
                         except Exception as exc:
                             self.logger.warning("[send_text] settle refresh skipped rowid=%d: %s", rid, exc)
                             break
@@ -6448,7 +6748,13 @@ end run
             {"chatGuid": chat_guid, "messageGuid": msg_guid, "partIndex": part_index},
         )
         now_ms = int(time.time() * 1000)
-        return status, ({"guid": msg_guid, "text": "", "dateRetracted": now_ms} if status == 200 else {}), err
+        if status == 200:
+            self.broadcast_socketio(
+                "message-deleted",
+                {"guid": msg_guid, "chatGuid": chat_guid, "dateRetracted": now_ms},
+            )
+            return status, {"guid": msg_guid, "text": "", "dateRetracted": now_ms}, err
+        return status, {}, err
 
     def mark_chat_read(self, chat_guid: str, read: bool = True) -> Dict[str, Any]:
         guids_to_mark = [chat_guid]
@@ -6566,10 +6872,24 @@ end run
                     m_ids = [int(r[0]) for r in m_rows]
                     if m_ids:
                         m_ph = ",".join("?" for _ in m_ids)
+                        if not cg:
+                            cg_row = conn.execute(
+                                f"SELECT c.guid FROM chat_message_join cmj JOIN chat c ON c.ROWID = cmj.chat_id WHERE cmj.message_id IN ({m_ph}) LIMIT 1",
+                                m_ids,
+                            ).fetchone()
+                            if cg_row and cg_row[0]:
+                                cg = str(cg_row[0])
                         conn.execute(f"DELETE FROM chat_message_join WHERE message_id IN ({m_ph})", m_ids)
                         cur = conn.execute(f"DELETE FROM message WHERE ROWID IN ({m_ph})", m_ids)
                         db_deleted = cur.rowcount if cur.rowcount is not None else len(m_ids)
                         conn.commit()
+                        with self._wal_state_lock:
+                            if self._wal_joined_snapshot is not None:
+                                for mid_del in m_ids:
+                                    self._wal_joined_snapshot.pop(mid_del, None)
+                            if self._wal_recoverable_map is not None:
+                                for mid_del in m_ids:
+                                    self._wal_recoverable_map.pop(mid_del, None)
                 finally:
                     conn.close()
             except Exception as exc:
@@ -6579,6 +6899,7 @@ end run
             self._send_helper_payload("delete-message", {"chatGuid": cg, "messageGuid": norm_mg})
 
         self.logger.info("[delete_message] chat=%s message=%s db_deleted=%d", cg, norm_mg, db_deleted)
+        self.broadcast_socketio("message-deleted", {"guid": norm_mg, "chatGuid": cg, "recoverable": False})
         return {"deleted": True, "chatGuid": cg, "messageGuid": norm_mg, "dbDeleted": db_deleted}
 
     def get_chat_state(self) -> Dict[str, Any]:
@@ -6905,11 +7226,27 @@ end run
                         else:
                             chat_clause = " AND EXISTS (SELECT 1 FROM chat_message_join cmj JOIN chat c ON c.ROWID = cmj.chat_id WHERE cmj.message_id = message.ROWID AND c.guid = ?)"
                             params.append(cg)
+                    else:
+                        chat_clause = " AND EXISTS (SELECT 1 FROM chat_message_join cmj WHERE cmj.message_id = message.ROWID)"
+                    recoverable_clause = (
+                        " AND NOT EXISTS (SELECT 1 FROM chat_recoverable_message_join crmj WHERE crmj.message_id = message.ROWID)"
+                        if _sqlite_table_exists(conn, "chat_recoverable_message_join")
+                        else ""
+                    )
+                    msg_cols = _sqlite_columns(conn, "message")
+                    retracted_clause = (
+                        " AND COALESCE(message.date_retracted, 0) = 0"
+                        if "date_retracted" in msg_cols
+                        else ""
+                    )
+                    subject_expr = "message.subject" if "subject" in msg_cols else "'' AS subject"
+                    cache_room_expr = "message.cache_roomnames" if "cache_roomnames" in msg_cols else "'' AS cache_roomnames"
                     params.append(lim)
                     rows = conn.execute(
                         f"""
                         SELECT
                             message.ROWID, message.guid, message.text, message.attributedBody,
+                            {subject_expr}, {cache_room_expr},
                             message.handle_id, message.other_handle, message.date,
                             message.date_read, message.date_delivered, message.date_edited,
                             message.date_retracted, message.is_from_me, message.is_read,
@@ -6924,7 +7261,7 @@ end run
                             h.id AS handle_address, h.service AS handle_service, h.country AS handle_country
                         FROM message
                         LEFT JOIN handle h ON h.ROWID = message.handle_id
-                        WHERE message.text LIKE ? {chat_clause}
+                        WHERE message.text LIKE ? {chat_clause}{recoverable_clause}{retracted_clause}
                         ORDER BY message.date DESC, message.ROWID DESC
                         LIMIT ?
                         """,
@@ -18456,6 +18793,188 @@ const collectText = (el) => [el.textContent || '', ...(el.children || []).map(co
             frag_cli.stop()
             ft.join(timeout=3.0)
             frag_sock.close()
+
+
+    # Deleted-message & Undo Send sync self-tests (synthetic IDs only, zero PII)
+    with tempfile.TemporaryDirectory(prefix="bp_del_sync_") as del_dir:
+        del_db = os.path.join(del_dir, "chat.db")
+        dconn = sqlite3.connect(del_db)
+        dconn.executescript(
+            """
+            CREATE TABLE chat (ROWID INTEGER PRIMARY KEY, guid TEXT, chat_identifier TEXT, style INTEGER, display_name TEXT, group_id TEXT, original_group_id TEXT, service_name TEXT, is_archived INTEGER, last_read_message_timestamp INTEGER, room_name TEXT, properties BLOB);
+            CREATE TABLE handle (ROWID INTEGER PRIMARY KEY, id TEXT, service TEXT, country TEXT);
+            CREATE TABLE chat_handle_join (chat_id INTEGER, handle_id INTEGER);
+            CREATE TABLE message (ROWID INTEGER PRIMARY KEY, guid TEXT, text TEXT, attributedBody BLOB, subject TEXT, handle_id INTEGER, error INTEGER, date INTEGER, date_read INTEGER, date_delivered INTEGER, is_from_me INTEGER, is_read INTEGER, is_delivered INTEGER, is_sent INTEGER, item_type INTEGER, service TEXT, date_edited INTEGER, date_retracted INTEGER, expressive_send_style_id TEXT, associated_message_guid TEXT, associated_message_type INTEGER, associated_message_emoji TEXT, reply_to_guid TEXT, thread_originator_guid TEXT, thread_originator_part TEXT, was_delivered_quietly INTEGER, did_notify_recipient INTEGER, has_dd_results INTEGER, is_audio_message INTEGER, is_archive INTEGER, other_handle INTEGER, group_title TEXT, group_action_type INTEGER, cache_roomnames TEXT, cache_has_attachments INTEGER);
+            CREATE TABLE chat_message_join (chat_id INTEGER, message_id INTEGER, message_date INTEGER);
+            CREATE TABLE chat_recoverable_message_join (chat_id INTEGER, message_id INTEGER, delete_date INTEGER);
+            CREATE TABLE attachment (ROWID INTEGER PRIMARY KEY, guid TEXT, original_guid TEXT, created_date INTEGER, uti TEXT, mime_type TEXT, transfer_name TEXT, total_bytes INTEGER, transfer_state INTEGER, is_outgoing INTEGER, hide_attachment INTEGER, is_sticker INTEGER, filename TEXT);
+            CREATE TABLE message_attachment_join (message_id INTEGER, attachment_id INTEGER);
+
+            INSERT INTO handle VALUES (1, '+15555550191', 'iMessage', 'us');
+            INSERT INTO chat VALUES (1, 'iMessage;-;+15555550191', '+15555550191', 45, '', '', '', 'iMessage', 0, 0, '', NULL);
+            INSERT INTO chat VALUES (2, 'iMessage;+;chat_grp_del_1', 'chat_grp_del_1', 43, 'Test Group', '', '', 'iMessage', 0, 0, 'chat_grp_del_1', NULL);
+            INSERT INTO chat_handle_join VALUES (1, 1);
+
+            -- 1: active DM message
+            INSERT INTO message VALUES (1, 'del-active-1', 'hello active secretword', NULL, '', 1, 0, 700000010000000000, 0, 0, 0, 1, 1, 1, 0, 'iMessage', 0, 0, '', '', 0, '', '', '', '', 0, 0, 0, 0, 0, 0, '', 0, '', 0);
+            INSERT INTO chat_message_join VALUES (1, 1, 700000010000000000);
+
+            -- 2: DM message in Recently Deleted (removed from chat_message_join, present in chat_recoverable_message_join)
+            INSERT INTO message VALUES (2, 'del-rec-dm-2', 'deleted dm secretword', NULL, '', 1, 0, 700000020000000000, 0, 0, 0, 1, 1, 1, 0, 'iMessage', 0, 0, '', '', 0, '', '', '', '', 0, 0, 0, 0, 0, 0, '', 0, '', 0);
+            INSERT INTO chat_recoverable_message_join VALUES (1, 2, 700000025000000000);
+
+            -- 3: Group message in Recently Deleted with cache_roomnames set
+            INSERT INTO message VALUES (3, 'del-rec-grp-3', 'deleted group secretword', NULL, '', 1, 0, 700000030000000000, 0, 0, 0, 1, 1, 1, 0, 'iMessage', 0, 0, '', '', 0, '', '', '', '', 0, 0, 0, 0, 0, 0, 'Test Group', 0, 'chat_grp_del_1', 0);
+            INSERT INTO chat_recoverable_message_join VALUES (2, 3, 700000035000000000);
+
+            -- 4: Unjoined message (not in chat_message_join, not in chat_recoverable_message_join), e.g. orphaned or transient late-join
+            INSERT INTO message VALUES (4, 'del-unjoined-4', 'unjoined transient secretword', NULL, '', 1, 0, 700000040000000000, 0, 0, 1, 1, 0, 1, 0, 'iMessage', 0, 0, '', '', 0, '', '', '', '', 0, 0, 0, 0, 0, 0, 'Test Group', 0, 'chat_grp_del_1', 0);
+
+            -- 5: Retracted message (date_retracted > 0) in DM (newer than ROWID 1)
+            INSERT INTO message VALUES (5, 'del-retracted-5', 'unsent secretword', NULL, '', 0, 0, 700000050000000000, 0, 0, 1, 1, 1, 1, 0, 'iMessage', 0, 700000055000000000, '', '', 0, '', '', '', '', 0, 0, 0, 0, 0, 0, '', 0, '', 0);
+            INSERT INTO chat_message_join VALUES (1, 5, 700000050000000000);
+            """
+        )
+        dconn.commit()
+        dconn.close()
+
+        del_eng = BluePillEngine(db_path=del_db, password="del-pw", enable_background_daemons=False)
+        del_bcast: List[Tuple[str, Any]] = []
+        del_eng.broadcast_socketio = lambda ev, pl: del_bcast.append((ev, pl))
+
+        # Test 1: Recently Deleted & unjoined rows excluded from global query_messages, group cache_roomnames, and search_messages
+        global_msgs = del_eng.query_messages({"limit": 50})
+        global_guids = {m["guid"] for m in global_msgs}
+        assert "del-active-1" in global_guids, global_guids
+        assert "del-rec-dm-2" not in global_guids, f"Recently Deleted DM leaked: {global_guids}"
+        assert "del-rec-grp-3" not in global_guids, f"Recently Deleted group leaked: {global_guids}"
+        assert "del-unjoined-4" not in global_guids, f"Unjoined row leaked to external query_messages: {global_guids}"
+
+        # Direct _serialize_messages_from_rows check for group cache_roomnames
+        dconn_ro = del_eng._open_chat_db()
+        try:
+            unjoined_allowed = del_eng.query_messages({"limit": 50}, allow_unjoined=True)
+            ua_guids = {m["guid"] for m in unjoined_allowed}
+            assert "del-unjoined-4" in ua_guids, f"allow_unjoined=True dropped transient row: {ua_guids}"
+            assert "del-rec-dm-2" not in ua_guids and "del-rec-grp-3" not in ua_guids, (
+                f"allow_unjoined=True must still exclude chat_recoverable_message_join: {ua_guids}"
+            )
+            # Even if serialized directly with allow_unjoined=True, recoverable group row must NOT synthesize chats
+            raw_rec_row = dconn_ro.execute(
+                "SELECT m.*, '' AS handle_address, '' AS handle_service, '' AS handle_country FROM message m WHERE m.ROWID = 3"
+            ).fetchall()
+            ser_rec = del_eng._serialize_messages_from_rows(dconn_ro, raw_rec_row, allow_unjoined=True)
+            assert ser_rec and not ser_rec[0]["chats"], f"Synthesized chats for recoverable group row: {ser_rec}"
+        finally:
+            dconn_ro.close()
+
+        search_hits = del_eng.search_messages("secretword", limit=50)
+        search_guids = {m["guid"] for m in search_hits}
+        assert search_guids == {"del-active-1"}, f"search_messages leaked deleted/retracted/unjoined: {search_guids}"
+
+        # Test 2: query_chats skips date_retracted > 0 for lastMessage (falls back to ROWID 1)
+        chats_res = del_eng.query_chats(limit=10, with_participants=False)
+        dm_chat = next((c for c in chats_res if c["guid"] == "iMessage;-;+15555550191"), None)
+        assert dm_chat is not None and isinstance(dm_chat.get("lastMessage"), dict), chats_res
+        assert dm_chat["lastMessage"]["guid"] == "del-active-1", (
+            f"query_chats leaked retracted message as lastMessage: {dm_chat['lastMessage']}"
+        )
+
+        # Test 3: _poll_wal_once detects (a) recoverable insert + Recover, (b) date_retracted update, (c) hard chat_message_join delete
+        del_bcast.clear()
+        assert del_eng._poll_wal_once() == 0
+
+        # 3a: Move active message 1 into chat_recoverable_message_join (delete on iPhone)
+        dconn2 = sqlite3.connect(del_db)
+        dconn2.execute("DELETE FROM chat_message_join WHERE message_id = 1;")
+        dconn2.execute("INSERT INTO chat_recoverable_message_join VALUES (1, 1, 700000060000000000);")
+        dconn2.commit()
+        dconn2.close()
+        em_rec = del_eng._poll_wal_once()
+        assert em_rec >= 1, f"Expected recoverable delete event, got {em_rec}"
+        rec_del_evts = [pl for ev, pl in del_bcast if ev == "message-deleted" and pl.get("guid") == "del-active-1"]
+        assert len(rec_del_evts) == 1 and rec_del_evts[0].get("recoverable") is True and rec_del_evts[0].get("chatGuid") == "iMessage;-;+15555550191", del_bcast
+
+        # 3a-recover: Recover message 1 back to chat_message_join
+        del_bcast.clear()
+        dconn3 = sqlite3.connect(del_db)
+        dconn3.execute("DELETE FROM chat_recoverable_message_join WHERE message_id = 1;")
+        dconn3.execute("INSERT INTO chat_message_join VALUES (1, 1, 700000010000000000);")
+        dconn3.commit()
+        dconn3.close()
+        em_rcv = del_eng._poll_wal_once()
+        assert em_rcv >= 1, f"Expected recover new-message event, got {em_rcv}"
+        assert any(ev == "new-message" and pl.get("guid") == "del-active-1" for ev, pl in del_bcast), del_bcast
+
+        # 3b: Retract message 1 (Undo Send) -> emits updated-message + message-deleted
+        del_bcast.clear()
+        dconn4 = sqlite3.connect(del_db)
+        dconn4.execute("UPDATE message SET date_retracted = 700000070000000000 WHERE ROWID = 1;")
+        dconn4.commit()
+        dconn4.close()
+        em_ret = del_eng._poll_wal_once()
+        assert em_ret >= 1, f"Expected retraction events, got {em_ret}"
+        assert any(ev == "updated-message" and pl.get("guid") == "del-active-1" for ev, pl in del_bcast), del_bcast
+        assert any(ev == "message-deleted" and pl.get("guid") == "del-active-1" for ev, pl in del_bcast), del_bcast
+
+        # 3c: Hard delete message 1 from chat_message_join & message -> emits message-deleted
+        del_bcast.clear()
+        dconn5 = sqlite3.connect(del_db)
+        dconn5.execute("DELETE FROM chat_message_join WHERE message_id = 1;")
+        dconn5.execute("DELETE FROM message WHERE ROWID = 1;")
+        dconn5.commit()
+        dconn5.close()
+        em_hard = del_eng._poll_wal_once()
+        assert em_hard >= 1, f"Expected hard-delete event, got {em_hard}"
+        hard_evts = [pl for ev, pl in del_bcast if ev == "message-deleted" and pl.get("guid") == "del-active-1"]
+        assert len(hard_evts) == 1 and hard_evts[0].get("recoverable") is False, del_bcast
+
+        # Test 4: delete_message and unsend_message emit message-deleted
+        del_bcast.clear()
+        dconn6 = sqlite3.connect(del_db)
+        dconn6.execute(
+            "INSERT INTO message VALUES (6, 'del-api-6', 'api delete target', NULL, '', 0, 0, 700000080000000000, 0, 0, 1, 1, 1, 1, 0, 'iMessage', 0, 0, '', '', 0, '', '', '', '', 0, 0, 0, 0, 0, 0, '', 0, '', 0);"
+        )
+        dconn6.execute("INSERT INTO chat_message_join VALUES (1, 6, 700000080000000000);")
+        dconn6.execute(
+            "INSERT INTO message VALUES (7, 'unsend-api-7', 'api unsend target', NULL, '', 0, 0, 700000090000000000, 0, 0, 1, 1, 1, 1, 0, 'iMessage', 0, 0, '', '', 0, '', '', '', '', 0, 0, 0, 0, 0, 0, '', 0, '', 0);"
+        )
+        dconn6.execute("INSERT INTO chat_message_join VALUES (1, 7, 700000090000000000);")
+        dconn6.commit()
+        dconn6.close()
+        del_eng._poll_wal_once()
+        del_bcast.clear()
+        del_res = del_eng.delete_message("iMessage;-;+15555550191", "del-api-6")
+        assert del_res.get("deleted") is True
+        assert any(
+            ev == "message-deleted" and pl.get("guid") == "del-api-6" and pl.get("chatGuid") == "iMessage;-;+15555550191"
+            for ev, pl in del_bcast
+        ), del_bcast
+        del_bcast.clear()
+        del_eng._send_helper_payload_with_tx = lambda act, data, wait_timeout=0.8: (True, "tx-unsend")
+        st_u, _, err_u = del_eng.unsend_message("unsend-api-7", {"chatGuid": "iMessage;-;+15555550191"})
+        assert st_u == 200, f"Expected 200 on unsend_message, got {st_u} {err_u}"
+        assert any(
+            ev == "message-deleted" and pl.get("guid") == "unsend-api-7" and pl.get("chatGuid") == "iMessage;-;+15555550191"
+            for ev, pl in del_bcast
+        ), del_bcast
+
+        # Test 5 (sliding top-500 window safety): inserting >500 new rows must NOT emit false deletions for rows sliding out of window
+        dconn7 = sqlite3.connect(del_db)
+        for rid in range(10, 520):
+            ts_ns = 700000100000000000 + rid * 1000000
+            dconn7.execute(
+                "INSERT INTO message VALUES (?, ?, ?, NULL, '', 0, 0, ?, 0, 0, 0, 1, 1, 1, 0, 'iMessage', 0, 0, '', '', 0, '', '', '', '', 0, 0, 0, 0, 0, 0, '', 0, '', 0);",
+                (rid, f"slide-{rid}", f"slide {rid}", ts_ns),
+            )
+            dconn7.execute("INSERT INTO chat_message_join VALUES (1, ?, ?);", (rid, ts_ns))
+        dconn7.commit()
+        dconn7.close()
+        del_eng._last_max_rowid = 519
+        del_bcast.clear()
+        del_eng._poll_wal_once()
+        false_dels = [pl for ev, pl in del_bcast if ev == "message-deleted"]
+        assert not false_dels, f"Sliding top-500 window emitted false deletions: {false_dels}"
 
     info = engine.get_server_info()
     print(

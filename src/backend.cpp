@@ -12,6 +12,7 @@
 #include <QGuiApplication>
 #include <QDesktopServices>
 #include <QDir>
+#include <QElapsedTimer>
 #include <QEventLoop>
 #include <QFile>
 #include <QFileInfo>
@@ -24,6 +25,7 @@
 #include <QScopeGuard>
 #include <QTemporaryDir>
 #include <QTemporaryFile>
+#include <QThread>
 #include <QWindow>
 #ifdef BLUEPILL_HAS_DBUS
 #include <QDBusConnection>
@@ -2829,6 +2831,7 @@ void Backend::signOutCloud() {
         m_clientUpdateAvailable = false;
         m_serverUpdateAvailable = false;
         m_updateStatusText.clear();
+        m_clientUpdateManualCommand.clear();
         m_initialCloudUpdateChecked = false;
         m_connected = false;
         m_loading = false;
@@ -3133,6 +3136,7 @@ void Backend::checkForCloudUpdates(bool manual) {
     }
 
     m_updateChecking = true;
+    m_clientUpdateManualCommand.clear();
     m_updateStatusText = QStringLiteral("Checking BluePill Cloud for stable updates...");
     emit updateStateChanged();
 
@@ -3278,6 +3282,224 @@ static QString findLinuxTerminalExecutable() {
     return QString();
 }
 
+bool Backend::parseNoNewPrivsStatus(const QByteArray &statusContent) {
+    const QList<QByteArray> lines = statusContent.split('\n');
+    for (const QByteArray &rawLine : lines) {
+        const QByteArray trimmed = rawLine.trimmed();
+        if (!trimmed.startsWith("NoNewPrivs:")) {
+            continue;
+        }
+        const QByteArray val = trimmed.mid(sizeof("NoNewPrivs:") - 1).trimmed();
+        bool ok = false;
+        const int parsed = val.toInt(&ok);
+        return ok && parsed != 0;
+    }
+    return false;
+}
+
+bool Backend::hasNoNewPrivs() {
+#ifdef Q_OS_LINUX
+    QFile statusFile(QStringLiteral("/proc/self/status"));
+    if (statusFile.open(QIODevice::ReadOnly | QIODevice::Text)) {
+        return parseNoNewPrivsStatus(statusFile.readAll());
+    }
+#endif
+    return false;
+}
+
+bool Backend::effectiveNoNewPrivs() const {
+    return m_noNewPrivsOverrideForTest.has_value() ? *m_noNewPrivsOverrideForTest : hasNoNewPrivs();
+}
+
+bool Backend::hasSystemdUserBusEnv(const QString &xdgRuntimeDir, const QString &dbusSessionBusAddress) {
+    const QString xdg = xdgRuntimeDir.trimmed();
+    if (!xdg.isEmpty() &&
+        (QFileInfo::exists(xdg + QStringLiteral("/systemd/private")) ||
+         QFileInfo::exists(xdg + QStringLiteral("/bus")))) {
+        return true;
+    }
+    const QString dbus = dbusSessionBusAddress.trimmed();
+    if (!dbus.isEmpty() && dbus != QStringLiteral("unix:path=/nonexistent")) {
+        if (dbus.startsWith(QStringLiteral("unix:path="))) {
+            QString sockPath = dbus.mid(sizeof("unix:path=") - 1);
+            const int commaIdx = sockPath.indexOf(QLatin1Char(','));
+            if (commaIdx >= 0) {
+                sockPath = sockPath.left(commaIdx);
+            }
+            return !sockPath.isEmpty() && QFileInfo::exists(sockPath);
+        }
+        return true;
+    }
+    return false;
+}
+
+QStringList Backend::linuxTerminalCommandArgs(const QString &termPath, const QString &script) {
+    const QString termName = QFileInfo(termPath).fileName();
+    if (termName == QStringLiteral("xdg-terminal-exec") ||
+        termName == QStringLiteral("kitty") ||
+        termName == QStringLiteral("foot") ||
+        termName == QStringLiteral("gnome-terminal")) {
+        return {QStringLiteral("--"), QStringLiteral("sh"), QStringLiteral("-c"), script};
+    }
+    return {QStringLiteral("-e"), QStringLiteral("sh"), QStringLiteral("-c"), script};
+}
+
+LinuxTerminalLaunchPlan Backend::buildLinuxTerminalLaunchPlan(const LinuxTerminalLaunchEnv &env,
+                                                              const QString &script) {
+    LinuxTerminalLaunchPlan plan;
+    const QString termPath = env.terminalPath.trimmed();
+    if (termPath.isEmpty()) {
+        plan.launcherKind = QStringLiteral("no-terminal");
+        return plan;
+    }
+
+    const QStringList termArgs = linuxTerminalCommandArgs(termPath, script);
+    if (!env.noNewPrivs) {
+        plan.canLaunch = true;
+        plan.usesWrapper = false;
+        plan.launcherKind = QStringLiteral("direct");
+        plan.program = termPath;
+        plan.args = termArgs;
+        return plan;
+    }
+
+    if (!env.systemdRunPath.trimmed().isEmpty() && env.systemdUserCanEscape) {
+        plan.canLaunch = true;
+        plan.usesWrapper = true;
+        plan.launcherKind = QStringLiteral("systemd-run");
+        plan.program = env.systemdRunPath.trimmed();
+        plan.args = {QStringLiteral("--user"), QStringLiteral("--quiet"), QStringLiteral("--collect"), QStringLiteral("--"), termPath};
+        plan.args.append(termArgs);
+        return plan;
+    }
+
+    if (!env.uwsmPath.trimmed().isEmpty() && env.uwsmCanEscape) {
+        plan.canLaunch = true;
+        plan.usesWrapper = true;
+        plan.launcherKind = QStringLiteral("uwsm");
+        plan.program = env.uwsmPath.trimmed();
+        plan.args = {QStringLiteral("app"), QStringLiteral("--"), termPath};
+        plan.args.append(termArgs);
+        return plan;
+    }
+
+    if (!env.hyprctlPath.trimmed().isEmpty() && env.hyprctlCanEscape) {
+        QStringList quotedParts;
+        quotedParts.reserve(1 + termArgs.size());
+        quotedParts.append(shellSingleQuote(termPath));
+        for (const QString &arg : termArgs) {
+            quotedParts.append(shellSingleQuote(arg));
+        }
+        plan.canLaunch = true;
+        plan.usesWrapper = true;
+        plan.launcherKind = QStringLiteral("hyprctl");
+        plan.program = env.hyprctlPath.trimmed();
+        plan.args = {QStringLiteral("dispatch"), QStringLiteral("exec"), QStringLiteral("--"),
+                     quotedParts.join(QLatin1Char(' '))};
+        return plan;
+    }
+
+    plan.launcherKind = QStringLiteral("blocked-nonewprivs");
+    return plan;
+}
+
+#ifdef Q_OS_LINUX
+static bool probeWrapperNoNewPrivsZero(const QString &program,
+                                       const QStringList &prefixArgs,
+                                       bool singleShellArg,
+                                       int timeoutMs = 1500) {
+    QTemporaryDir probeDir(QDir::tempPath() + QStringLiteral("/bluepill-nnp-probe-XXXXXX"));
+    if (!probeDir.isValid()) {
+        return false;
+    }
+#ifndef Q_OS_WIN
+    ::chmod(QFile::encodeName(probeDir.path()).constData(), 0700);
+#endif
+    const QString probeFile = probeDir.filePath(QStringLiteral("nnp"));
+    const QString script = QStringLiteral(
+        "while read -r k v; do "
+        "if [ \"$k\" = 'NoNewPrivs:' ]; then printf '%s' \"$v\" > %1; break; fi; "
+        "done < /proc/self/status")
+        .arg(shellSingleQuote(probeFile));
+
+    QStringList args = prefixArgs;
+    if (singleShellArg) {
+        args << (QStringLiteral("/bin/sh -c ") + shellSingleQuote(script));
+    } else {
+        args << QStringLiteral("/bin/sh") << QStringLiteral("-c") << script;
+    }
+
+    QProcess proc;
+    proc.start(program, args);
+    if (!proc.waitForFinished(timeoutMs)) {
+        proc.kill();
+        proc.waitForFinished(300);
+        return false;
+    }
+    if (proc.exitStatus() != QProcess::NormalExit || proc.exitCode() != 0) {
+        return false;
+    }
+
+    QElapsedTimer timer;
+    timer.start();
+    while (timer.elapsed() < 500) {
+        QFile f(probeFile);
+        if (f.exists() && f.open(QIODevice::ReadOnly | QIODevice::Text)) {
+            const QByteArray val = f.readAll().trimmed();
+            if (!val.isEmpty()) {
+                return val == "0";
+            }
+        }
+        QThread::msleep(25);
+    }
+    return false;
+}
+#endif
+
+LinuxTerminalLaunchEnv Backend::currentLinuxTerminalLaunchEnv() const {
+    if (m_linuxTerminalLaunchEnvOverrideForTest.has_value()) {
+        return *m_linuxTerminalLaunchEnvOverrideForTest;
+    }
+    LinuxTerminalLaunchEnv env;
+    env.noNewPrivs = effectiveNoNewPrivs();
+    env.terminalPath = findLinuxTerminalExecutable();
+#ifdef Q_OS_LINUX
+    if (env.noNewPrivs && !env.terminalPath.isEmpty()) {
+        const QString xdgRuntime = qEnvironmentVariable("XDG_RUNTIME_DIR");
+        const QString dbusAddr = qEnvironmentVariable("DBUS_SESSION_BUS_ADDRESS");
+        env.systemdRunPath = QStandardPaths::findExecutable(QStringLiteral("systemd-run"));
+        if (!env.systemdRunPath.isEmpty() && hasSystemdUserBusEnv(xdgRuntime, dbusAddr)) {
+            env.systemdUserCanEscape = probeWrapperNoNewPrivsZero(
+                env.systemdRunPath,
+                {QStringLiteral("--user"), QStringLiteral("--wait"), QStringLiteral("--quiet"),
+                 QStringLiteral("--collect"), QStringLiteral("--")},
+                false);
+        }
+        if (!env.systemdUserCanEscape) {
+            env.uwsmPath = QStandardPaths::findExecutable(QStringLiteral("uwsm"));
+            if (!env.uwsmPath.isEmpty() && hasSystemdUserBusEnv(xdgRuntime, dbusAddr)) {
+                env.uwsmCanEscape = probeWrapperNoNewPrivsZero(
+                    env.uwsmPath,
+                    {QStringLiteral("app"), QStringLiteral("--")},
+                    false);
+            }
+        }
+        if (!env.systemdUserCanEscape && !env.uwsmCanEscape) {
+            env.hyprctlPath = QStandardPaths::findExecutable(QStringLiteral("hyprctl"));
+            const QString hyprSig = qEnvironmentVariable("HYPRLAND_INSTANCE_SIGNATURE");
+            if (!env.hyprctlPath.isEmpty() && !hyprSig.isEmpty() && !xdgRuntime.isEmpty() &&
+                QFileInfo::exists(xdgRuntime + QStringLiteral("/hypr/") + hyprSig + QStringLiteral("/.socket.sock"))) {
+                env.hyprctlCanEscape = probeWrapperNoNewPrivsZero(
+                    env.hyprctlPath,
+                    {QStringLiteral("dispatch"), QStringLiteral("exec"), QStringLiteral("--")},
+                    true);
+            }
+        }
+    }
+#endif
+    return env;
+}
+
 QHash<QString, QString> Backend::parseSha256Sums(const QByteArray &content) {
     QHash<QString, QString> sums;
     static const QRegularExpression reLine(
@@ -3351,7 +3573,8 @@ ClientUpdateStrategy Backend::detectClientUpdateStrategy(const ClientUpdateEnv &
                 s.kind = QStringLiteral("arch-pacman");
                 s.methodLabel = QStringLiteral("pacman");
                 s.directSupported = true;
-                s.silentSupported = env.hasPkexec || (hasAur && env.hasTerminal);
+                s.silentSupported = (env.hasPkexec || (hasAur && env.hasTerminal)) &&
+                                    (!env.noNewPrivs || env.hasPrivilegeEscapeEnv);
                 s.assetUrl = env.archUrl.trimmed();
                 return s;
             }
@@ -3359,7 +3582,7 @@ ClientUpdateStrategy Backend::detectClientUpdateStrategy(const ClientUpdateEnv &
                 s.kind = QStringLiteral("arch-aur");
                 s.methodLabel = QStringLiteral("AUR (%1)").arg(aur);
                 s.directSupported = true;
-                s.silentSupported = true;
+                s.silentSupported = !env.noNewPrivs || env.hasPrivilegeEscapeEnv;
                 s.aurHelper = aur;
                 s.aurPackage = (!isArm64 && env.bluepillBinInstalled)
                                    ? QStringLiteral("bluepill-bin")
@@ -3372,7 +3595,7 @@ ClientUpdateStrategy Backend::detectClientUpdateStrategy(const ClientUpdateEnv &
             s.kind = QStringLiteral("deb-apt");
             s.methodLabel = QStringLiteral("apt");
             s.directSupported = true;
-            s.silentSupported = env.hasPkexec;
+            s.silentSupported = env.hasPkexec && (!env.noNewPrivs || env.hasPrivilegeEscapeEnv);
             s.assetUrl = env.debUrl.trimmed();
             return s;
         }
@@ -3381,7 +3604,7 @@ ClientUpdateStrategy Backend::detectClientUpdateStrategy(const ClientUpdateEnv &
             s.kind = QStringLiteral("rpm-dnf");
             s.methodLabel = QStringLiteral("dnf");
             s.directSupported = true;
-            s.silentSupported = env.hasPkexec;
+            s.silentSupported = env.hasPkexec && (!env.noNewPrivs || env.hasPrivilegeEscapeEnv);
             s.assetUrl = env.rpmUrl.trimmed();
             return s;
         }
@@ -3438,6 +3661,19 @@ ClientUpdateEnv Backend::currentClientUpdateEnv() const {
         env.aurHelper = QStringLiteral("paru");
     }
     env.hasTerminal = !findLinuxTerminalExecutable().isEmpty();
+    env.noNewPrivs = effectiveNoNewPrivs();
+    if (env.noNewPrivs) {
+        const QString xdgRuntime = qEnvironmentVariable("XDG_RUNTIME_DIR");
+        const QString dbusAddr = qEnvironmentVariable("DBUS_SESSION_BUS_ADDRESS");
+        const bool hasBus = hasSystemdUserBusEnv(xdgRuntime, dbusAddr);
+        const bool hasSystemd = !QStandardPaths::findExecutable(QStringLiteral("systemd-run")).isEmpty() && hasBus;
+        const bool hasUwsm = !QStandardPaths::findExecutable(QStringLiteral("uwsm")).isEmpty() && hasBus;
+        const QString hyprSig = qEnvironmentVariable("HYPRLAND_INSTANCE_SIGNATURE");
+        const bool hasHyprctl = !QStandardPaths::findExecutable(QStringLiteral("hyprctl")).isEmpty() &&
+                                !hyprSig.isEmpty() && !xdgRuntime.isEmpty() &&
+                                QFileInfo::exists(xdgRuntime + QStringLiteral("/hypr/") + hyprSig + QStringLiteral("/.socket.sock"));
+        env.hasPrivilegeEscapeEnv = hasSystemd || hasUwsm || hasHyprctl;
+    }
     if (env.hasPacman) {
         const QStringList entries = QDir(QStringLiteral("/var/lib/pacman/local"))
                                         .entryList({QStringLiteral("bluepill-bin-*")}, QDir::Dirs | QDir::NoDotAndDotDot);
@@ -3913,29 +4149,56 @@ void Backend::downloadVerifiedClientPackage(
     }
 }
 
+void Backend::copyClientUpdateCommand() {
+    if (m_clientUpdateManualCommand.isEmpty()) {
+        return;
+    }
+    copyToClipboard(m_clientUpdateManualCommand, QStringLiteral("update command"));
+}
+
 void Backend::launchLinuxCommandInTerminal(const QString &shellCmd,
                                            const std::shared_ptr<QTemporaryDir> &tempDir,
                                            const QString &statusDesc) {
-    auto cleanupTempDirs = [tempDir](const std::shared_ptr<QTemporaryDir> &doneDir) {
+    auto cleanupTempDirs = [tempDir](const std::shared_ptr<QTemporaryDir> &doneDir, bool keepPkgTempDir = false) {
         if (doneDir) doneDir->remove();
-        if (tempDir) tempDir->remove();
+        if (tempDir && !keepPkgTempDir) tempDir->remove();
+    };
+    auto failWithManualFallback = [this, shellCmd, tempDir, &cleanupTempDirs](
+                                      const std::shared_ptr<QTemporaryDir> &doneDir,
+                                      const QString &statusText) {
+        if (tempDir) tempDir->setAutoRemove(false);
+        cleanupTempDirs(doneDir, true);
+        m_clientUpdateApplying = false;
+        m_clientUpdateManualCommand = shellCmd;
+        m_updateStatusText = statusText;
+        emit updateStateChanged();
     };
 
-    const QString termPath = findLinuxTerminalExecutable();
-    if (termPath.isEmpty()) {
-        cleanupTempDirs(nullptr);
-        m_clientUpdateApplying = false;
-        m_updateStatusText = QStringLiteral("No supported terminal found to run update.");
-        emit updateStateChanged();
+    const LinuxTerminalLaunchEnv launchEnv = currentLinuxTerminalLaunchEnv();
+    if (launchEnv.terminalPath.trimmed().isEmpty()) {
+        failWithManualFallback(
+            nullptr,
+            launchEnv.noNewPrivs
+                ? QStringLiteral("Automatic update cannot elevate privileges inside this sandbox (NoNewPrivs is enabled) and no terminal was found. Copy and run the update command in a host terminal.")
+                : QStringLiteral("No supported terminal found to run update. Copy and run the update command manually."));
+        return;
+    }
+
+    if (launchEnv.noNewPrivs &&
+        !launchEnv.systemdUserCanEscape &&
+        !launchEnv.uwsmCanEscape &&
+        !launchEnv.hyprctlCanEscape) {
+        failWithManualFallback(
+            nullptr,
+            QStringLiteral("Automatic update cannot run sudo inside this sandbox (NoNewPrivs is set and no host systemd user session is reachable). Copy and run the update command in a host terminal."));
         return;
     }
 
     auto doneDir = std::make_shared<QTemporaryDir>(QDir::tempPath() + QStringLiteral("/bluepill-done-XXXXXX"));
     if (!doneDir->isValid()) {
-        cleanupTempDirs(doneDir);
-        m_clientUpdateApplying = false;
-        m_updateStatusText = QStringLiteral("Failed to create temporary directory for terminal update.");
-        emit updateStateChanged();
+        failWithManualFallback(
+            doneDir,
+            QStringLiteral("Failed to create temporary directory for terminal update. Copy and run the update command manually."));
         return;
     }
 #ifndef Q_OS_WIN
@@ -3946,18 +4209,17 @@ void Backend::launchLinuxCommandInTerminal(const QString &shellCmd,
                          .arg(shellCmd, shellSingleQuote(doneFile));
     script += QStringLiteral("; if [ \"$rc\" -ne 0 ]; then echo ''; printf 'Update failed (exit %s). Press Enter to close... ' \"$rc\"; read -r _; fi");
 
-    const QString termName = QFileInfo(termPath).fileName();
-    QStringList args;
-    if (termName == QStringLiteral("xdg-terminal-exec") ||
-        termName == QStringLiteral("kitty") ||
-        termName == QStringLiteral("foot") ||
-        termName == QStringLiteral("gnome-terminal")) {
-        args = {QStringLiteral("--"), QStringLiteral("sh"), QStringLiteral("-c"), script};
-    } else {
-        args = {QStringLiteral("-e"), QStringLiteral("sh"), QStringLiteral("-c"), script};
+    const LinuxTerminalLaunchPlan plan = buildLinuxTerminalLaunchPlan(launchEnv, script);
+    if (!plan.canLaunch) {
+        failWithManualFallback(
+            doneDir,
+            QStringLiteral("Automatic update cannot run sudo inside this sandbox (NoNewPrivs is set). Copy and run the update command in a host terminal."));
+        return;
     }
+    const QString termName = QFileInfo(launchEnv.terminalPath).fileName();
 
     m_clientUpdateApplying = true;
+    m_clientUpdateManualCommand.clear();
     m_updateStatusText = statusDesc;
     emit updateStateChanged();
 
@@ -3978,16 +4240,19 @@ void Backend::launchLinuxCommandInTerminal(const QString &shellCmd,
     });
 
     QPointer<QProcess> safeTermProc(termProc);
-    auto finishWithCode = [this, pollTimer, safeTermProc, doneDir, finishedHandled, cleanupTempDirs](int rc) {
+    const bool noNewPrivsActive = launchEnv.noNewPrivs;
+    const bool usesWrapper = plan.usesWrapper;
+    auto finishWithCode = [this, pollTimer, safeTermProc, doneDir, finishedHandled, cleanupTempDirs, tempDir, shellCmd, noNewPrivsActive](int rc) {
         if (*finishedHandled) return;
         *finishedHandled = true;
         pollTimer->stop();
         pollTimer->deleteLater();
-        cleanupTempDirs(doneDir);
         m_clientUpdateApplying = false;
         if (rc == 0) {
+            cleanupTempDirs(doneDir, false);
+            m_clientUpdateManualCommand.clear();
             m_clientUpdateAvailable = false;
-            if (QProcess::startDetached(QCoreApplication::applicationFilePath(), {})) {
+            if (!m_suppressRestartForTest && QProcess::startDetached(QCoreApplication::applicationFilePath(), {})) {
                 m_updateStatusText = QStringLiteral("BluePill v%1 installed. Restarting...").arg(m_clientLatestVersion);
                 emit updateStateChanged();
                 QTimer::singleShot(300, qApp, &QCoreApplication::quit);
@@ -4000,14 +4265,19 @@ void Backend::launchLinuxCommandInTerminal(const QString &shellCmd,
             if (safeTermProc && safeTermProc->state() != QProcess::NotRunning) {
                 safeTermProc->setParent(nullptr);
             }
-            m_updateStatusText = QStringLiteral("Update command exited with code %1.").arg(rc);
+            if (tempDir) tempDir->setAutoRemove(false);
+            cleanupTempDirs(doneDir, true);
+            m_clientUpdateManualCommand = shellCmd;
+            m_updateStatusText = noNewPrivsActive
+                ? QStringLiteral("Update command exited with code %1 (sudo/privilege elevation may be blocked by NoNewPrivs/sandbox). Copy and run the command in a host terminal.").arg(rc)
+                : QStringLiteral("Update command exited with code %1. Copy and run the command in a terminal to retry.").arg(rc);
             emit updateStateChanged();
         }
     };
 
     pollTimer->setInterval(500);
     connect(pollTimer, &QTimer::timeout, this,
-            [this, pollTimer, doneDir, doneFile, finishedHandled, ticks, finishWithCode, cleanupTempDirs]() {
+            [this, pollTimer, doneDir, doneFile, finishedHandled, ticks, finishWithCode, cleanupTempDirs, tempDir, shellCmd]() {
         if (*finishedHandled) return;
         QFile f(doneFile);
         if (f.exists() && f.open(QIODevice::ReadOnly | QIODevice::Text)) {
@@ -4021,27 +4291,31 @@ void Backend::launchLinuxCommandInTerminal(const QString &shellCmd,
             *finishedHandled = true;
             pollTimer->stop();
             pollTimer->deleteLater();
-            cleanupTempDirs(doneDir);
+            if (tempDir) tempDir->setAutoRemove(false);
+            cleanupTempDirs(doneDir, true);
             m_clientUpdateApplying = false;
-            m_updateStatusText = QStringLiteral("Timed out waiting for terminal update.");
+            m_clientUpdateManualCommand = shellCmd;
+            m_updateStatusText = QStringLiteral("Timed out waiting for terminal update. Copy and run the command manually.");
             emit updateStateChanged();
         }
     });
 
     connect(termProc, &QProcess::errorOccurred, this,
-            [this, pollTimer, doneDir, termName, finishedHandled, cleanupTempDirs](QProcess::ProcessError err) {
+            [this, pollTimer, doneDir, termName, finishedHandled, cleanupTempDirs, tempDir, shellCmd](QProcess::ProcessError err) {
         if (err != QProcess::FailedToStart || *finishedHandled) return;
         *finishedHandled = true;
         pollTimer->stop();
         pollTimer->deleteLater();
-        cleanupTempDirs(doneDir);
+        if (tempDir) tempDir->setAutoRemove(false);
+        cleanupTempDirs(doneDir, true);
         m_clientUpdateApplying = false;
-        m_updateStatusText = QStringLiteral("Failed to launch terminal (%1).").arg(termName);
+        m_clientUpdateManualCommand = shellCmd;
+        m_updateStatusText = QStringLiteral("Failed to launch terminal (%1). Copy and run the update command manually.").arg(termName);
         emit updateStateChanged();
     });
 
     connect(termProc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this,
-            [this, pollTimer, doneDir, doneFile, startClock, finishedHandled, finishWithCode, cleanupTempDirs](
+            [this, pollTimer, doneDir, doneFile, startClock, finishedHandled, finishWithCode, cleanupTempDirs, tempDir, shellCmd, usesWrapper, noNewPrivsActive](
                 int exitCode, QProcess::ExitStatus exitStatus) {
         if (*finishedHandled) return;
         QFile f(doneFile);
@@ -4056,25 +4330,31 @@ void Backend::launchLinuxCommandInTerminal(const QString &shellCmd,
             *finishedHandled = true;
             pollTimer->stop();
             pollTimer->deleteLater();
-            cleanupTempDirs(doneDir);
+            if (tempDir) tempDir->setAutoRemove(false);
+            cleanupTempDirs(doneDir, true);
             m_clientUpdateApplying = false;
-            m_updateStatusText = QStringLiteral("Update terminal failed (exit %1).").arg(exitCode);
+            m_clientUpdateManualCommand = shellCmd;
+            m_updateStatusText = noNewPrivsActive
+                ? QStringLiteral("Privilege-escaping update launcher failed (exit %1, NoNewPrivs/sandbox active). Copy and run the update command in a host terminal.").arg(exitCode)
+                : QStringLiteral("Update terminal failed (exit %1). Copy and run the command manually.").arg(exitCode);
             emit updateStateChanged();
             return;
         }
-        if (startClock->elapsed() > 2000) {
+        if (!usesWrapper && startClock->elapsed() > 2000) {
             *finishedHandled = true;
             pollTimer->stop();
             pollTimer->deleteLater();
-            cleanupTempDirs(doneDir);
+            if (tempDir) tempDir->setAutoRemove(false);
+            cleanupTempDirs(doneDir, true);
             m_clientUpdateApplying = false;
-            m_updateStatusText = QStringLiteral("Update terminal closed before completion.");
+            m_clientUpdateManualCommand = shellCmd;
+            m_updateStatusText = QStringLiteral("Update terminal closed before completion. Copy and run the command manually.");
             emit updateStateChanged();
         }
     });
 
     pollTimer->start();
-    termProc->start(termPath, args);
+    termProc->start(plan.program, plan.args);
 }
 
 void Backend::installLinuxPackageWithPkexecOrTerminal(const QString &tmpPath,
@@ -4083,7 +4363,7 @@ void Backend::installLinuxPackageWithPkexecOrTerminal(const QString &tmpPath,
                                                       const QString &sudoFallbackCmd) {
     Q_UNUSED(tmpPath);
     const QString pkexecPath = QStandardPaths::findExecutable(QStringLiteral("pkexec"));
-    if (pkexecPath.isEmpty()) {
+    if (pkexecPath.isEmpty() || effectiveNoNewPrivs()) {
         launchLinuxCommandInTerminal(sudoFallbackCmd, tempDir,
                                      QStringLiteral("Installing BluePill v%1 in terminal...").arg(m_clientLatestVersion));
         return;
@@ -4119,7 +4399,8 @@ void Backend::installLinuxPackageWithPkexecOrTerminal(const QString &tmpPath,
             if (tempDir) tempDir->remove();
             m_clientUpdateAvailable = false;
             m_clientUpdateApplying = false;
-            if (QProcess::startDetached(QCoreApplication::applicationFilePath(), {})) {
+            m_clientUpdateManualCommand.clear();
+            if (!m_suppressRestartForTest && QProcess::startDetached(QCoreApplication::applicationFilePath(), {})) {
                 m_updateStatusText = QStringLiteral("BluePill v%1 installed. Restarting...").arg(m_clientLatestVersion);
                 emit updateStateChanged();
                 QTimer::singleShot(300, qApp, &QCoreApplication::quit);
@@ -4169,6 +4450,7 @@ void Backend::confirmClientUpdate() {
         emit updateStateChanged();
         return;
     }
+    m_clientUpdateManualCommand.clear();
     const ClientUpdateStrategy strategy = detectClientUpdateStrategy(currentClientUpdateEnv());
 
     if (strategy.kind == QStringLiteral("windows-silent") ||
@@ -4322,6 +4604,7 @@ void Backend::confirmClientUpdate() {
         cmd = QStringLiteral("sudo dnf install -y %1").arg(shellSingleQuote(m_clientRpmUrl));
     }
 #endif
+    m_clientUpdateManualCommand = cmd;
     copyToClipboard(cmd, QStringLiteral("upgrade command"));
     if (!isTrustedUpdateUrl(QUrl(targetUrl), m_allowLocalhostUpdatesForTest)) {
         m_updateStatusText = QStringLiteral("Untrusted update release URL.");
@@ -4970,6 +5253,7 @@ void Backend::saveServerConfig(const QString &serverUrl, const QString &secondar
     m_clientUpdateAvailable = false;
     m_serverUpdateAvailable = false;
     m_updateStatusText.clear();
+    m_clientUpdateManualCommand.clear();
     m_initialCloudUpdateChecked = false;
     if (!m_autoStart || !cloudLoggedIn() || !m_autoUpdateCheckEnabled) {
         m_cloudUpdateTimer.stop();
@@ -6332,9 +6616,13 @@ void Backend::handleSocketIoPayload(const QByteArray &rawPayload) {
             if (eventName == QStringLiteral("new-message") || eventName == QStringLiteral("updated-message")) {
                 if (eventData.isObject()) {
                     const QJsonObject msgObj = eventData.toObject();
-                    if (!msgObj.value(QStringLiteral("guid")).toString().isEmpty() &&
-                        (!msgObj.value(QStringLiteral("chats")).toArray().isEmpty() ||
-                         !msgObj.value(QStringLiteral("handle")).toObject().value(QStringLiteral("address")).toString().trimmed().isEmpty())) {
+                    const QString msgGuid = msgObj.value(QStringLiteral("guid")).toString().trimmed();
+                    const bool isDeletedOrRetracted = (eventName == QStringLiteral("updated-message")) && isMessageDeletedOrRetracted(msgObj);
+                    if (!msgGuid.isEmpty() &&
+                        (isDeletedOrRetracted ||
+                         !msgObj.value(QStringLiteral("chats")).toArray().isEmpty() ||
+                         (!msgObj.contains(QStringLiteral("chats")) &&
+                          !msgObj.value(QStringLiteral("handle")).toObject().value(QStringLiteral("address")).toString().trimmed().isEmpty()))) {
                         processIncomingMessages(QJsonArray{msgObj}, false);
                         saveMessagesCache();
                     }
@@ -6343,6 +6631,50 @@ void Backend::handleSocketIoPayload(const QByteArray &rawPayload) {
                     saveMessagesCache();
                 }
                 shouldTriggerDeltaPoll = true;
+                shouldTriggerUnreadCheck = true;
+            } else if (eventName == QStringLiteral("message-deleted")) {
+                QString delMsgGuid;
+                QString delChatGuid;
+                bool markPermanent = false;
+                if (eventData.isString()) {
+                    delMsgGuid = eventData.toString().trimmed();
+                } else if (eventData.isObject()) {
+                    const QJsonObject obj = eventData.toObject();
+                    delMsgGuid = obj.value(QStringLiteral("guid")).toString().trimmed();
+                    if (delMsgGuid.isEmpty()) {
+                        delMsgGuid = obj.value(QStringLiteral("messageGuid")).toString().trimmed();
+                    }
+                    if (delMsgGuid.isEmpty() && obj.value(QStringLiteral("message")).isObject()) {
+                        delMsgGuid = obj.value(QStringLiteral("message")).toObject().value(QStringLiteral("guid")).toString().trimmed();
+                    }
+                    delChatGuid = obj.value(QStringLiteral("chatGuid")).toString().trimmed();
+                    if (delChatGuid.isEmpty() && obj.value(QStringLiteral("chat")).isObject()) {
+                        delChatGuid = obj.value(QStringLiteral("chat")).toObject().value(QStringLiteral("guid")).toString().trimmed();
+                    }
+                    const qint64 dateRetracted = obj.value(QStringLiteral("dateRetracted")).toVariant().toLongLong();
+                    markPermanent = (dateRetracted > 0);
+                }
+                if (!delMsgGuid.isEmpty()) {
+                    removeMessageFromCacheByGuid(delMsgGuid, delChatGuid, markPermanent);
+                }
+                shouldTriggerUnreadCheck = true;
+            } else if (eventName == QStringLiteral("chat-deleted")) {
+                QString delChatGuid;
+                if (eventData.isString()) {
+                    delChatGuid = eventData.toString().trimmed();
+                } else if (eventData.isObject()) {
+                    const QJsonObject obj = eventData.toObject();
+                    delChatGuid = obj.value(QStringLiteral("guid")).toString().trimmed();
+                    if (delChatGuid.isEmpty()) {
+                        delChatGuid = obj.value(QStringLiteral("chatGuid")).toString().trimmed();
+                    }
+                    if (delChatGuid.isEmpty() && obj.value(QStringLiteral("chat")).isObject()) {
+                        delChatGuid = obj.value(QStringLiteral("chat")).toObject().value(QStringLiteral("guid")).toString().trimmed();
+                    }
+                }
+                if (!delChatGuid.isEmpty()) {
+                    removeChatFromCacheByGuid(delChatGuid);
+                }
                 shouldTriggerUnreadCheck = true;
             } else if (eventName == QStringLiteral("message-send-error")) {
                 if (eventData.isObject()) {
@@ -6436,6 +6768,9 @@ void Backend::refreshAll() {
     fetchServerInfo();
     fetchChatsMetadata();
     fetchRecentMessages(0);
+    if (!m_selectedChatGuid.isEmpty() && !m_activeMessagesReply && !m_loadingOlderMessages) {
+        loadChatMessages(m_selectedChatGuid);
+    }
     fetchUnreadStateFromServer();
     fetchMacPins();
     startSocketIoClient();
@@ -6895,8 +7230,14 @@ void Backend::processChatsMetadata(const QJsonArray &arr) {
 }
 
 void Backend::fetchRecentMessages(int offset, int syncGen) {
+    const int pageSize = 250;
+    const qint64 afterMs = QDateTime::currentMSecsSinceEpoch() - (static_cast<qint64>(m_historySyncDays) * 86400LL * 1000LL);
     if (offset == 0) {
         syncGen = ++m_historySyncGeneration;
+        m_historySyncObsSeq = m_deliveryObservationCounter;
+        m_historySyncAfterMs = afterMs;
+        m_historySyncOldestTs = 0;
+        m_historySyncServerGuids.clear();
         if (!m_syncingHistory) {
             m_syncingHistory = true;
             emit syncingHistoryChanged();
@@ -6905,8 +7246,7 @@ void Backend::fetchRecentMessages(int offset, int syncGen) {
         return;
     }
 
-    const int pageSize = 250;
-    const qint64 afterMs = QDateTime::currentMSecsSinceEpoch() - (static_cast<qint64>(m_historySyncDays) * 86400LL * 1000LL);
+    const quint64 epGenAtDispatch = m_serverEndpointGeneration;
     QJsonObject body;
     body.insert(QStringLiteral("limit"), pageSize);
     body.insert(QStringLiteral("offset"), offset);
@@ -6921,8 +7261,11 @@ void Backend::fetchRecentMessages(int offset, int syncGen) {
 
     QNetworkReply *reply = m_nam.post(makeRequest(QStringLiteral("/api/v1/message/query")),
                                       QJsonDocument(body).toJson(QJsonDocument::Compact));
-    connect(reply, &QNetworkReply::finished, this, [this, reply, offset, syncGen, pageSize]() {
+    connect(reply, &QNetworkReply::finished, this, [this, reply, offset, syncGen, pageSize, epGenAtDispatch]() {
         reply->deleteLater();
+        if (epGenAtDispatch != m_serverEndpointGeneration) {
+            return;
+        }
         if (offset == 0) {
             m_loading = false;
             emit loadingChanged();
@@ -6936,6 +7279,7 @@ void Backend::fetchRecentMessages(int offset, int syncGen) {
             }
             if (syncGen == m_historySyncGeneration && m_syncingHistory) {
                 m_syncingHistory = false;
+                m_historySyncServerGuids.clear();
                 emit syncingHistoryChanged();
                 saveMessagesCache();
             }
@@ -6954,11 +7298,31 @@ void Backend::fetchRecentMessages(int offset, int syncGen) {
 
         if (syncGen != m_historySyncGeneration) return;
 
+        for (const QJsonValue &v : arr) {
+            const QJsonObject obj = v.toObject();
+            const QString g = obj.value(QStringLiteral("guid")).toString().trimmed();
+            if (!g.isEmpty() && !isMessageDeletedOrRetracted(obj)) {
+                m_historySyncServerGuids.insert(g);
+            }
+            const qint64 ts = obj.value(QStringLiteral("dateCreated")).toVariant().toLongLong();
+            if (ts > 0 && (m_historySyncOldestTs == 0 || ts < m_historySyncOldestTs)) {
+                m_historySyncOldestTs = ts;
+            }
+        }
+
         if (arr.size() >= pageSize && (offset + pageSize) < 2500) {
             QTimer::singleShot(120, this, [this, offset, pageSize, syncGen]() {
                 fetchRecentMessages(offset + pageSize, syncGen);
             });
         } else {
+            const bool truncated = (arr.size() >= pageSize && (offset + pageSize) >= 2500);
+            const qint64 floorMs = truncated
+                ? ((m_historySyncOldestTs > 0) ? (m_historySyncOldestTs + 1) : 0)
+                : (m_historySyncAfterMs + 1000);
+            const QSet<QString> collected = m_historySyncServerGuids;
+            m_historySyncServerGuids.clear();
+            reconcileGlobalMessagesWindow(collected, floorMs, m_historySyncObsSeq);
+
             m_historyResumePending = false;
             if (m_syncingHistory) {
                 m_syncingHistory = false;
@@ -7010,6 +7374,25 @@ void Backend::fetchUnreadStateFromServer() {
     });
 }
 
+static bool shouldAllowOrphanLiveSmsSynth(const QJsonObject &m,
+                                          const QString &msgGuid,
+                                          bool isInitialLoad,
+                                          qint64 nowMs,
+                                          const QHash<QString, quint64> &reconcileRemovedSeqByGuid) {
+    if (isInitialLoad || reconcileRemovedSeqByGuid.contains(msgGuid) || m.value(QStringLiteral("isFromMe")).toBool()) {
+        return false;
+    }
+    QString orphanSvc = m.value(QStringLiteral("service")).toString().trimmed();
+    if (orphanSvc.isEmpty()) {
+        orphanSvc = m.value(QStringLiteral("handle")).toObject().value(QStringLiteral("service")).toString().trimmed();
+    }
+    if (orphanSvc.compare(QStringLiteral("SMS"), Qt::CaseInsensitive) != 0) {
+        return false;
+    }
+    const qint64 msgDate = m.value(QStringLiteral("dateCreated")).toVariant().toLongLong();
+    return msgDate > 0 && qAbs(nowMs - msgDate) < 120000LL;
+}
+
 void Backend::reconcileServerUnreadMessages(const QJsonArray &unreadMessages) {
     const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
     QHash<QString, QSet<QString>> serverUnreadByChat;
@@ -7029,6 +7412,10 @@ void Backend::reconcileServerUnreadMessages(const QJsonArray &unreadMessages) {
 
         QJsonArray chatsArr = m.value(QStringLiteral("chats")).toArray();
         if (chatsArr.isEmpty()) {
+            if (m.contains(QStringLiteral("chats")) &&
+                !shouldAllowOrphanLiveSmsSynth(m, msgGuid, false, nowMs, m_reconcileRemovedSeqByGuid)) {
+                continue;
+            }
             const QString cacheRoom = m.value(QStringLiteral("cacheRoomnames")).toString().trimmed();
             const QString grpTitle = m.value(QStringLiteral("groupTitle")).toString().trimmed();
             QString svc = m.value(QStringLiteral("service")).toString().trimmed();
@@ -7359,11 +7746,16 @@ void Backend::pollDelta() {
 
     if (!m_pollDeltaInFlight) {
         m_pollDeltaInFlight = true;
+        const quint64 obsSeqAtDispatch = m_deliveryObservationCounter;
+        const quint64 epGenAtDispatch = m_serverEndpointGeneration;
         QNetworkReply *reply = m_nam.post(makeRequest(QStringLiteral("/api/v1/message/query")),
                                           QJsonDocument(body).toJson(QJsonDocument::Compact));
-        connect(reply, &QNetworkReply::finished, this, [this, reply]() {
+        connect(reply, &QNetworkReply::finished, this, [this, reply, afterMs, obsSeqAtDispatch, epGenAtDispatch]() {
             m_pollDeltaInFlight = false;
             reply->deleteLater();
+            if (epGenAtDispatch != m_serverEndpointGeneration) {
+                return;
+            }
             if (reply->error() != QNetworkReply::NoError) {
                 if (!handleChatDbUnreadableReply(reply)) handleNetworkFailure(QStringLiteral("pollDelta"));
                 return;
@@ -7373,6 +7765,24 @@ void Backend::pollDelta() {
             maybeResumeHistoryAfterDenial();  // retry an interrupted history load on each poll
             const QJsonArray arr = QJsonDocument::fromJson(reply->readAll()).object().value(QStringLiteral("data")).toArray();
             processIncomingMessages(arr, false);
+
+            QSet<QString> serverGuids;
+            qint64 oldestArrTs = 0;
+            for (const QJsonValue &v : arr) {
+                const QJsonObject obj = v.toObject();
+                const QString g = obj.value(QStringLiteral("guid")).toString().trimmed();
+                if (!g.isEmpty() && !isMessageDeletedOrRetracted(obj)) {
+                    serverGuids.insert(g);
+                }
+                const qint64 ts = obj.value(QStringLiteral("dateCreated")).toVariant().toLongLong();
+                if (ts > 0 && (oldestArrTs == 0 || ts < oldestArrTs)) {
+                    oldestArrTs = ts;
+                }
+            }
+            const qint64 floorMs = (arr.size() < 100)
+                ? (afterMs + 1000)
+                : ((oldestArrTs > 0) ? (oldestArrTs + 1) : 0);
+            reconcileGlobalMessagesWindow(serverGuids, floorMs, obsSeqAtDispatch);
         });
     }
 
@@ -7909,6 +8319,8 @@ void Backend::clearPendingDeliveryTrackingForGuid(const QString &msgGuid, bool c
 
 void Backend::bumpServerEndpointGeneration() {
     ++m_serverEndpointGeneration;
+    ++m_historySyncGeneration;
+    m_historySyncServerGuids.clear();
     m_supportsBatchMessageGuidInQuery = true;
     m_inFlightDeliveryCheckGuids.clear();
     m_serverUpdatePollTimer.stop();
@@ -8284,21 +8696,24 @@ void Backend::processIncomingMessages(const QJsonArray &messagesArray, bool isIn
         const qint64 dateCreated = m.value(QStringLiteral("dateCreated")).toVariant().toLongLong();
 
         if (!msgGuid.isEmpty() && (m_deletedMessageGuids.contains(msgGuid) || isMessageDeletedOrRetracted(m))) {
+            const bool newlyTombstoned = isMessageDeletedOrRetracted(m) && !m_deletedMessageGuids.contains(msgGuid);
             if (isMessageDeletedOrRetracted(m)) {
                 m_deletedMessageGuids.insert(msgGuid);
             }
             const QJsonArray cArr = m.value(QStringLiteral("chats")).toArray();
-            for (const QJsonValue &cv : cArr) {
-                const QString rawCg = cv.toObject().value(QStringLiteral("guid")).toString();
-                const QString cg = resolveCanonicalChatGuid(rawCg);
-                if (!cg.isEmpty() && m_chatMessagesCache.contains(cg) && m_chatMessagesCache[cg].contains(msgGuid)) {
-                    m_chatMessagesCache[cg].remove(msgGuid);
-                    refreshChatPreviewFromCache(cg);
-                    chatsModified = true;
-                    if (cg == m_selectedChatGuid) {
-                        selectedChatUpdated = true;
+            bool anyRemoved = false;
+            if (cArr.isEmpty()) {
+                anyRemoved = removeMessageFromCacheByGuid(msgGuid, QString(), true);
+            } else {
+                for (const QJsonValue &cv : cArr) {
+                    const QString rawCg = cv.toObject().value(QStringLiteral("guid")).toString();
+                    if (removeMessageFromCacheByGuid(msgGuid, rawCg, true)) {
+                        anyRemoved = true;
                     }
                 }
+            }
+            if (newlyTombstoned && !anyRemoved) {
+                saveAppState();
             }
             clearPendingDeliveryTrackingForGuid(msgGuid, true);
             continue;
@@ -8306,6 +8721,10 @@ void Backend::processIncomingMessages(const QJsonArray &messagesArray, bool isIn
 
         QJsonArray chatsArr = m.value(QStringLiteral("chats")).toArray();
         if (chatsArr.isEmpty()) {
+            if (m.contains(QStringLiteral("chats")) &&
+                !shouldAllowOrphanLiveSmsSynth(m, msgGuid, isInitialLoad, QDateTime::currentMSecsSinceEpoch(), m_reconcileRemovedSeqByGuid)) {
+                continue;
+            }
             const QString cacheRoom = m.value(QStringLiteral("cacheRoomnames")).toString().trimmed();
             const QString grpTitle = m.value(QStringLiteral("groupTitle")).toString().trimmed();
             QString svc = m.value(QStringLiteral("service")).toString().trimmed();
@@ -10651,6 +11070,7 @@ void Backend::loadChatMessages(const QString &chatGuid) {
     }
 
     const quint64 reqSeq = m_messageRequestSeq;
+    const quint64 obsSeqAtDispatch = m_deliveryObservationCounter;
     QJsonObject enrichBody;
     enrichBody.insert(QStringLiteral("chatGuid"), chatGuid);
     enrichBody.insert(QStringLiteral("limit"), 150);
@@ -10667,7 +11087,7 @@ void Backend::loadChatMessages(const QString &chatGuid) {
     if (m_selectedChatGuid == chatGuid) {
         m_activeMessagesReply = reply;
     }
-    connect(reply, &QNetworkReply::finished, this, [this, reply, chatGuid, reqSeq]() {
+    connect(reply, &QNetworkReply::finished, this, [this, reply, chatGuid, reqSeq, obsSeqAtDispatch]() {
         reply->deleteLater();
         if (m_activeMessagesReply == reply) m_activeMessagesReply = nullptr;
         if (reply->error() == QNetworkReply::OperationCanceledError) {
@@ -10681,7 +11101,7 @@ void Backend::loadChatMessages(const QString &chatGuid) {
             if (m_selectedChatGuid == chatGuid) {
                 m_activeMessagesReply = fallbackReply;
             }
-            connect(fallbackReply, &QNetworkReply::finished, this, [this, fallbackReply, chatGuid, reqSeq]() {
+            connect(fallbackReply, &QNetworkReply::finished, this, [this, fallbackReply, chatGuid, reqSeq, obsSeqAtDispatch]() {
                 fallbackReply->deleteLater();
                 if (m_activeMessagesReply == fallbackReply) m_activeMessagesReply = nullptr;
                 if (fallbackReply->error() == QNetworkReply::OperationCanceledError) {
@@ -10700,7 +11120,7 @@ void Backend::loadChatMessages(const QString &chatGuid) {
                 }
                 handleNetworkSuccess();
                 const QJsonArray arr = QJsonDocument::fromJson(fallbackReply->readAll()).object().value(QStringLiteral("data")).toArray();
-                reconcileChatMessages(chatGuid, arr, true);
+                reconcileChatMessages(chatGuid, arr, true, obsSeqAtDispatch);
                 const bool prevHasMore = m_chatHasMoreMessages.value(chatGuid, false);
                 const bool nextHasMore = (arr.size() >= 150);
                 m_chatMessageOffset[chatGuid] = arr.size();
@@ -10716,7 +11136,7 @@ void Backend::loadChatMessages(const QString &chatGuid) {
         }
         handleNetworkSuccess();
         const QJsonArray arr = QJsonDocument::fromJson(reply->readAll()).object().value(QStringLiteral("data")).toArray();
-        reconcileChatMessages(chatGuid, arr, true);
+        reconcileChatMessages(chatGuid, arr, true, obsSeqAtDispatch);
         const bool prevHasMore = m_chatHasMoreMessages.value(chatGuid, false);
         const bool nextHasMore = (arr.size() >= 150);
         m_chatMessageOffset[chatGuid] = arr.size();
@@ -10735,17 +11155,275 @@ void Backend::reconcileChatMessagesForTest(const QString &chatGuid, const QJsonA
     if (!m_stateFilePath.isEmpty()) {
         flushMessagesCacheNow(false);
     }
-    if (chatGuid == m_selectedChatGuid) {
+    const QString canonicalChatGuid = resolveCanonicalChatGuid(chatGuid);
+    if (chatGuid == m_selectedChatGuid || canonicalChatGuid == m_selectedChatGuid) {
         rebuildSelectedChatMessages();
     }
 }
 
-void Backend::reconcileChatMessages(const QString &chatGuid, const QJsonArray &serverMessages, bool isFullWindow) {
-    if (chatGuid.isEmpty()) return;
+void Backend::reconcileGlobalMessagesWindowForTest(const QSet<QString> &serverGuids, qint64 floorMs, quint64 obsSeqAtDispatch) {
+    reconcileGlobalMessagesWindow(serverGuids, floorMs, obsSeqAtDispatch);
+    if (!m_stateFilePath.isEmpty()) {
+        flushMessagesCacheNow(false);
+    }
+}
+
+bool Backend::removeMessageFromCacheByGuid(const QString &msgGuid, const QString &chatGuid, bool markPermanentTombstone) {
+    const QString resolvedMsgGuid = msgGuid.trimmed();
+    if (resolvedMsgGuid.isEmpty()) {
+        return false;
+    }
+
+    if (markPermanentTombstone) {
+        m_deletedMessageGuids.insert(resolvedMsgGuid);
+    }
+    m_recentlySentMessageAtMs.remove(resolvedMsgGuid);
+    clearPendingDeliveryTrackingForGuid(resolvedMsgGuid, true);
+    m_reconcileRemovedSeqByGuid.insert(resolvedMsgGuid, ++m_historyReconcileSeq);
+
+    const QString rawChat = chatGuid.trimmed();
+    const QString canonChat = rawChat.isEmpty() ? QString() : resolveCanonicalChatGuid(rawChat);
+
+    bool removedAny = false;
+    QSet<QString> affectedChats;
+
+    auto scanChatMap = [&](const QString &key, QHash<QString, QJsonObject> &chatMap) {
+        bool chatChanged = false;
+        if (chatMap.contains(resolvedMsgGuid)) {
+            chatMap.remove(resolvedMsgGuid);
+            chatChanged = true;
+        }
+        QStringList childReactionGuids;
+        for (auto mIt = chatMap.constBegin(); mIt != chatMap.constEnd(); ++mIt) {
+            const QString assoc = normalizeAssociatedGuid(mIt.value().value(QStringLiteral("associatedMessageGuid")).toString());
+            if (assoc == resolvedMsgGuid) {
+                childReactionGuids.append(mIt.key());
+            }
+        }
+        for (const QString &cg : childReactionGuids) {
+            chatMap.remove(cg);
+            if (markPermanentTombstone) {
+                m_deletedMessageGuids.insert(cg);
+            }
+            m_recentlySentMessageAtMs.remove(cg);
+            clearPendingDeliveryTrackingForGuid(cg, true);
+            m_reconcileRemovedSeqByGuid.insert(cg, m_historyReconcileSeq);
+            chatChanged = true;
+        }
+        if (chatChanged) {
+            removedAny = true;
+            affectedChats.insert(key);
+        }
+    };
+
+    for (auto chatIt = m_chatMessagesCache.begin(); chatIt != m_chatMessagesCache.end(); ++chatIt) {
+        if (!canonChat.isEmpty() &&
+            chatIt.key() != canonChat &&
+            chatIt.key() != rawChat &&
+            !isSameConversation(chatIt.key(), canonChat)) {
+            continue;
+        }
+        scanChatMap(chatIt.key(), chatIt.value());
+    }
+    if (!removedAny && !canonChat.isEmpty()) {
+        for (auto chatIt = m_chatMessagesCache.begin(); chatIt != m_chatMessagesCache.end(); ++chatIt) {
+            scanChatMap(chatIt.key(), chatIt.value());
+        }
+    }
+
+    if (!removedAny) {
+        if (markPermanentTombstone) {
+            saveAppState();
+        }
+        return false;
+    }
+
+    bool selectedAffected = false;
+    for (const QString &cg : affectedChats) {
+        refreshChatPreviewFromCache(cg);
+        if (!m_selectedChatGuid.isEmpty() &&
+            (cg == m_selectedChatGuid || isSameConversation(cg, m_selectedChatGuid))) {
+            selectedAffected = true;
+        }
+    }
+    if (selectedAffected) {
+        rebuildSelectedChatMessages();
+    }
+    if (markPermanentTombstone) {
+        saveAppState();
+    }
+    saveMessagesCache();
+    return true;
+}
+
+void Backend::removeChatFromCacheByGuid(const QString &chatGuid) {
+    const QString raw = chatGuid.trimmed();
+    if (raw.isEmpty()) return;
+    const QString canon = resolveCanonicalChatGuid(raw);
+
+    auto matchesTarget = [&](const QString &candidate) -> bool {
+        if (candidate.isEmpty()) return false;
+        return candidate == raw || candidate == canon || isSameConversation(candidate, canon);
+    };
+
+    QStringList cacheKeysToRemove;
+    for (auto it = m_chatMessagesCache.constBegin(); it != m_chatMessagesCache.constEnd(); ++it) {
+        if (matchesTarget(it.key())) {
+            cacheKeysToRemove.append(it.key());
+        }
+    }
+    bool changed = false;
+    for (const QString &ck : cacheKeysToRemove) {
+        const auto &chatMap = m_chatMessagesCache.value(ck);
+        for (auto mIt = chatMap.constBegin(); mIt != chatMap.constEnd(); ++mIt) {
+            m_recentlySentMessageAtMs.remove(mIt.key());
+            clearPendingDeliveryTrackingForGuid(mIt.key(), true);
+        }
+        m_chatMessagesCache.remove(ck);
+        m_chatMessageOffset.remove(ck);
+        m_chatHasMoreMessages.remove(ck);
+        m_unreadOverrides.remove(ck);
+        changed = true;
+    }
+
+    for (const QString &pendKey : m_pendingDeliveryMessages.keys()) {
+        if (matchesTarget(m_pendingDeliveryMessages.value(pendKey))) {
+            clearPendingDeliveryTrackingForGuid(pendKey, true);
+        }
+    }
+
+    int removedIdx = -1;
+    for (int i = m_chats.size() - 1; i >= 0; --i) {
+        const ChatEntry &c = m_chats.at(i);
+        bool match = matchesTarget(c.guid);
+        if (!match) {
+            for (const QString &sib : c.siblingGuids) {
+                if (matchesTarget(sib)) {
+                    match = true;
+                    break;
+                }
+            }
+        }
+        if (match) {
+            removedIdx = i;
+            m_chats.removeAt(i);
+            changed = true;
+        }
+    }
+
+    if (!changed) return;
+
+    if (!m_selectedChatGuid.isEmpty() && matchesTarget(m_selectedChatGuid)) {
+        if (!m_chats.isEmpty()) {
+            const int nextIdx = qBound(0, removedIdx >= 0 ? removedIdx : 0, m_chats.size() - 1);
+            selectChat(m_chats[nextIdx].guid);
+        } else {
+            clearSelectedChat();
+        }
+    }
+    saveMessagesCache();
+    emit chatsChanged();
+    emit selectedChatChanged();
+}
+
+void Backend::reconcileGlobalMessagesWindow(const QSet<QString> &serverGuids, qint64 floorMs, quint64 obsSeqAtDispatch) {
+    if (floorMs <= 0) {
+        return;
+    }
+    const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+    bool anyTombstonesAdded = false;
+    QSet<QString> affectedChats;
+
+    for (auto chatIt = m_chatMessagesCache.begin(); chatIt != m_chatMessagesCache.end(); ++chatIt) {
+        auto &chatMap = chatIt.value();
+        QStringList toRemove;
+        QSet<QString> removedSet;
+
+        for (auto mIt = chatMap.constBegin(); mIt != chatMap.constEnd(); ++mIt) {
+            const QString cachedGuid = mIt.key();
+            if (cachedGuid.startsWith(QStringLiteral("temp-")) || cachedGuid.startsWith(QStringLiteral("bp-"))) {
+                continue;
+            }
+            if (m_deletedMessageGuids.contains(cachedGuid) || isMessageDeletedOrRetracted(mIt.value())) {
+                if (isMessageDeletedOrRetracted(mIt.value()) && !m_deletedMessageGuids.contains(cachedGuid)) {
+                    m_deletedMessageGuids.insert(cachedGuid);
+                    anyTombstonesAdded = true;
+                }
+                toRemove.append(cachedGuid);
+                removedSet.insert(cachedGuid);
+                continue;
+            }
+            if (serverGuids.contains(cachedGuid)) {
+                continue;
+            }
+            const qint64 cachedTs = mIt.value().value(QStringLiteral("dateCreated")).toVariant().toLongLong();
+            if (cachedTs < floorMs) {
+                continue;
+            }
+            if (obsSeqAtDispatch > 0 && m_messageObservationSeq.value(cachedGuid, 0) > obsSeqAtDispatch) {
+                continue;
+            }
+            const qint64 recentlySentAt = m_recentlySentMessageAtMs.value(cachedGuid, 0);
+            if (m_pendingDeliveryMessages.contains(cachedGuid) ||
+                (recentlySentAt > 0 && (nowMs - recentlySentAt) < 60000LL)) {
+                continue;
+            }
+            toRemove.append(cachedGuid);
+            removedSet.insert(cachedGuid);
+        }
+
+        if (!removedSet.isEmpty()) {
+            for (auto mIt = chatMap.constBegin(); mIt != chatMap.constEnd(); ++mIt) {
+                const QString cg = mIt.key();
+                if (removedSet.contains(cg)) continue;
+                const QString assoc = normalizeAssociatedGuid(mIt.value().value(QStringLiteral("associatedMessageGuid")).toString());
+                if (!assoc.isEmpty() && removedSet.contains(assoc)) {
+                    toRemove.append(cg);
+                    removedSet.insert(cg);
+                }
+            }
+
+            ++m_historyReconcileSeq;
+            for (const QString &remGuid : toRemove) {
+                chatMap.remove(remGuid);
+                m_recentlySentMessageAtMs.remove(remGuid);
+                clearPendingDeliveryTrackingForGuid(remGuid, true);
+                m_reconcileRemovedSeqByGuid.insert(remGuid, m_historyReconcileSeq);
+            }
+            affectedChats.insert(chatIt.key());
+        }
+    }
+
+    if (anyTombstonesAdded) {
+        saveAppState();
+    }
+    if (affectedChats.isEmpty()) {
+        return;
+    }
+
+    bool selectedAffected = false;
+    for (const QString &cg : affectedChats) {
+        refreshChatPreviewFromCache(cg);
+        if (!m_selectedChatGuid.isEmpty() &&
+            (cg == m_selectedChatGuid || isSameConversation(cg, m_selectedChatGuid))) {
+            selectedAffected = true;
+        }
+    }
+    if (selectedAffected) {
+        rebuildSelectedChatMessages();
+    }
+    saveMessagesCache();
+}
+
+void Backend::reconcileChatMessages(const QString &chatGuid, const QJsonArray &serverMessages, bool isFullWindow, quint64 obsSeqAtDispatch) {
+    const QString canonicalChatGuid = resolveCanonicalChatGuid(chatGuid);
+    const QString targetChatGuid = canonicalChatGuid.isEmpty() ? chatGuid : canonicalChatGuid;
+    if (targetChatGuid.isEmpty()) return;
 
     QSet<QString> validServerGuids;
     qint64 oldestServerTs = 0;
     bool deletionsDetected = false;
+    bool tombstonesAdded = false;
 
     for (const QJsonValue &v : serverMessages) {
         const QJsonObject msgObj = v.toObject();
@@ -10760,10 +11438,11 @@ void Backend::reconcileChatMessages(const QString &chatGuid, const QJsonArray &s
         if (m_deletedMessageGuids.contains(g) || isMessageDeletedOrRetracted(msgObj)) {
             if (isMessageDeletedOrRetracted(msgObj) && !m_deletedMessageGuids.contains(g)) {
                 m_deletedMessageGuids.insert(g);
+                tombstonesAdded = true;
                 deletionsDetected = true;
             }
-            if (m_chatMessagesCache.contains(chatGuid) && m_chatMessagesCache[chatGuid].contains(g)) {
-                m_chatMessagesCache[chatGuid].remove(g);
+            if (m_chatMessagesCache.contains(targetChatGuid) && m_chatMessagesCache[targetChatGuid].contains(g)) {
+                m_chatMessagesCache[targetChatGuid].remove(g);
                 deletionsDetected = true;
             }
             clearPendingDeliveryTrackingForGuid(g, true);
@@ -10773,16 +11452,17 @@ void Backend::reconcileChatMessages(const QString &chatGuid, const QJsonArray &s
 
         validServerGuids.insert(g);
         m_seenMessageGuids.insert(g);
-        cacheMessageForChat(chatGuid, msgObj);
-        prefetchMessageAttachments(msgObj, chatGuid == m_selectedChatGuid);
+        cacheMessageForChat(targetChatGuid, msgObj);
+        prefetchMessageAttachments(msgObj, targetChatGuid == m_selectedChatGuid || isSameConversation(targetChatGuid, m_selectedChatGuid));
     }
 
     // Reconcile messages that were deleted on iPhone/Mac/iCloud and are no longer in chat.db
-    if (m_chatMessagesCache.contains(chatGuid)) {
-        auto &chatMap = m_chatMessagesCache[chatGuid];
+    if (m_chatMessagesCache.contains(targetChatGuid)) {
+        auto &chatMap = m_chatMessagesCache[targetChatGuid];
         const bool serverReturnedCompleteHistory = isFullWindow && (serverMessages.size() < 150);
         const qint64 nowRecMs = QDateTime::currentMSecsSinceEpoch();
         QStringList toRemove;
+        QSet<QString> removedSet;
         for (auto it = chatMap.constBegin(); it != chatMap.constEnd(); ++it) {
             const QString cachedGuid = it.key();
             if (cachedGuid.startsWith(QStringLiteral("temp-")) || cachedGuid.startsWith(QStringLiteral("bp-"))) {
@@ -10802,31 +11482,46 @@ void Backend::reconcileChatMessages(const QString &chatGuid, const QJsonArray &s
                 }
                 if (matchedReal || (cachedTs > 0 && (nowRecMs - cachedTs) > 45000LL)) {
                     toRemove.append(cachedGuid);
+                    removedSet.insert(cachedGuid);
                 }
                 continue;
             }
             if (m_deletedMessageGuids.contains(cachedGuid) || isMessageDeletedOrRetracted(it.value())) {
                 toRemove.append(cachedGuid);
+                removedSet.insert(cachedGuid);
                 continue;
             }
             if (!validServerGuids.contains(cachedGuid)) {
+                if (obsSeqAtDispatch > 0 && m_messageObservationSeq.value(cachedGuid, 0) > obsSeqAtDispatch) {
+                    continue;
+                }
                 const bool isFromMe = it.value().value(QStringLiteral("isFromMe")).toBool();
                 const qint64 cachedTs = it.value().value(QStringLiteral("dateCreated")).toVariant().toLongLong();
                 const qint64 recentlySentAt = m_recentlySentMessageAtMs.value(cachedGuid, 0);
                 if (isFromMe && (m_pendingDeliveryMessages.contains(cachedGuid) ||
-                                 (recentlySentAt > 0 && (nowRecMs - recentlySentAt) < 60000LL) ||
-                                 (cachedTs > 0 && (nowRecMs - cachedTs) < 60000LL))) {
+                                 (recentlySentAt > 0 && (nowRecMs - recentlySentAt) < 60000LL))) {
                     continue;
                 }
                 if (serverReturnedCompleteHistory || (oldestServerTs > 0 && cachedTs >= oldestServerTs)) {
                     toRemove.append(cachedGuid);
+                    removedSet.insert(cachedGuid);
                 }
             }
         }
-        if (!toRemove.isEmpty()) {
+        if (!removedSet.isEmpty()) {
+            for (auto it = chatMap.constBegin(); it != chatMap.constEnd(); ++it) {
+                const QString cg = it.key();
+                if (removedSet.contains(cg)) continue;
+                const QString assoc = normalizeAssociatedGuid(it.value().value(QStringLiteral("associatedMessageGuid")).toString());
+                if (!assoc.isEmpty() && removedSet.contains(assoc)) {
+                    toRemove.append(cg);
+                    removedSet.insert(cg);
+                }
+            }
             ++m_historyReconcileSeq;
             for (const QString &remGuid : toRemove) {
                 chatMap.remove(remGuid);
+                m_recentlySentMessageAtMs.remove(remGuid);
                 clearPendingDeliveryTrackingForGuid(remGuid, true);
                 m_reconcileRemovedSeqByGuid.insert(remGuid, m_historyReconcileSeq);
             }
@@ -10835,8 +11530,10 @@ void Backend::reconcileChatMessages(const QString &chatGuid, const QJsonArray &s
     }
 
     if (deletionsDetected) {
-        saveAppState();
-        refreshChatPreviewFromCache(chatGuid);
+        if (tombstonesAdded) {
+            saveAppState();
+        }
+        refreshChatPreviewFromCache(targetChatGuid);
     }
 }
 

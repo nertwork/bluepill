@@ -14173,6 +14173,71 @@ ApplicationWindow {
                             maximumLineCount: 4
                             elide: Text.ElideRight
                         }
+
+                        Rectangle {
+                            id: manualUpdateCmdCard
+                            objectName: "manualUpdateCmdCard"
+                            Layout.fillWidth: true
+                            visible: backend.clientUpdateManualCommand.length > 0
+                            implicitHeight: manualCmdCol.implicitHeight + 18
+                            radius: 8
+                            clip: true
+                            color: theme.darkerBackground
+                            border.width: 1
+                            border.color: theme.muted
+
+                            ColumnLayout {
+                                id: manualCmdCol
+                                anchors.fill: parent
+                                anchors.margins: 9
+                                spacing: 8
+
+                                Text {
+                                    id: manualUpdateCmdText
+                                    objectName: "manualUpdateCmdText"
+                                    Layout.fillWidth: true
+                                    textFormat: Text.PlainText
+                                    text: backend.clientUpdateManualCommand
+                                    font.family: "monospace"
+                                    font.pixelSize: theme.fontSize - 3
+                                    color: theme.brightForeground
+                                    wrapMode: Text.WrapAnywhere
+                                    maximumLineCount: 3
+                                    elide: Text.ElideRight
+                                }
+
+                                Rectangle {
+                                    id: copyClientUpdateCommandBtn
+                                    objectName: "copyClientUpdateCommandBtn"
+                                    Layout.alignment: Qt.AlignRight
+                                    Layout.preferredHeight: 30
+                                    Layout.preferredWidth: Math.min(copyCmdTxt.implicitWidth + 24, manualCmdCol.width)
+                                    Layout.maximumWidth: manualCmdCol.width
+                                    height: 30
+                                    implicitWidth: copyCmdTxt.implicitWidth + 24
+                                    radius: 7
+                                    color: theme.accent
+                                    Text {
+                                        id: copyCmdTxt
+                                        anchors.fill: parent
+                                        anchors.leftMargin: 10
+                                        anchors.rightMargin: 10
+                                        horizontalAlignment: Text.AlignHCenter
+                                        verticalAlignment: Text.AlignVCenter
+                                        elide: Text.ElideRight
+                                        text: i18n.tr("Copy Update Command")
+                                        font.pixelSize: theme.fontSize - 2
+                                        font.bold: true
+                                        color: theme.onAccent
+                                    }
+                                    MouseArea {
+                                        anchors.fill: parent
+                                        cursorShape: Qt.PointingHandCursor
+                                        onClicked: backend.copyClientUpdateCommand()
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
 

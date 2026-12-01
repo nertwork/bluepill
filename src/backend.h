@@ -102,6 +102,8 @@ struct ClientUpdateEnv {
     QString aurHelper;       // "yay", "paru", or empty
     bool hasTerminal = false;
     bool bluepillBinInstalled = false;
+    bool noNewPrivs = false;
+    bool hasPrivilegeEscapeEnv = false;
     QString winInstallerUrl;
     QString archUrl;
     QString debUrl;
@@ -116,6 +118,25 @@ struct ClientUpdateStrategy {
     QString assetUrl;
     QString aurHelper;
     QString aurPackage;
+};
+
+struct LinuxTerminalLaunchEnv {
+    bool noNewPrivs = false;
+    QString terminalPath;
+    QString systemdRunPath;
+    bool systemdUserCanEscape = false;
+    QString uwsmPath;
+    bool uwsmCanEscape = false;
+    QString hyprctlPath;
+    bool hyprctlCanEscape = false;
+};
+
+struct LinuxTerminalLaunchPlan {
+    bool canLaunch = false;
+    bool usesWrapper = false;
+    QString launcherKind;    // "direct", "systemd-run", "uwsm", "hyprctl", "blocked-nonewprivs", "no-terminal"
+    QString program;
+    QStringList args;
 };
 
 class VariantMapListModel : public QAbstractListModel {
@@ -271,6 +292,7 @@ class Backend : public QObject {
     Q_PROPERTY(bool anyUpdateAvailable READ anyUpdateAvailable NOTIFY updateStateChanged)
     Q_PROPERTY(bool silentAutoUpdateSupported READ silentAutoUpdateSupported NOTIFY updateStateChanged)
     Q_PROPERTY(QString clientUpdateMethod READ clientUpdateMethod NOTIFY updateStateChanged)
+    Q_PROPERTY(QString clientUpdateManualCommand READ clientUpdateManualCommand NOTIFY updateStateChanged)
     Q_PROPERTY(QVariantList tailscaleRelays READ tailscaleRelays NOTIFY tailscaleRelaysChanged)
     Q_PROPERTY(QString tailscaleStatus READ tailscaleStatus NOTIFY tailscaleRelaysChanged)
     Q_PROPERTY(bool tailscaleScanning READ tailscaleScanning NOTIFY tailscaleRelaysChanged)
@@ -597,6 +619,7 @@ public:
     void setCloudWebBaseUrlForTest(const QString &url) { m_cloudWebBaseOverride = url; }
     void setCloudApiBaseUrlForTest(const QString &url) { m_cloudApiBaseOverride = url; }
     void setSuppressDesktopBrowserOpenForTest(bool suppress) { m_suppressDesktopBrowserOpen = suppress; }
+    void setSuppressRestartForTest(bool suppress) { m_suppressRestartForTest = suppress; }
     quint16 cloudSignInListenPortForTest() const { return m_cloudAuthServer ? m_cloudAuthServer->serverPort() : 0; }
     QString cloudSignInExpectedStateForTest() const { return m_cloudSignInExpectedState; }
     bool autoUpdateCheckEnabled() const { return m_autoUpdateCheckEnabled; }
@@ -614,7 +637,13 @@ public:
     bool anyUpdateAvailable() const { return clientUpdateAvailable() || serverUpdateAvailable(); }
     bool silentAutoUpdateSupported() const;
     QString clientUpdateMethod() const;
+    QString clientUpdateManualCommand() const { return m_clientUpdateManualCommand; }
     static ClientUpdateStrategy detectClientUpdateStrategy(const ClientUpdateEnv &env);
+    static bool parseNoNewPrivsStatus(const QByteArray &statusContent);
+    static bool hasNoNewPrivs();
+    static bool hasSystemdUserBusEnv(const QString &xdgRuntimeDir, const QString &dbusSessionBusAddress);
+    static QStringList linuxTerminalCommandArgs(const QString &termPath, const QString &script);
+    static LinuxTerminalLaunchPlan buildLinuxTerminalLaunchPlan(const LinuxTerminalLaunchEnv &env, const QString &script);
     static QHash<QString, QString> parseSha256Sums(const QByteArray &content);
     static bool isTrustedUpdateUrl(const QUrl &url, bool allowLocalhostForTest = false);
     static bool isValidSemverVersion(const QString &version);
@@ -625,11 +654,21 @@ public:
     Q_INVOKABLE static int compareSemver(const QString &a, const QString &b);
     Q_INVOKABLE void checkForUpdatesNow();
     Q_INVOKABLE void confirmClientUpdate();
+    Q_INVOKABLE void copyClientUpdateCommand();
     Q_INVOKABLE bool confirmServerUpdate(bool confirmed = false);
     void setUpdatesFeedUrlForTest(const QString &url) { m_updatesFeedUrlOverride = url; }
     void setAllowLocalhostCloudForTest(bool allow) { m_allowLocalhostCloudForTest = allow; }
     void setAllowLocalhostUpdatesForTest(bool allow) { m_allowLocalhostUpdatesForTest = allow; }
     void setAllowLocalhostLinkPreviewForTest(bool allow) { m_allowLocalhostLinkPreviewForTest = allow; }
+    void setNoNewPrivsOverrideForTest(std::optional<bool> overrideVal) { m_noNewPrivsOverrideForTest = overrideVal; }
+    void setLinuxTerminalLaunchEnvOverrideForTest(std::optional<LinuxTerminalLaunchEnv> env) {
+        m_linuxTerminalLaunchEnvOverrideForTest = std::move(env);
+    }
+    void launchLinuxCommandInTerminalForTest(const QString &shellCmd,
+                                             const std::shared_ptr<QTemporaryDir> &tempDir,
+                                             const QString &statusDesc) {
+        launchLinuxCommandInTerminal(shellCmd, tempDir, statusDesc);
+    }
     void fetchLinkPreviewForTest(const QString &msgGuid, const QString &url) { fetchLinkPreview(msgGuid, url); }
     static bool isPathWithinDirForTest(const QString &path, const QString &dir);
     static void clearVerifiedTailnetHostsForTest();
@@ -851,6 +890,8 @@ public:
     static QString normalizeServiceName(const QString &raw);
     void reconcileUnreadMessagesForTest(const QJsonArray &unreadMessages);
     void reconcileChatMessagesForTest(const QString &chatGuid, const QJsonArray &serverMessages);
+    void reconcileGlobalMessagesWindowForTest(const QSet<QString> &serverGuids, qint64 floorMs, quint64 obsSeqAtDispatch = 0);
+    quint64 deliveryObservationCounterForTest() const { return m_deliveryObservationCounter; }
     void handleSocketIoPayloadForTest(const QByteArray &rawPayload);
     void pollDeltaForTest() { pollDelta(); }
     void fetchServerInfoForTest() { fetchServerInfo(); }
@@ -1001,7 +1042,10 @@ private:
     void reconcileServerUnreadMessages(const QJsonArray &unreadMessages);
     void pollDelta();
     void loadChatMessages(const QString &chatGuid);
-    void reconcileChatMessages(const QString &chatGuid, const QJsonArray &serverMessages, bool isFullWindow = true);
+    void reconcileChatMessages(const QString &chatGuid, const QJsonArray &serverMessages, bool isFullWindow = true, quint64 obsSeqAtDispatch = 0);
+    void reconcileGlobalMessagesWindow(const QSet<QString> &serverGuids, qint64 floorMs, quint64 obsSeqAtDispatch = 0);
+    bool removeMessageFromCacheByGuid(const QString &msgGuid, const QString &chatGuid = QString(), bool markPermanentTombstone = false);
+    void removeChatFromCacheByGuid(const QString &chatGuid);
     void refreshChatPreviewFromCache(const QString &chatGuid);
     QString deletedMessagesFilePath() const;
     void loadDeletedMessagesFile();
@@ -1146,10 +1190,13 @@ private:
     bool m_serverUpdateApplying = false;
     bool m_initialCloudUpdateChecked = false;
     QString m_updateStatusText;
+    QString m_clientUpdateManualCommand;
     QString m_updatesFeedUrlOverride;
     bool m_allowLocalhostCloudForTest = false;
     bool m_allowLocalhostUpdatesForTest = false;
     bool m_allowLocalhostLinkPreviewForTest = false;
+    std::optional<bool> m_noNewPrivsOverrideForTest;
+    std::optional<LinuxTerminalLaunchEnv> m_linuxTerminalLaunchEnvOverrideForTest;
     QTimer m_cloudUpdateTimer;
     QTimer m_serverUpdatePollTimer;
     int m_serverUpdatePollAttempts = 0;
@@ -1157,6 +1204,8 @@ private:
     QString m_serverUpdateTargetVersion;
     quint64 m_serverUpdatePollGen = 0;
     quint64 m_clientUpdateGen = 0;
+    bool effectiveNoNewPrivs() const;
+    LinuxTerminalLaunchEnv currentLinuxTerminalLaunchEnv() const;
     ClientUpdateEnv currentClientUpdateEnv() const;
     void downloadVerifiedClientPackage(const QString &assetUrl,
                                        const QString &checksumsUrl,
@@ -1180,6 +1229,7 @@ private:
     QString m_cloudWebBaseOverride;
     QString m_cloudApiBaseOverride;
     bool m_suppressDesktopBrowserOpen = false;
+    bool m_suppressRestartForTest = false;
     QPointer<QTcpServer> m_cloudAuthServer;
     QPointer<QNetworkReply> m_cloudExchangeReply;
     QTimer m_cloudSignInTimeoutTimer;
@@ -1206,6 +1256,10 @@ private:
     bool m_hasExplicitOnboardingCompleted = false;
     bool m_syncingHistory = false;
     int m_historySyncGeneration = 0;
+    quint64 m_historySyncObsSeq = 0;
+    qint64 m_historySyncAfterMs = 0;
+    qint64 m_historySyncOldestTs = 0;
+    QSet<QString> m_historySyncServerGuids;
     bool m_stayOnHomePage = false;
     QList<QVariantMap> m_macPins;          // from GET /api/v1/pinned
     QSet<QString> m_unpinnedMacChats;      // Mac pins hidden here
