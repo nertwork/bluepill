@@ -203,13 +203,40 @@ static QString lookupCachedAttachmentPath(const QHash<QString, QString> &cache, 
     return QString();
 }
 
+static bool isNonNativeImageExt(const QString &path) {
+    const QString lower = path.toLower();
+    return lower.endsWith(QStringLiteral(".heic")) ||
+           lower.endsWith(QStringLiteral(".heif")) ||
+           lower.endsWith(QStringLiteral(".heics")) ||
+           lower.endsWith(QStringLiteral(".avif")) ||
+           lower.endsWith(QStringLiteral(".tiff")) ||
+           lower.endsWith(QStringLiteral(".tif")) ||
+           lower.endsWith(QStringLiteral(".bmp"));
+}
+
+static int legacyJpgSidecarExtLen(const QString &path) {
+    if (path.endsWith(QStringLiteral(".jpeg"), Qt::CaseInsensitive)) return 5;
+    if (path.endsWith(QStringLiteral(".jpg"), Qt::CaseInsensitive)) return 4;
+    return 0;
+}
+
 static void insertCachedAttachmentPath(QHash<QString, QString> &cache, const QString &key, const QString &path) {
     if (key.isEmpty() || path.isEmpty()) return;
-    const bool isJpg = path.endsWith(QStringLiteral(".jpg"), Qt::CaseInsensitive) ||
-                       path.endsWith(QStringLiteral(".jpeg"), Qt::CaseInsensitive);
+    const bool isJpg = legacyJpgSidecarExtLen(path) > 0;
+    const bool isMedia = Backend::isVideoAttachment(QString(), path) ||
+                         Backend::isAudioAttachment(QString(), path);
     auto putKey = [&](const QString &k) {
         if (k.size() < 6) return;
-        if (!cache.contains(k) || isJpg) {
+        const QString existing = cache.value(k);
+        if (existing.isEmpty()) {
+            cache.insert(k, path);
+            return;
+        }
+        if (isJpg && isNonNativeImageExt(existing)) {
+            cache.insert(k, path);
+            return;
+        }
+        if (isMedia && legacyJpgSidecarExtLen(existing) > 0) {
             cache.insert(k, path);
         }
     };
@@ -223,6 +250,52 @@ static void insertCachedAttachmentPath(QHash<QString, QString> &cache, const QSt
             putKey(bare.left(11));
         }
     }
+}
+
+static void removeCachedAttachmentPath(QHash<QString, QString> &cache,
+                                       const QString &key,
+                                       const QString &expectedPath = QString()) {
+    if (key.isEmpty()) return;
+    auto dropKey = [&](const QString &k) {
+        if (k.size() < 6) return;
+        if (expectedPath.isEmpty() || cache.value(k) == expectedPath) {
+            cache.remove(k);
+        }
+    };
+    dropKey(key);
+    dropKey(key.left(16));
+    const QString bare = stripAttachmentGuidPrefix(key);
+    if (!bare.isEmpty()) {
+        dropKey(bare);
+        dropKey(bare.left(16));
+        if (bare.size() >= 11) {
+            dropKey(bare.left(11));
+        }
+    }
+}
+
+static QString resolveOrRepairCachedAttachmentPath(QHash<QString, QString> &cache,
+                                                   const QString &guid,
+                                                   const QString &transferName) {
+    const QString cached = lookupCachedAttachmentPath(cache, guid);
+    if (!cached.isEmpty() &&
+        Backend::isVideoAttachment(QString(), transferName) &&
+        !Backend::isVideoAttachment(QString(), cached)) {
+        const int extLen = legacyJpgSidecarExtLen(cached);
+        if (extLen > 0) {
+            const QString stem = cached.left(cached.size() - extLen);
+            if (Backend::isVideoAttachment(QString(), stem) &&
+                QFileInfo::exists(stem) &&
+                QFileInfo(stem).size() >= 100) {
+                removeCachedAttachmentPath(cache, guid, cached);
+                insertCachedAttachmentPath(cache, guid, stem);
+                return stem;
+            }
+        }
+        removeCachedAttachmentPath(cache, guid, cached);
+        return QString();
+    }
+    return cached;
 }
 #include <QCryptographicHash>
 #include <QElapsedTimer>
@@ -1522,6 +1595,23 @@ void Backend::indexCachedAttachmentsOnDisk() {
         }
         QString path = fi.absoluteFilePath();
         const QString lower = path.toLower();
+
+        // Skip and self-heal legacy video/audio .jpg/.jpeg sidecars (e.g. .mov.jpg)
+        const int legacyJpgExtLen = legacyJpgSidecarExtLen(path);
+        if (legacyJpgExtLen > 0) {
+            const QString stem = path.left(path.size() - legacyJpgExtLen);
+            if (isVideoAttachment(QString(), stem) || isAudioAttachment(QString(), stem)) {
+                const QString posterPath = stem + QStringLiteral(".poster.jpg");
+                if (QFileInfo::exists(stem) && !QFileInfo::exists(posterPath)) {
+                    if (!QFile::rename(path, posterPath)) {
+                        QFile::remove(path);
+                    }
+                } else {
+                    QFile::remove(path);
+                }
+                continue;
+            }
+        }
 
         QByteArray hdr;
         QFile hdrFile(path);
@@ -15798,7 +15888,7 @@ bool Backend::isBlockedExecutableAttachment(const QString &filePathOrName) {
 
 void Backend::openAttachmentExternally(const QString &guid, const QString &transferName) {
     if (guid.isEmpty()) return;
-    const QString filePath = lookupCachedAttachmentPath(m_attachmentPaths, guid);
+    const QString filePath = resolveOrRepairCachedAttachmentPath(m_attachmentPaths, guid, transferName);
     if (!filePath.isEmpty() && QFileInfo::exists(filePath)) {
         if (isBlockedExecutableAttachment(filePath) || isBlockedExecutableAttachment(transferName)) {
             const QString displayName = QFileInfo(filePath).fileName();
@@ -15843,7 +15933,7 @@ void Backend::openAttachment(const QString &guid, const QString &transferName) {
 
 QString Backend::attachmentStreamUrl(const QString &guid, const QString &transferName) {
     if (guid.isEmpty()) return QString();
-    const QString cached = lookupCachedAttachmentPath(m_attachmentPaths, guid);
+    const QString cached = resolveOrRepairCachedAttachmentPath(m_attachmentPaths, guid, transferName);
     if (!cached.isEmpty() && QFileInfo::exists(cached) && QFileInfo(cached).size() >= 100) {
         return QUrl::fromLocalFile(cached).toString();
     }

@@ -35,6 +35,9 @@ Item {
         if (player.playbackState === MediaPlayer.PlayingState) {
             player.pause()
         } else {
+            if (player.mediaStatus === MediaPlayer.EndOfMedia) {
+                player.position = 0
+            }
             player.play()
         }
     }

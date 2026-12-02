@@ -15265,6 +15265,107 @@ private slots:
         QVERIFY(QFile::exists(QStringLiteral(":/VideoPlayerView.qml")));
     }
 
+    void testLegacyVideoJpgSidecarSelfHealingAndPrecedence() {
+        QTemporaryDir tempDir;
+        QVERIFY(tempDir.isValid());
+        ScopedTestHome testHome(tempDir.path());
+
+        const QString attDirPath = tempDir.filePath(QStringLiteral(".cache/imsg/attachments"));
+        QVERIFY(QDir().mkpath(attDirPath));
+
+        const QByteArray movHdr = QByteArray("\x00\x00\x00\x14""ftypqt  ", 12) + QByteArray(128, 'M');
+        const QByteArray mp4Hdr = QByteArray("\x00\x00\x00\x18""ftypisom", 12) + QByteArray(128, 'V');
+        const QByteArray heicHdr = QByteArray("\x00\x00\x00\x18""ftypheic", 12) + QByteArray(128, 'H');
+        const QByteArray fakeJpg = QByteArray("\xFF\xD8\xFF\xE0", 4) + QByteArray(200, 'J');
+        const QByteArray fakePosterJpg = QByteArray("\xFF\xD8\xFF\xE0", 4) + QByteArray(220, 'P');
+
+        // Case 1: Both <guid>_clip.mov and stale <guid>_clip.mov.jpg present (no .poster.jpg yet)
+        const QString guidMov = QStringLiteral("vidmovleg0000001");
+        const QString movPath = attDirPath + QStringLiteral("/%1_clip.mov").arg(guidMov);
+        const QString movLegacyJpg = movPath + QStringLiteral(".jpg");
+        const QString movPoster = movPath + QStringLiteral(".poster.jpg");
+        {
+            QFile fMov(movPath);
+            QVERIFY(fMov.open(QIODevice::WriteOnly));
+            QCOMPARE(fMov.write(movHdr), qint64(movHdr.size()));
+            QFile fJpg(movLegacyJpg);
+            QVERIFY(fJpg.open(QIODevice::WriteOnly));
+            QCOMPARE(fJpg.write(fakeJpg), qint64(fakeJpg.size()));
+        }
+
+        // Case 2: Both <guid>_clip.mp4 and stale <guid>_clip.mp4.jpg present alongside existing .poster.jpg
+        const QString guidMp4 = QStringLiteral("vidmp4leg0000002");
+        const QString mp4Path = attDirPath + QStringLiteral("/%1_clip.mp4").arg(guidMp4);
+        const QString mp4LegacyJpg = mp4Path + QStringLiteral(".jpg");
+        const QString mp4Poster = mp4Path + QStringLiteral(".poster.jpg");
+        {
+            QFile fMp4(mp4Path);
+            QVERIFY(fMp4.open(QIODevice::WriteOnly));
+            QCOMPARE(fMp4.write(mp4Hdr), qint64(mp4Hdr.size()));
+            QFile fJpg(mp4LegacyJpg);
+            QVERIFY(fJpg.open(QIODevice::WriteOnly));
+            QCOMPARE(fJpg.write(fakeJpg), qint64(fakeJpg.size()));
+            QFile fPoster(mp4Poster);
+            QVERIFY(fPoster.open(QIODevice::WriteOnly));
+            QCOMPARE(fPoster.write(fakePosterJpg), qint64(fakePosterJpg.size()));
+        }
+
+        // Case 3: Orphan stale <guid>_orphan.mov.jpg with no underlying .mov
+        const QString guidOrphan = QStringLiteral("vidorphleg000003");
+        const QString orphanLegacyJpg = attDirPath + QStringLiteral("/%1_orphan.mov.jpg").arg(guidOrphan);
+        {
+            QFile fOrphan(orphanLegacyJpg);
+            QVERIFY(fOrphan.open(QIODevice::WriteOnly));
+            QCOMPARE(fOrphan.write(fakeJpg), qint64(fakeJpg.size()));
+        }
+
+        // Case 4: Non-native image .heic + .heic.jpg still resolves to .heic.jpg
+        const QString guidHeic = QStringLiteral("imgheicleg000004");
+        const QString heicPath = attDirPath + QStringLiteral("/%1_photo.heic").arg(guidHeic);
+        const QString heicJpg = heicPath + QStringLiteral(".jpg");
+        {
+            QFile fHeic(heicPath);
+            QVERIFY(fHeic.open(QIODevice::WriteOnly));
+            QCOMPARE(fHeic.write(heicHdr), qint64(heicHdr.size()));
+            QFile fJpg(heicJpg);
+            QVERIFY(fJpg.open(QIODevice::WriteOnly));
+            QCOMPARE(fJpg.write(fakeJpg), qint64(fakeJpg.size()));
+        }
+
+        Backend b(false);
+        b.setStateFilePath(tempDir.filePath(QStringLiteral("state_legacy_vid.json")));
+        b.setConfigFilePath(tempDir.filePath(QStringLiteral("config_legacy_vid.json")));
+        b.setSuppressDesktopBrowserOpenForTest(true);
+        b.indexCachedAttachmentsOnDiskForTest();
+
+        // Case 1 assertions: resolves to .mov (never .mov.jpg), legacy sidecar migrated to .poster.jpg
+        const QString movCachedUrl = b.cachedAttachmentUrl(guidMov);
+        const QString movStreamUrl = b.attachmentStreamUrl(guidMov, QStringLiteral("clip.mov"));
+        QVERIFY(movCachedUrl.endsWith(QStringLiteral("_clip.mov")));
+        QVERIFY(!movCachedUrl.endsWith(QStringLiteral(".mov.jpg")));
+        QCOMPARE(movStreamUrl, movCachedUrl);
+        QVERIFY(!QFileInfo::exists(movLegacyJpg));
+        QVERIFY(QFileInfo::exists(movPoster));
+        QVERIFY(b.attachmentPosterUrl(guidMov).endsWith(QStringLiteral("_clip.mov.poster.jpg")));
+
+        // Case 2 assertions: resolves to .mp4, stale .mp4.jpg removed, existing .poster.jpg preserved
+        const QString mp4CachedUrl = b.cachedAttachmentUrl(guidMp4);
+        const QString mp4StreamUrl = b.attachmentStreamUrl(guidMp4, QStringLiteral("clip.mp4"));
+        QVERIFY(mp4CachedUrl.endsWith(QStringLiteral("_clip.mp4")));
+        QVERIFY(!mp4CachedUrl.endsWith(QStringLiteral(".mp4.jpg")));
+        QCOMPARE(mp4StreamUrl, mp4CachedUrl);
+        QVERIFY(!QFileInfo::exists(mp4LegacyJpg));
+        QCOMPARE(QFileInfo(mp4Poster).size(), qint64(fakePosterJpg.size()));
+
+        // Case 3 assertions: orphan .mov.jpg removed and not indexed
+        QVERIFY(!QFileInfo::exists(orphanLegacyJpg));
+        QCOMPARE(b.cachedAttachmentUrl(guidOrphan), QString());
+
+        // Case 4 assertions: .heic.jpg conversion still takes precedence over .heic
+        const QString heicCachedUrl = b.cachedAttachmentUrl(guidHeic);
+        QVERIFY(heicCachedUrl.endsWith(QStringLiteral("_photo.heic.jpg")));
+    }
+
 };
 
 QTEST_MAIN(ImsgTests)
