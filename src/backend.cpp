@@ -3723,6 +3723,22 @@ QStringList Backend::windowsInstallerArgs(bool silent) {
     };
 }
 
+QStringList Backend::archPacmanUpgradeArgs(const QString &pkgPath) {
+    // --ask 4 (ALPM_QUESTION_CONFLICT_PKG) lets --noconfirm replace conflicting bluepill-bin with bluepill.
+    return {
+        QStringLiteral("pacman"),
+        QStringLiteral("-U"),
+        QStringLiteral("--noconfirm"),
+        QStringLiteral("--ask"),
+        QStringLiteral("4"),
+        pkgPath,
+    };
+}
+
+QString Backend::archPacmanUpgradeCommand(const QString &pkgPath) {
+    return QStringLiteral("sudo pacman -U --noconfirm --ask 4 %1").arg(shellSingleQuote(pkgPath));
+}
+
 QString Backend::clientUpdateMethod() const {
     return detectClientUpdateStrategy(currentClientUpdateEnv()).methodLabel;
 }
@@ -4514,8 +4530,8 @@ void Backend::confirmClientUpdate() {
                 installLinuxPackageWithPkexecOrTerminal(
                     tmpPath,
                     tempDir,
-                    {QStringLiteral("pacman"), QStringLiteral("-U"), QStringLiteral("--noconfirm"), tmpPath},
-                    QStringLiteral("sudo pacman -U --noconfirm %1").arg(shellSingleQuote(tmpPath)));
+                    archPacmanUpgradeArgs(tmpPath),
+                    archPacmanUpgradeCommand(tmpPath));
             });
         return;
     }

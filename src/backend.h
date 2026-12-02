@@ -658,6 +658,8 @@ public:
     QString clientUpdateMethod() const;
     QString clientUpdateManualCommand() const { return m_clientUpdateManualCommand; }
     static ClientUpdateStrategy detectClientUpdateStrategy(const ClientUpdateEnv &env);
+    static QStringList archPacmanUpgradeArgs(const QString &pkgPath);
+    static QString archPacmanUpgradeCommand(const QString &pkgPath);
     static bool parseNoNewPrivsStatus(const QByteArray &statusContent);
     static bool hasNoNewPrivs();
     static bool hasSystemdUserBusEnv(const QString &xdgRuntimeDir, const QString &dbusSessionBusAddress);

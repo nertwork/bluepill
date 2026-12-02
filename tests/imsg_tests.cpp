@@ -11936,6 +11936,22 @@ private slots:
             QCOMPARE(sEscaped.kind, QStringLiteral("arch-aur"));
             QCOMPARE(sEscaped.silentSupported, true);
         }
+
+        // 9. Arch pacman -U command includes --ask 4 so --noconfirm cleanly replaces bluepill-bin
+        {
+            const QString pkgPath = QStringLiteral("/tmp/bluepill-upd/bluepill-1.2.19-1-x86_64.pkg.tar.zst");
+            const QStringList expectedArgs{
+                QStringLiteral("pacman"),
+                QStringLiteral("-U"),
+                QStringLiteral("--noconfirm"),
+                QStringLiteral("--ask"),
+                QStringLiteral("4"),
+                pkgPath,
+            };
+            QCOMPARE(Backend::archPacmanUpgradeArgs(pkgPath), expectedArgs);
+            QCOMPARE(Backend::archPacmanUpgradeCommand(pkgPath),
+                     QStringLiteral("sudo pacman -U --noconfirm --ask 4 '%1'").arg(pkgPath));
+        }
     }
 
     void testNoNewPrivsStatusParsingAndLaunchPlan() {

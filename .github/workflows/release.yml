@@ -322,13 +322,94 @@ jobs:
           sha256sum * > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
+      - name: Generate Release Notes from CHANGELOG.md
+        id: release-notes
+        env:
+          VER: ${{ needs.verify-release-version.outputs.version }}
+          TAG: ${{ needs.verify-release-version.outputs.tag }}
+        run: |
+          python3 - <<'PY'
+          import os, pathlib, re, subprocess, textwrap
+
+          ver = os.environ["VER"]
+          tag = os.environ["TAG"]
+          gh_out = pathlib.Path(os.environ["GITHUB_OUTPUT"])
+          changelog = pathlib.Path("CHANGELOG.md")
+          notes = ""
+          if changelog.exists():
+              text = changelog.read_text(encoding="utf-8")
+              m = re.search(
+                  rf"^## \[{re.escape(ver)}\][^\n]*\n(.*?)(?=^## \[|\Z)",
+                  text,
+                  re.M | re.S,
+              )
+              if m:
+                  notes = m.group(1).strip()
+
+          if not notes:
+              with gh_out.open("a", encoding="utf-8") as f:
+                  f.write("has_notes=false\n")
+                  f.write("body_path=\n")
+              print(f"::notice ::No CHANGELOG.md entry found for {ver}; falling back to GitHub auto-generated notes.")
+              raise SystemExit(0)
+
+          prev_tag = subprocess.run(
+              ["git", "describe", "--tags", "--match", "v*", "--abbrev=0", f"{tag}^"],
+              capture_output=True,
+              text=True,
+          ).stdout.strip()
+          dl = f"https://github.com/nertwork/bluepill/releases/download/{tag}"
+          compare_line = (
+              f"- **Full Changelog:** https://github.com/nertwork/bluepill/compare/{prev_tag}...{tag}\n"
+              if prev_tag
+              else ""
+          )
+          install_block = textwrap.dedent(f"""
+          ---
+
+          ### Install & Upgrade
+
+          - **macOS Relay (`bluepill-server` via Homebrew):**
+            ```bash
+            brew upgrade nertwork/tap/bluepill && brew services restart bluepill
+            # Fresh install: brew install nertwork/tap/bluepill && bluepill-server login && brew services start bluepill
+            ```
+          - **Arch Linux / Omarchy (AUR):**
+            ```bash
+            yay -S bluepill-bin   # or: yay -S bluepill (build from source)
+            ```
+          - **Debian / Ubuntu (`.deb`):**
+            ```bash
+            curl -fsSLO {dl}/bluepill_{ver}_amd64.deb && sudo apt install ./bluepill_{ver}_amd64.deb
+            ```
+          - **Fedora / RHEL (`.rpm`):**
+            ```bash
+            curl -fsSLO {dl}/bluepill-{ver}-1.x86_64.rpm && sudo dnf install ./bluepill-{ver}-1.x86_64.rpm
+            ```
+          - **Windows (`x86_64` `.exe`):** Download [`BluePill-Setup-{ver}-win64.exe`]({dl}/BluePill-Setup-{ver}-win64.exe) *(per-user standalone installer, no UAC prompt)*.
+
+          ### Verification & Changelog
+
+          - **SHA256 Checksums:** [`SHA256SUMS.txt`]({dl}/SHA256SUMS.txt)
+          """).strip()
+
+          body = f"## BluePill {tag}\n\n{notes}\n\n{install_block}\n{compare_line}".strip() + "\n"
+          out_path = pathlib.Path("/tmp/release_notes.md")
+          out_path.write_text(body, encoding="utf-8")
+          with gh_out.open("a", encoding="utf-8") as f:
+              f.write("has_notes=true\n")
+              f.write(f"body_path={out_path}\n")
+          print(f"Prepared release notes at {out_path} ({len(body)} chars)")
+          PY
+
       - name: Upload Release Assets
         uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ needs.verify-release-version.outputs.tag }}
           files: |
             dist/*
-          generate_release_notes: true
+          body_path: ${{ steps.release-notes.outputs.body_path }}
+          generate_release_notes: ${{ steps.release-notes.outputs.has_notes != 'true' }}
 
       - name: Optional Sync to Homebrew Tap
         env:
