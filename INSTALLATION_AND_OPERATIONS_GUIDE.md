@@ -426,7 +426,7 @@ brew install nertwork/tap/bluepill
 
 # Verify binary installation
 bluepill-server --version
-# Output: bluepill-server 1.2.18
+# Output: bluepill-server 1.2.19
 
 # Link your Mac to BluePill Cloud (opens https://bluepill.app/portal) & start service
 bluepill-server login
