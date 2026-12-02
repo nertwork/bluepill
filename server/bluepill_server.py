@@ -4494,6 +4494,10 @@ end run
         digest = hashlib.sha256(sig.encode("utf-8")).hexdigest()[:24]
         cached_poster = os.path.join(self.icloud_photos_cache_dir, f"{digest}.poster.jpg")
         if os.path.exists(cached_poster) and os.path.getsize(cached_poster) >= 64:
+            with self._photos_cache_lock:
+                if len(self._photos_converted_cache_paths) > 4096:
+                    self._photos_converted_cache_paths.clear()
+                self._photos_converted_cache_paths.setdefault(resolved_src, set()).add(cached_poster)
             return cached_poster, "image/jpeg"
         tmp_jpg = ""
         try:
@@ -4571,6 +4575,10 @@ end run
                 os.chmod(tmp_jpg, 0o600)
                 os.replace(tmp_jpg, cached_poster)
                 tmp_jpg = ""
+                with self._photos_cache_lock:
+                    if len(self._photos_converted_cache_paths) > 4096:
+                        self._photos_converted_cache_paths.clear()
+                    self._photos_converted_cache_paths.setdefault(resolved_src, set()).add(cached_poster)
                 return cached_poster, "image/jpeg"
         finally:
             if tmp_jpg and os.path.exists(tmp_jpg):
@@ -4705,6 +4713,8 @@ end run
                     preview_only=preview_only,
                 )
         eff_photos = bool(allow_photos_library and self.enable_photos)
+        if eff_photos and clean_guid in self._read_deleted_photo_ids():
+            return None
         if eff_photos and preview_only:
             with self._photos_cache_lock:
                 poster_cached = self._photos_poster_cache.get(clean_guid)
@@ -4735,7 +4745,7 @@ end run
             photos_resolved = self._resolve_photos_library_asset(clean_guid, preview_only=preview_only)
             if not photos_resolved:
                 return None
-            return self._finalize_resolved_attachment(
+            finalized = self._finalize_resolved_attachment(
                 photos_resolved[0],
                 photos_resolved[1],
                 convert_heic=convert_heic,
@@ -4743,6 +4753,9 @@ end run
                 transcode_audio=transcode_audio,
                 preview_only=preview_only,
             )
+            if preview_only and finalized and finalized[1] == "image/jpeg":
+                self._cache_photos_entry(self._photos_poster_cache, clean_guid, finalized)
+            return finalized
         conn = self._open_chat_db()
         try:
             suffix_uuid = clean_guid.split("_")[-1] if "_" in clean_guid else clean_guid
@@ -4786,7 +4799,7 @@ end run
                 photos_resolved = self._resolve_photos_library_asset(clean_guid, preview_only=preview_only)
                 if not photos_resolved:
                     return None
-                return self._finalize_resolved_attachment(
+                finalized = self._finalize_resolved_attachment(
                     photos_resolved[0],
                     photos_resolved[1],
                     convert_heic=convert_heic,
@@ -4794,6 +4807,9 @@ end run
                     transcode_audio=transcode_audio,
                     preview_only=preview_only,
                 )
+                if preview_only and finalized and finalized[1] == "image/jpeg":
+                    self._cache_photos_entry(self._photos_poster_cache, clean_guid, finalized)
+                return finalized
             raw_path = os.path.expanduser(str(row["filename"] or ""))
             real_path = os.path.realpath(raw_path) if raw_path else ""
             if not real_path or not os.path.exists(real_path) or not self._is_allowed_attachment_path(real_path):
@@ -8383,38 +8399,41 @@ end run
             try:
                 pconn = sqlite3.connect(f"file:{urllib.parse.quote(os.path.abspath(photos_db))}?mode=ro", uri=True)
                 try:
-                    if not deleted_photo_ids:
-                        row = pconn.execute(
-                            """
-                            SELECT count(*) FROM ZASSET
-                            WHERE ZFILENAME IS NOT NULL
-                              AND (ZTRASHEDSTATE IS NULL OR ZTRASHEDSTATE = 0)
-                              AND (
-                                ZUNIFORMTYPEIDENTIFIER IS NULL
-                                OR LOWER(ZUNIFORMTYPEIDENTIFIER) NOT LIKE '%audio%'
-                              )
-                            """
-                        ).fetchone()
-                        if row and row[0]:
-                            total += int(row[0])
-                    else:
-                        rows = pconn.execute(
-                            """
-                            SELECT ZUUID FROM ZASSET
-                            WHERE ZFILENAME IS NOT NULL
-                              AND (ZTRASHEDSTATE IS NULL OR ZTRASHEDSTATE = 0)
-                              AND (
-                                ZUNIFORMTYPEIDENTIFIER IS NULL
-                                OR LOWER(ZUNIFORMTYPEIDENTIFIER) NOT LIKE '%audio%'
-                              )
-                            """
-                        ).fetchall()
-                        total += sum(
-                            1
-                            for r in rows
-                            if str(r[0] or "").strip()
-                            and str(r[0] or "").strip() not in deleted_photo_ids
-                        )
+                    row = pconn.execute(
+                        """
+                        SELECT count(*) FROM ZASSET
+                        WHERE ZFILENAME IS NOT NULL
+                          AND (ZTRASHEDSTATE IS NULL OR ZTRASHEDSTATE = 0)
+                          AND (
+                            ZUNIFORMTYPEIDENTIFIER IS NULL
+                            OR LOWER(ZUNIFORMTYPEIDENTIFIER) NOT LIKE '%audio%'
+                          )
+                        """
+                    ).fetchone()
+                    lib_total = int(row[0]) if (row and row[0]) else 0
+                    if deleted_photo_ids and lib_total > 0:
+                        del_list = sorted(deleted_photo_ids)
+                        deleted_in_lib = 0
+                        for i in range(0, len(del_list), 500):
+                            chunk = del_list[i : i + 500]
+                            ph = ",".join("?" for _ in chunk)
+                            drow = pconn.execute(
+                                f"""
+                                SELECT count(*) FROM ZASSET
+                                WHERE ZFILENAME IS NOT NULL
+                                  AND (ZTRASHEDSTATE IS NULL OR ZTRASHEDSTATE = 0)
+                                  AND (
+                                    ZUNIFORMTYPEIDENTIFIER IS NULL
+                                    OR LOWER(ZUNIFORMTYPEIDENTIFIER) NOT LIKE '%audio%'
+                                  )
+                                  AND ZUUID IN ({ph})
+                                """,
+                                tuple(chunk),
+                            ).fetchone()
+                            if drow and drow[0]:
+                                deleted_in_lib += int(drow[0])
+                        lib_total = max(0, lib_total - deleted_in_lib)
+                    total += lib_total
                 finally:
                     pconn.close()
             except sqlite3.Error:
@@ -8423,21 +8442,24 @@ end run
             try:
                 conn = self._open_chat_db()
                 try:
-                    if not deleted_photo_ids:
-                        row = conn.execute(
-                            "SELECT count(*) FROM attachment WHERE COALESCE(mime_type, '') IN ('image/heic', 'image/heif', 'image/jpeg', 'image/png')"
-                        ).fetchone()
-                        if row and row[0]:
-                            total += int(row[0])
-                    else:
-                        rows = conn.execute(
-                            "SELECT guid FROM attachment WHERE COALESCE(mime_type, '') IN ('image/heic', 'image/heif', 'image/jpeg', 'image/png')"
-                        ).fetchall()
-                        total += sum(
-                            1
-                            for r in rows
-                            if str(r[0] or "").strip() not in deleted_photo_ids
-                        )
+                    row = conn.execute(
+                        "SELECT count(*) FROM attachment WHERE COALESCE(mime_type, '') IN ('image/heic', 'image/heif', 'image/jpeg', 'image/png')"
+                    ).fetchone()
+                    chat_total = int(row[0]) if (row and row[0]) else 0
+                    if deleted_photo_ids and chat_total > 0:
+                        del_list = sorted(deleted_photo_ids)
+                        deleted_in_chat = 0
+                        for i in range(0, len(del_list), 500):
+                            chunk = del_list[i : i + 500]
+                            ph = ",".join("?" for _ in chunk)
+                            drow = conn.execute(
+                                f"SELECT count(*) FROM attachment WHERE COALESCE(mime_type, '') IN ('image/heic', 'image/heif', 'image/jpeg', 'image/png') AND guid IN ({ph})",
+                                tuple(chunk),
+                            ).fetchone()
+                            if drow and drow[0]:
+                                deleted_in_chat += int(drow[0])
+                        chat_total = max(0, chat_total - deleted_in_chat)
+                    total += chat_total
                 finally:
                     conn.close()
             except sqlite3.Error:
@@ -9154,26 +9176,27 @@ end run
         "on run argv",
         "  set targetCoreDataId to item 1 of argv",
         "  set targetSuffix to item 2 of argv",
-        "  set targetTitle to item 3 of argv",
         '  tell application "Notes"',
+        "    set _appName to name",
         '    if targetCoreDataId is not "" then',
         "      try",
         "        delete (first note whose id is targetCoreDataId)",
         '        return "deleted"',
+        "      on error errMsg number errNum",
+        '        if errNum is -1743 or errNum is -1744 or errNum is -128 or errMsg contains "authorized" or errMsg contains "permitted" then',
+        "          error errMsg number errNum",
+        "        end if",
         "      end try",
         "    end if",
         '    if targetSuffix is not "" then',
         "      try",
         "        delete (first note whose id ends with targetSuffix)",
         '        return "deleted"',
+        "      on error errMsg number errNum",
+        '        if errNum is -1743 or errNum is -1744 or errNum is -128 or errMsg contains "authorized" or errMsg contains "permitted" then',
+        "          error errMsg number errNum",
+        "        end if",
         "      end try",
-        "    end if",
-        '    if targetTitle is not "" then',
-        "      set matchingNotes to (every note whose name is targetTitle)",
-        "      if (count of matchingNotes) is 1 then",
-        "        delete (item 1 of matchingNotes)",
-        '        return "deleted"',
-        "      end if",
         "    end if",
         '    error "Note not found in Notes.app"',
         "  end tell",
@@ -9185,15 +9208,22 @@ end run
         "  set targetUid to item 1 of argv",
         "  set targetCal to item 2 of argv",
         '  tell application "Calendar"',
+        "    set _appName to name",
         '    if targetCal is not "" then',
         "      try",
         "        tell calendar targetCal",
         "          set matches to (every event whose uid is targetUid)",
         "          if (count of matches) > 0 then",
-        "            delete matches",
+        "            repeat with ev in matches",
+        "              delete ev",
+        "            end repeat",
         '            return "deleted"',
         "          end if",
         "        end tell",
+        "      on error errMsg number errNum",
+        '        if errNum is -1743 or errNum is -1744 or errNum is -128 or errMsg contains "authorized" or errMsg contains "permitted" then',
+        "          error errMsg number errNum",
+        "        end if",
         "      end try",
         "    end if",
         "    repeat with c in calendars",
@@ -9201,10 +9231,16 @@ end run
         "        tell c",
         "          set matches to (every event whose uid is targetUid)",
         "          if (count of matches) > 0 then",
-        "            delete matches",
+        "            repeat with ev in matches",
+        "              delete ev",
+        "            end repeat",
         '            return "deleted"',
         "          end if",
         "        end tell",
+        "      on error errMsg number errNum",
+        '        if errNum is -1743 or errNum is -1744 or errNum is -128 or errMsg contains "authorized" or errMsg contains "permitted" then',
+        "          error errMsg number errNum",
+        "        end if",
         "      end try",
         "    end repeat",
         '    error "Event not found in Calendar.app"',
@@ -9212,37 +9248,71 @@ end run
         "end run",
     ])
 
-    _DELETE_PHOTOS_JXA = "\n".join([
-        'ObjC.import("Foundation");',
-        'ObjC.import("Photos");',
-        "function run(argv) {",
-        "  if (!argv || argv.length === 0) {",
-        '    throw new Error("No asset identifiers provided");',
-        "  }",
-        "  var ids = $.NSMutableArray.alloc.init;",
-        "  for (var i = 0; i < argv.length; i++) {",
-        "    ids.addObject($(argv[i]));",
-        "  }",
-        "  var assets = $.PHAsset.fetchAssetsWithLocalIdentifiersOptions(ids, null);",
-        "  if (!assets || Number(assets.count) === 0) {",
-        '    throw new Error("No matching assets found in Photos library");',
-        "  }",
-        "  var errRef = Ref();",
-        "  var ok = $.PHPhotoLibrary.sharedPhotoLibrary.performChangesAndWaitError(",
-        "    function() { $.PHAssetChangeRequest.deleteAssets(assets); },",
-        "    errRef",
-        "  );",
-        "  if (!ok) {",
-        '    var errMsg = "PhotoKit deletion failed or was denied by user";',
-        "    try {",
-        "      if (errRef[0] && errRef[0].localizedDescription) {",
-        "        errMsg = ObjC.unwrap(errRef[0].localizedDescription);",
-        "      }",
-        "    } catch (e) {}",
-        "    throw new Error(errMsg);",
-        "  }",
-        "  return JSON.stringify({ deletedCount: Number(assets.count) });",
-        "}",
+    _DELETE_PHOTOS_APPLESCRIPT = "\n".join([
+        "on run argv",
+        "  set deletedIds to {}",
+        '  tell application "Photos"',
+        "    set _appName to name",
+        "    repeat with rawId in argv",
+        "      set targetId to rawId as text",
+        '      set fullId to targetId & "/L0/001"',
+        "      set didDelete to false",
+        "      try",
+        "        delete media item id fullId",
+        "        set didDelete to true",
+        "      on error errMsg number errNum",
+        '        if errNum is -1743 or errNum is -1744 or errNum is -128 or errMsg contains "authorized" or errMsg contains "permitted" then',
+        "          error errMsg number errNum",
+        "        end if",
+        "      end try",
+        "      if not didDelete then",
+        "        try",
+        "          delete media item id targetId",
+        "          set didDelete to true",
+        "        on error errMsg number errNum",
+        '          if errNum is -1743 or errNum is -1744 or errNum is -128 or errMsg contains "authorized" or errMsg contains "permitted" then',
+        "            error errMsg number errNum",
+        "          end if",
+        "        end try",
+        "      end if",
+        "      if not didDelete then",
+        "        try",
+        "          set m1 to (every media item whose id is fullId)",
+        "          if (count of m1) > 0 then",
+        "            repeat with mi in m1",
+        "              delete mi",
+        "            end repeat",
+        "            set didDelete to true",
+        "          end if",
+        "        on error errMsg number errNum",
+        '          if errNum is -1743 or errNum is -1744 or errNum is -128 or errMsg contains "authorized" or errMsg contains "permitted" then',
+        "            error errMsg number errNum",
+        "          end if",
+        "        end try",
+        "      end if",
+        "      if not didDelete then",
+        "        try",
+        "          set m2 to (every media item whose id is targetId)",
+        "          if (count of m2) > 0 then",
+        "            repeat with mi in m2",
+        "              delete mi",
+        "            end repeat",
+        "            set didDelete to true",
+        "          end if",
+        "        on error errMsg number errNum",
+        '          if errNum is -1743 or errNum is -1744 or errNum is -128 or errMsg contains "authorized" or errMsg contains "permitted" then',
+        "            error errMsg number errNum",
+        "          end if",
+        "        end try",
+        "      end if",
+        "      if didDelete then",
+        "        set end of deletedIds to targetId",
+        "      end if",
+        "    end repeat",
+        "  end tell",
+        "  set AppleScript's text item delimiters to linefeed",
+        "  return deletedIds as text",
+        "end run",
     ])
 
     @staticmethod
@@ -9288,8 +9358,84 @@ end run
             notes_path = self._get_notes_json_path()
             deleted_path = self._get_deleted_notes_json_path()
             del_map = self._read_deleted_map_strict(deleted_path)
-            del_revs = self._read_deleted_revs_strict(deleted_path)
+            existing = self._read_json_list_strict(notes_path) if os.path.exists(notes_path) else []
+            found_local = any(isinstance(n, dict) and n.get("id") == clean_id for n in existing)
 
+        notestore_info: Optional[Tuple[int, str, int]] = None
+        macos_notes_db = os.path.expanduser("~/Library/Group Containers/group.com.apple.notes/NoteStore.sqlite")
+        if clean_id not in del_map and os.path.exists(macos_notes_db):
+            try:
+                conn = sqlite3.connect(f"file:{urllib.parse.quote(os.path.abspath(macos_notes_db))}?mode=ro", uri=True)
+                try:
+                    conn.row_factory = sqlite3.Row
+                    zcols = {c[1] for c in conn.execute("PRAGMA table_info(ZICCLOUDSYNCINGOBJECT)").fetchall()}
+                    pk_col = "Z_PK" if "Z_PK" in zcols else "ROWID"
+                    del_col = (
+                        "COALESCE(ZMARKEDFORDELETION, 0) AS _zdel"
+                        if "ZMARKEDFORDELETION" in zcols
+                        else "0 AS _zdel"
+                    )
+                    row = conn.execute(
+                        f"SELECT {pk_col} AS _zpk, {del_col} FROM ZICCLOUDSYNCINGOBJECT WHERE ZIDENTIFIER = ? AND ZTITLE1 IS NOT NULL LIMIT 1",
+                        (clean_id,),
+                    ).fetchone()
+                    if row is not None:
+                        store_uuid = ""
+                        try:
+                            mrow = conn.execute("SELECT Z_UUID FROM Z_METADATA LIMIT 1").fetchone()
+                            if mrow and mrow["Z_UUID"]:
+                                store_uuid = str(mrow["Z_UUID"]).strip()
+                        except sqlite3.Error:
+                            store_uuid = ""
+                        notestore_info = (
+                            int(row["_zpk"] or 0),
+                            store_uuid,
+                            int(row["_zdel"] or 0),
+                        )
+                finally:
+                    conn.close()
+            except sqlite3.Error:
+                notestore_info = None
+
+        found_in_notestore = notestore_info is not None
+        if not found_local and not found_in_notestore and clean_id not in del_map:
+            if raise_on_missing:
+                raise PermissionError(f"Cannot delete read-only or non-local note: {clean_id}")
+            return self.query_icloud_notes()
+
+        if notestore_info is not None and notestore_info[2] != 1 and clean_id not in del_map:
+            if sys.platform == "darwin":
+                z_pk, store_uuid, _ = notestore_info
+                coredata_id = f"x-coredata://{store_uuid}/ICNote/p{z_pk}" if (store_uuid and z_pk > 0) else ""
+                coredata_suffix = f"/ICNote/p{z_pk}" if z_pk > 0 else ""
+                if not coredata_id and not coredata_suffix:
+                    raise PermissionError(f"Cannot resolve Notes CoreData ID for note: {clean_id}")
+                cmd = [
+                    "/usr/bin/osascript",
+                    "-e",
+                    self._DELETE_NOTE_APPLESCRIPT,
+                    "--",
+                    coredata_id,
+                    coredata_suffix,
+                ]
+                try:
+                    res = subprocess.run(
+                        cmd,
+                        capture_output=True,
+                        text=True,
+                        timeout=15.0,
+                        check=False,
+                    )
+                except subprocess.TimeoutExpired:
+                    self._raise_osascript_error("Notes", "delete note", timed_out=True)
+                if res.returncode != 0:
+                    self._raise_osascript_error("Notes", "delete note", proc=res)
+
+        with self._icloud_store_lock:
+            notes_path = self._get_notes_json_path()
+            deleted_path = self._get_deleted_notes_json_path()
+            del_map = self._read_deleted_map_strict(deleted_path)
+            del_revs = self._read_deleted_revs_strict(deleted_path)
             existing = self._read_json_list_strict(notes_path) if os.path.exists(notes_path) else []
             found_local = False
             max_existing_ts = 0
@@ -9300,76 +9446,6 @@ end run
                     if n.get("id") == clean_id:
                         found_local = True
                         max_existing_ts = max(max_existing_ts, int(n.get("updatedAtMs") or 0))
-
-            notestore_info: Optional[Tuple[int, str, str, int]] = None
-            macos_notes_db = os.path.expanduser("~/Library/Group Containers/group.com.apple.notes/NoteStore.sqlite")
-            if clean_id not in del_map and os.path.exists(macos_notes_db):
-                try:
-                    conn = sqlite3.connect(f"file:{urllib.parse.quote(os.path.abspath(macos_notes_db))}?mode=ro", uri=True)
-                    try:
-                        conn.row_factory = sqlite3.Row
-                        zcols = {c[1] for c in conn.execute("PRAGMA table_info(ZICCLOUDSYNCINGOBJECT)").fetchall()}
-                        pk_col = "Z_PK" if "Z_PK" in zcols else "ROWID"
-                        del_col = (
-                            "COALESCE(ZMARKEDFORDELETION, 0) AS _zdel"
-                            if "ZMARKEDFORDELETION" in zcols
-                            else "0 AS _zdel"
-                        )
-                        row = conn.execute(
-                            f"SELECT {pk_col} AS _zpk, ZTITLE1, {del_col} FROM ZICCLOUDSYNCINGOBJECT WHERE ZIDENTIFIER = ? LIMIT 1",
-                            (clean_id,),
-                        ).fetchone()
-                        if row is not None:
-                            store_uuid = ""
-                            try:
-                                mrow = conn.execute("SELECT Z_UUID FROM Z_METADATA LIMIT 1").fetchone()
-                                if mrow and mrow["Z_UUID"]:
-                                    store_uuid = str(mrow["Z_UUID"]).strip()
-                            except sqlite3.Error:
-                                store_uuid = ""
-                            notestore_info = (
-                                int(row["_zpk"] or 0),
-                                store_uuid,
-                                str(row["ZTITLE1"] or "").strip(),
-                                int(row["_zdel"] or 0),
-                            )
-                    finally:
-                        conn.close()
-                except sqlite3.Error:
-                    notestore_info = None
-
-            found_in_notestore = notestore_info is not None
-            if not found_local and not found_in_notestore and clean_id not in del_map:
-                if raise_on_missing:
-                    raise PermissionError(f"Cannot delete read-only or non-local note: {clean_id}")
-                return self.query_icloud_notes()
-
-            if notestore_info is not None and notestore_info[3] != 1 and clean_id not in del_map:
-                if sys.platform == "darwin":
-                    z_pk, store_uuid, note_title, _ = notestore_info
-                    coredata_id = f"x-coredata://{store_uuid}/ICNote/p{z_pk}" if (store_uuid and z_pk > 0) else ""
-                    coredata_suffix = f"/ICNote/p{z_pk}" if z_pk > 0 else ""
-                    cmd = [
-                        "/usr/bin/osascript",
-                        "-e",
-                        self._DELETE_NOTE_APPLESCRIPT,
-                        "--",
-                        coredata_id,
-                        coredata_suffix,
-                        note_title,
-                    ]
-                    try:
-                        res = subprocess.run(
-                            cmd,
-                            capture_output=True,
-                            text=True,
-                            timeout=15.0,
-                            check=False,
-                        )
-                    except subprocess.TimeoutExpired:
-                        self._raise_osascript_error("Notes", "delete note", timed_out=True)
-                    if res.returncode != 0:
-                        self._raise_osascript_error("Notes", "delete note", proc=res)
 
             deleted_at = max(int(time.time() * 1000), max_existing_ts + 1)
             prev_del_at = del_map.get(clean_id)
@@ -9702,8 +9778,75 @@ end run
             events_path = self._get_calendar_events_json_path()
             deleted_path = self._get_deleted_events_json_path()
             del_map = self._read_deleted_map_strict(deleted_path)
-            del_revs = self._read_deleted_revs_strict(deleted_path)
+            existing = self._read_json_list_strict(events_path) if os.path.exists(events_path) else []
+            found_local = any(isinstance(e, dict) and e.get("id") == clean_id for e in existing)
 
+        caldb_info: Optional[Tuple[str, str]] = None
+        cal_db = os.path.expanduser("~/Library/Group Containers/group.com.apple.calendar/Calendar.sqlitedb")
+        if not os.path.exists(cal_db):
+            cal_db = os.path.expanduser("~/Library/Calendars/Calendar.sqlitedb")
+        if clean_id not in del_map and os.path.exists(cal_db):
+            try:
+                conn = sqlite3.connect(f"file:{urllib.parse.quote(os.path.abspath(cal_db))}?mode=ro", uri=True)
+                try:
+                    conn.row_factory = sqlite3.Row
+                    row = conn.execute(
+                        """
+                        SELECT ci.unique_identifier, ci.ROWID, c.title AS calendar_title
+                        FROM CalendarItem ci
+                        LEFT JOIN Calendar c ON ci.calendar_id = c.ROWID
+                        WHERE ci.unique_identifier = ? OR CAST(ci.ROWID AS TEXT) = ?
+                        LIMIT 1
+                        """,
+                        (clean_id, clean_id),
+                    ).fetchone()
+                    if row is not None:
+                        caldb_info = (
+                            str(row["unique_identifier"] or "").strip(),
+                            str(row["calendar_title"] or "").strip(),
+                        )
+                finally:
+                    conn.close()
+            except sqlite3.Error:
+                caldb_info = None
+
+        found_in_caldb = caldb_info is not None
+        if not found_local and not found_in_caldb and clean_id not in del_map:
+            if raise_on_missing:
+                raise PermissionError(f"Cannot delete read-only or non-local event: {clean_id}")
+            return self.query_icloud_events()
+
+        if caldb_info is not None and clean_id not in del_map:
+            if sys.platform == "darwin":
+                cal_uid, cal_title = caldb_info
+                if not cal_uid:
+                    raise PermissionError(f"Cannot delete Calendar event without unique identifier: {clean_id}")
+                cmd = [
+                    "/usr/bin/osascript",
+                    "-e",
+                    self._DELETE_EVENT_APPLESCRIPT,
+                    "--",
+                    cal_uid,
+                    cal_title,
+                ]
+                try:
+                    res = subprocess.run(
+                        cmd,
+                        capture_output=True,
+                        text=True,
+                        timeout=15.0,
+                        check=False,
+                    )
+                except subprocess.TimeoutExpired:
+                    self._raise_osascript_error("Calendar", "delete event", timed_out=True)
+                if res.returncode != 0:
+                    self._raise_osascript_error("Calendar", "delete event", proc=res)
+
+        with self._icloud_store_lock:
+            events_path = self._get_calendar_events_json_path()
+            deleted_path = self._get_deleted_events_json_path()
+            del_map = self._read_deleted_map_strict(deleted_path)
+            del_revs = self._read_deleted_revs_strict(deleted_path)
             existing = self._read_json_list_strict(events_path) if os.path.exists(events_path) else []
             found_local = False
             max_existing_ts = 0
@@ -9714,65 +9857,6 @@ end run
                     if e.get("id") == clean_id:
                         found_local = True
                         max_existing_ts = max(max_existing_ts, int(e.get("updatedAtMs") or 0))
-
-            caldb_info: Optional[Tuple[str, str]] = None
-            cal_db = os.path.expanduser("~/Library/Group Containers/group.com.apple.calendar/Calendar.sqlitedb")
-            if not os.path.exists(cal_db):
-                cal_db = os.path.expanduser("~/Library/Calendars/Calendar.sqlitedb")
-            if clean_id not in del_map and os.path.exists(cal_db):
-                try:
-                    conn = sqlite3.connect(f"file:{urllib.parse.quote(os.path.abspath(cal_db))}?mode=ro", uri=True)
-                    try:
-                        conn.row_factory = sqlite3.Row
-                        row = conn.execute(
-                            """
-                            SELECT ci.unique_identifier, ci.ROWID, c.title AS calendar_title
-                            FROM CalendarItem ci
-                            LEFT JOIN Calendar c ON ci.calendar_id = c.ROWID
-                            WHERE ci.unique_identifier = ? OR CAST(ci.ROWID AS TEXT) = ?
-                            LIMIT 1
-                            """,
-                            (clean_id, clean_id),
-                        ).fetchone()
-                        if row is not None:
-                            caldb_info = (
-                                str(row["unique_identifier"] or clean_id).strip(),
-                                str(row["calendar_title"] or "").strip(),
-                            )
-                    finally:
-                        conn.close()
-                except sqlite3.Error:
-                    caldb_info = None
-
-            found_in_caldb = caldb_info is not None
-            if not found_local and not found_in_caldb and clean_id not in del_map:
-                if raise_on_missing:
-                    raise PermissionError(f"Cannot delete read-only or non-local event: {clean_id}")
-                return self.query_icloud_events()
-
-            if caldb_info is not None and clean_id not in del_map:
-                if sys.platform == "darwin":
-                    cal_uid, cal_title = caldb_info
-                    cmd = [
-                        "/usr/bin/osascript",
-                        "-e",
-                        self._DELETE_EVENT_APPLESCRIPT,
-                        "--",
-                        cal_uid,
-                        cal_title,
-                    ]
-                    try:
-                        res = subprocess.run(
-                            cmd,
-                            capture_output=True,
-                            text=True,
-                            timeout=15.0,
-                            check=False,
-                        )
-                    except subprocess.TimeoutExpired:
-                        self._raise_osascript_error("Calendar", "delete event", timed_out=True)
-                    if res.returncode != 0:
-                        self._raise_osascript_error("Calendar", "delete event", proc=res)
 
             deleted_at = max(int(time.time() * 1000), max_existing_ts + 1)
             prev_del_at = del_map.get(clean_id)
@@ -9801,6 +9885,32 @@ end run
                     raise
 
             return self.query_icloud_events()
+
+    @staticmethod
+    def _parse_deleted_photo_guids(stdout_str: str, allowed: set[str]) -> List[str]:
+        raw = (stdout_str or "").strip()
+        if not raw:
+            return []
+        candidates: List[str] = []
+        if raw.startswith("[") or raw.startswith("{"):
+            try:
+                parsed = json.loads(raw)
+                if isinstance(parsed, dict):
+                    parsed = parsed.get("deletedGuids") or parsed.get("guids") or []
+                if isinstance(parsed, list):
+                    candidates = [str(item or "").strip() for item in parsed]
+            except ValueError:
+                candidates = []
+        if not candidates:
+            candidates = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+        confirmed: List[str] = []
+        seen: set[str] = set()
+        for cand in candidates:
+            norm = cand.split("/", 1)[0].strip() if "/" in cand else cand
+            if norm in allowed and norm not in seen:
+                seen.add(norm)
+                confirmed.append(norm)
+        return confirmed
 
     def delete_icloud_photos(self, guids: List[str]) -> Dict[str, Any]:
         if not self.enable_photos:
@@ -9860,30 +9970,38 @@ end run
             )
 
         if sys.platform != "darwin":
-            raise PermissionError("iCloud Photos deletion requires macOS PhotoKit")
+            raise PermissionError("iCloud Photos deletion requires macOS Photos.app")
 
-        local_identifiers = [f"{g}/L0/001" for g in found_guids]
-        cmd = [
-            "/usr/bin/osascript",
-            "-l",
-            "JavaScript",
-            "-e",
-            self._DELETE_PHOTOS_JXA,
-            "--",
-            *local_identifiers,
-        ]
-        try:
-            res = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                timeout=30.0,
-                check=False,
-            )
-        except subprocess.TimeoutExpired:
-            self._raise_osascript_error("Photos", "delete photo(s)", timed_out=True)
-        if res.returncode != 0:
-            self._raise_osascript_error("Photos", "delete photo(s)", proc=res)
+        confirmed_guids: List[str] = []
+        confirmed_seen: set[str] = set()
+        for i in range(0, len(found_guids), 500):
+            batch_guids = found_guids[i : i + 500]
+            cmd = [
+                "/usr/bin/osascript",
+                "-e",
+                self._DELETE_PHOTOS_APPLESCRIPT,
+                "--",
+                *batch_guids,
+            ]
+            try:
+                res = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    timeout=30.0,
+                    check=False,
+                )
+            except subprocess.TimeoutExpired:
+                self._raise_osascript_error("Photos", "delete photo(s)", timed_out=True)
+            if res.returncode != 0:
+                self._raise_osascript_error("Photos", "delete photo(s)", proc=res)
+            for cg in self._parse_deleted_photo_guids(res.stdout or "", set(batch_guids)):
+                if cg not in confirmed_seen:
+                    confirmed_seen.add(cg)
+                    confirmed_guids.append(cg)
+
+        if not confirmed_guids:
+            raise RuntimeError("Photos.app did not confirm deletion of any requested item(s)")
 
         with self._icloud_store_lock:
             deleted_path = self._get_deleted_photos_json_path()
@@ -9891,14 +10009,14 @@ end run
             del_revs = self._read_deleted_revs_strict(deleted_path)
             now_ms = int(time.time() * 1000)
             max_rev = max(list(del_revs.values()) + [0])
-            for g in found_guids:
+            for g in confirmed_guids:
                 del_map[g] = max(del_map.get(g) or 0, now_ms)
                 del_revs[g] = max(del_revs.get(g) or 0, max_rev + 1)
             self._write_deleted_map(deleted_path, del_map, del_revs)
 
         cache_root = os.path.realpath(self.icloud_photos_cache_dir)
         paths_to_unlink: set[str] = set()
-        for g in found_guids:
+        for g in confirmed_guids:
             zfn, zdir, is_vid = found_records[g]
             asset_cand = self._find_photos_library_asset_file(
                 photos_lib, g, zfn, zdir, is_video=is_vid, preview_only=False
@@ -9935,11 +10053,11 @@ end run
         new_total = self.count_icloud_photos(source="photos_library")
         self.broadcast_socketio(
             "icloud-photos-updated",
-            {"total": new_total, "deletedGuids": found_guids},
+            {"total": new_total, "deletedGuids": confirmed_guids},
         )
         return {
-            "deletedGuids": found_guids,
-            "deletedCount": len(found_guids),
+            "deletedGuids": confirmed_guids,
+            "deletedCount": len(confirmed_guids),
             "total": new_total,
         }
 
@@ -14404,14 +14522,25 @@ class BluePillHTTPHandler(BaseHTTPRequestHandler):
             impl()
         except self._HTTPPayloadError as exc:
             if not getattr(self, "_response_started", False):
-                self._send_json(exc.status, None, exc.message)
+                self._send_json(
+                    exc.status,
+                    None,
+                    exc.message,
+                    head_only=(getattr(self, "command", "") == "HEAD"),
+                )
         except sqlite3.DatabaseError as exc:
             if getattr(self, "_response_started", False) or not self._is_chat_db_denial(exc):
                 raise
             # server/info must not report a stale "readable" right after a denial
             self.engine._chat_db_readable_cache = (False, time.time())
             self.engine.logger.warning("[chatdb] %s", CHAT_DB_UNREADABLE_MESSAGE)
-            self._send_json(503, None, CHAT_DB_UNREADABLE_MESSAGE, extra={"error": "chat_db_unreadable"})
+            self._send_json(
+                503,
+                None,
+                CHAT_DB_UNREADABLE_MESSAGE,
+                extra={"error": "chat_db_unreadable"},
+                head_only=(getattr(self, "command", "") == "HEAD"),
+            )
 
     def do_GET(self) -> None:
         self._run_guarded(self._handle_get)
@@ -19804,6 +19933,11 @@ const collectText = (el) => [el.textContent || '', ...(el.children || []).map(co
             osa_mode = {"mode": "ok"}
 
             def _mock_osa_delete(cmd: List[str], **_kw: Any) -> Any:
+                if cmd and os.path.basename(cmd[0]) == "ffmpeg":
+                    out_p = cmd[-1]
+                    with open(out_p, "wb") as jf:
+                        jf.write(b"\xff\xd8\xff\xe0POSTER_DATA_" + b"x" * 96)
+                    return subprocess.CompletedProcess(cmd, 0, "", "")
                 if cmd and cmd[0] == "/usr/bin/osascript":
                     osa_del_cmds.append(list(cmd))
                     if osa_mode["mode"] == "deny":
@@ -19811,7 +19945,15 @@ const collectText = (el) => [el.textContent || '', ...(el.children || []).map(co
                             cmd, 1, "", "execution error: Not authorized to send Apple events (-1743)"
                         )
                     if osa_mode["mode"] == "fail":
-                        return subprocess.CompletedProcess(cmd, 1, "", "PhotoKit unexpected error")
+                        return subprocess.CompletedProcess(cmd, 1, "", "Photos AppleScript unexpected error")
+                    if osa_mode["mode"] == "partial_first":
+                        args_after_sep = cmd[cmd.index("--") + 1 :] if "--" in cmd else []
+                        return subprocess.CompletedProcess(cmd, 0, args_after_sep[0] if args_after_sep else "", "")
+                    if osa_mode["mode"] == "empty_photos":
+                        return subprocess.CompletedProcess(cmd, 0, "", "")
+                    if "Photos" in (cmd[2] if len(cmd) > 2 else "") and "--" in cmd:
+                        args_after_sep = cmd[cmd.index("--") + 1 :]
+                        return subprocess.CompletedProcess(cmd, 0, "\n".join(args_after_sep), "")
                     return subprocess.CompletedProcess(cmd, 0, "deleted", "")
                 return orig_run_v19(cmd, **_kw)
 
@@ -19924,7 +20066,17 @@ const collectText = (el) => [el.textContent || '', ...(el.children || []).map(co
                     assert pd_json["data"]["deletedGuids"] == ["PH-DEL-1", "PH-DEL-2"]
                     assert pd_json["data"]["total"] == 1
                     assert len(osa_del_cmds) == 1, f"Batch delete must invoke osascript once: {osa_del_cmds}"
-                    assert osa_del_cmds[0][osa_del_cmds[0].index("--") + 1 :] == ["PH-DEL-1/L0/001", "PH-DEL-2/L0/001"]
+                    assert osa_del_cmds[0][osa_del_cmds[0].index("--") + 1 :] == ["PH-DEL-1", "PH-DEL-2"]
+                    assert "-l" not in osa_del_cmds[0], f"Photos delete should use AppleScript, not JXA: {osa_del_cmds[0]}"
+                    # Verify empty confirmed output fails cleanly without tombstoning PH-DEL-3
+                    osa_mode["mode"] = "empty_photos"
+                    try:
+                        v19_eng.delete_icloud_photos(["PH-DEL-3"])
+                        raise AssertionError("Expected RuntimeError when Photos.app confirms 0 deletions")
+                    except RuntimeError:
+                        pass
+                    assert v19_eng.count_icloud_photos(source="photos_library") == 1
+                    osa_mode["mode"] = "ok"
                     assert "PH-DEL-1" not in v19_eng._photos_library_assets
                     assert "PH-DEL-1" not in v19_eng._photos_poster_cache
                     assert not os.path.exists(cached_conv_p1), "Converted JPEG cache was not unlinked"
@@ -19940,6 +20092,11 @@ const collectText = (el) => [el.textContent || '', ...(el.children || []).map(co
                         for ev, pl in bcast_v19
                     ), bcast_v19
 
+                    # Verify video poster extraction registers in _photos_converted_cache_paths and cleans up on delete
+                    vid_p3_poster = v19_eng._extract_video_poster_jpeg(p3_file)
+                    assert vid_p3_poster is not None and os.path.exists(vid_p3_poster[0])
+                    assert os.path.realpath(p3_file) in v19_eng._photos_converted_cache_paths
+
                     # Single DELETE /api/v1/icloud/photos/<guid>
                     with urllib.request.urlopen(
                         urllib.request.Request(
@@ -19951,6 +20108,10 @@ const collectText = (el) => [el.textContent || '', ...(el.children || []).map(co
                         pd_s_json = json.loads(pd_single.read().decode("utf-8"))
                     assert pd_s_json["status"] == 200 and pd_s_json["data"]["total"] == 0
                     assert v19_eng.count_icloud_photos(source="photos_library") == 0
+                    assert not os.path.exists(vid_p3_poster[0]), "Video poster cache leaked after delete_icloud_photos"
+                    # Warm cache entry must still be blocked by deleted_photos.json tombstone
+                    v19_eng._cache_photos_entry(v19_eng._photos_library_assets, "PH-DEL-3", (p3_file, "image/jpeg"))
+                    assert v19_eng.resolve_attachment_file("PH-DEL-3", allow_photos_library=True) is None
                 finally:
                     v19_eng.broadcast_socketio = orig_bcast_v19
             finally:

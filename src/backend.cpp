@@ -11016,6 +11016,8 @@ void Backend::rebuildSelectedChatMessages() {
                     if (!QFileInfo::exists(sidecarPoster)) {
                         ensureVideoPoster(vGuid, vLocalPath);
                     }
+                } else if (pUrl.isEmpty() && !vGuid.isEmpty()) {
+                    fetchVideoPoster(vGuid);
                 }
                 if (!pUrl.isEmpty() && !vGuid.isEmpty()) {
                     for (int aIdx = 0; aIdx < allAtts.size(); ++aIdx) {
@@ -11933,11 +11935,17 @@ void Backend::downloadAttachment(const QString &attachmentGuid, const QString &t
             const QString pg = pMap.value(QStringLiteral("guid")).toString();
             if (attachmentGuidsMatch(pg, attGuid)) {
                 const bool wasEvicted = pMap.value(QStringLiteral("isCloudEvicted")).toBool();
+                const bool isVidPhoto = pMap.value(QStringLiteral("isVideo")).toBool() ||
+                                        (pMap.value(QStringLiteral("mediaType")).toString() == QStringLiteral("video")) ||
+                                        isVideoAttachment(QString(), effectivePath);
+                const bool previewNeedsUpdate = !isVidPhoto && (pMap.value(QStringLiteral("previewUrl")).toString() != localUrl);
                 if (pMap.value(QStringLiteral("localUrl")).toString() != localUrl ||
-                    pMap.value(QStringLiteral("previewUrl")).toString() != localUrl ||
+                    previewNeedsUpdate ||
                     wasEvicted) {
                     pMap.insert(QStringLiteral("localUrl"), localUrl);
-                    pMap.insert(QStringLiteral("previewUrl"), localUrl);
+                    if (!isVidPhoto) {
+                        pMap.insert(QStringLiteral("previewUrl"), localUrl);
+                    }
                     pMap.insert(QStringLiteral("isCloudEvicted"), false);
                     m_icloudPhotos[i] = pMap;
                     if (wasEvicted) {
@@ -12049,14 +12057,6 @@ void Backend::downloadAttachment(const QString &attachmentGuid, const QString &t
         return;
     }
 
-    m_downloadingAttachments.insert(attachmentGuid);
-    const QString encoded = QString::fromUtf8(QUrl::toPercentEncoding(attachmentGuid));
-    const bool isVideoDownload = isVideoAttachment(QString(), transferName);
-    QNetworkRequest req = makeRequest(QStringLiteral("/api/v1/attachment/%1/download?force=false&original=true").arg(encoded));
-    req.setPriority(highPriority ? QNetworkRequest::HighPriority : QNetworkRequest::LowPriority);
-    req.setTransferTimeout(isVideoDownload ? 180000 : 45000);
-    QNetworkReply *reply = m_mediaNam.get(req);
-
     // Stream directly to disk via readyRead with a 256 MiB cap so large videos never OOM RAM
     static constexpr qint64 kMaxAttachmentDownloadBytes = 256LL * 1024LL * 1024LL;
     struct StreamState {
@@ -12070,13 +12070,21 @@ void Backend::downloadAttachment(const QString &attachmentGuid, const QString &t
     auto state = std::make_shared<StreamState>();
     state->tmpPath = destPath + QStringLiteral(".%1.tmp").arg(QUuid::createUuid().toString(QUuid::Id128).left(8));
     state->tmpFile.setFileName(state->tmpPath);
-    if (state->tmpFile.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-#ifndef Q_OS_WIN
-        state->tmpFile.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner);
-#endif
-    } else {
-        state->writeFailed = true;
+    if (!state->tmpFile.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        pumpAttachmentDownloadQueue();
+        return;
     }
+#ifndef Q_OS_WIN
+    state->tmpFile.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner);
+#endif
+
+    m_downloadingAttachments.insert(attachmentGuid);
+    const QString encoded = QString::fromUtf8(QUrl::toPercentEncoding(attachmentGuid));
+    const bool isVideoDownload = isVideoAttachment(QString(), transferName);
+    QNetworkRequest req = makeRequest(QStringLiteral("/api/v1/attachment/%1/download?force=false&original=true").arg(encoded));
+    req.setPriority(highPriority ? QNetworkRequest::HighPriority : QNetworkRequest::LowPriority);
+    req.setTransferTimeout(isVideoDownload ? 180000 : 45000);
+    QNetworkReply *reply = m_mediaNam.get(req);
 
     auto drainReply = [reply, state]() {
         if (!reply->isOpen()) return;
@@ -12163,17 +12171,71 @@ void Backend::downloadAttachment(const QString &attachmentGuid, const QString &t
     });
 }
 
-void Backend::ensureVideoPoster(const QString &attachmentGuid, const QString &videoLocalPath) {
+void Backend::applyVideoPosterPath(const QString &attachmentGuid, const QString &posterPath) {
+    if (attachmentGuid.isEmpty() || posterPath.isEmpty() || !QFileInfo::exists(posterPath)) return;
+    m_failedPosterCooldownUntilMs.remove(attachmentGuid);
+    const QString posterUrl = QUrl::fromLocalFile(posterPath).toString();
+    for (int i = 0; i < m_messages.size(); ++i) {
+        QVariantMap map = m_messages.at(i).toMap();
+        if (!map.value(QStringLiteral("hasVideoAttachment")).toBool()) continue;
+        bool modified = false;
+        auto patchList = [&](const QString &key) {
+            QVariantList list = map.value(key).toList();
+            bool listChanged = false;
+            for (int j = 0; j < list.size(); ++j) {
+                QVariantMap am = list.at(j).toMap();
+                if (attachmentGuidsMatch(am.value(QStringLiteral("guid")).toString(), attachmentGuid)) {
+                    if (am.value(QStringLiteral("posterUrl")).toString() != posterUrl) {
+                        am.insert(QStringLiteral("posterUrl"), posterUrl);
+                        list[j] = am;
+                        listChanged = true;
+                    }
+                }
+            }
+            if (listChanged) {
+                map.insert(key, list);
+                modified = true;
+            }
+        };
+        patchList(QStringLiteral("videoAttachments"));
+        patchList(QStringLiteral("attachments"));
+        if (attachmentGuidsMatch(map.value(QStringLiteral("attachmentGuid")).toString(), attachmentGuid) &&
+            map.value(QStringLiteral("posterUrl")).toString() != posterUrl) {
+            map.insert(QStringLiteral("posterUrl"), posterUrl);
+            modified = true;
+        }
+        if (modified) {
+            m_messages[i] = map;
+        }
+    }
+    for (int i = 0; i < m_icloudPhotos.size(); ++i) {
+        QVariantMap pMap = m_icloudPhotos.at(i).toMap();
+        if (attachmentGuidsMatch(pMap.value(QStringLiteral("guid")).toString(), attachmentGuid)) {
+            if (pMap.value(QStringLiteral("posterUrl")).toString() != posterUrl) {
+                pMap.insert(QStringLiteral("posterUrl"), posterUrl);
+                m_icloudPhotos[i] = pMap;
+            }
+        }
+    }
+    emit videoPosterReady(attachmentGuid, posterUrl);
+}
+
+void Backend::ensureVideoPoster(const QString &attachmentGuid, const QString &videoLocalPath, bool zeroSeekFallback) {
     if (attachmentGuid.isEmpty() || videoLocalPath.isEmpty() || !QFileInfo::exists(videoLocalPath)) return;
     const QString posterPath = videoLocalPath + QStringLiteral(".poster.jpg");
     if (QFileInfo::exists(posterPath) && QFileInfo(posterPath).size() >= 100) return;
     if (m_generatingPosters.contains(attachmentGuid)) return;
+    const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+    if (!zeroSeekFallback && m_failedPosterCooldownUntilMs.value(attachmentGuid, 0) > nowMs) return;
 
     const QString ffmpegBin = QStandardPaths::findExecutable(QStringLiteral("ffmpeg"));
-    if (ffmpegBin.isEmpty()) return;
+    if (ffmpegBin.isEmpty()) {
+        m_failedPosterCooldownUntilMs.insert(attachmentGuid, nowMs + 300000LL);
+        return;
+    }
 
     m_generatingPosters.insert(attachmentGuid);
-    const QString tmpPoster = posterPath + QStringLiteral(".tmp");
+    const QString tmpPoster = videoLocalPath + QStringLiteral(".poster.tmp.jpg");
     QFile::remove(tmpPoster);
 
     auto *proc = new QProcess(this);
@@ -12183,7 +12245,7 @@ void Backend::ensureVideoPoster(const QString &attachmentGuid, const QString &vi
         if (proc->state() != QProcess::NotRunning) proc->kill();
     });
     connect(proc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this,
-            [this, proc, killTimer, attachmentGuid, posterPath, tmpPoster](int, QProcess::ExitStatus) {
+            [this, proc, killTimer, attachmentGuid, videoLocalPath, posterPath, tmpPoster, zeroSeekFallback](int, QProcess::ExitStatus) {
                 killTimer->stop();
                 proc->deleteLater();
                 m_generatingPosters.remove(attachmentGuid);
@@ -12193,46 +12255,17 @@ void Backend::ensureVideoPoster(const QString &attachmentGuid, const QString &vi
 #ifndef Q_OS_WIN
                         QFile::setPermissions(posterPath, QFileDevice::ReadOwner | QFileDevice::WriteOwner);
 #endif
-                        const QString posterUrl = QUrl::fromLocalFile(posterPath).toString();
-                        for (int i = 0; i < m_messages.size(); ++i) {
-                            QVariantMap map = m_messages.at(i).toMap();
-                            if (!map.value(QStringLiteral("hasVideoAttachment")).toBool()) continue;
-                            bool modified = false;
-                            auto patchList = [&](const QString &key) {
-                                QVariantList list = map.value(key).toList();
-                                bool listChanged = false;
-                                for (int j = 0; j < list.size(); ++j) {
-                                    QVariantMap am = list.at(j).toMap();
-                                    if (attachmentGuidsMatch(am.value(QStringLiteral("guid")).toString(), attachmentGuid)) {
-                                        if (am.value(QStringLiteral("posterUrl")).toString() != posterUrl) {
-                                            am.insert(QStringLiteral("posterUrl"), posterUrl);
-                                            list[j] = am;
-                                            listChanged = true;
-                                        }
-                                    }
-                                }
-                                if (listChanged) {
-                                    map.insert(key, list);
-                                    modified = true;
-                                }
-                            };
-                            patchList(QStringLiteral("videoAttachments"));
-                            patchList(QStringLiteral("attachments"));
-                            if (attachmentGuidsMatch(map.value(QStringLiteral("attachmentGuid")).toString(), attachmentGuid) &&
-                                map.value(QStringLiteral("posterUrl")).toString() != posterUrl) {
-                                map.insert(QStringLiteral("posterUrl"), posterUrl);
-                                modified = true;
-                            }
-                            if (modified) {
-                                m_messages[i] = map;
-                            }
-                        }
-                        emit videoPosterReady(attachmentGuid, posterUrl);
-                    } else {
-                        QFile::remove(tmpPoster);
+                        applyVideoPosterPath(attachmentGuid, posterPath);
+                        return;
                     }
+                    QFile::remove(tmpPoster);
                 } else {
                     QFile::remove(tmpPoster);
+                }
+                if (!zeroSeekFallback) {
+                    ensureVideoPoster(attachmentGuid, videoLocalPath, true);
+                } else {
+                    m_failedPosterCooldownUntilMs.insert(attachmentGuid, QDateTime::currentMSecsSinceEpoch() + 300000LL);
                 }
             });
     connect(proc, &QProcess::errorOccurred, this, [this, proc, killTimer, attachmentGuid, tmpPoster](QProcess::ProcessError) {
@@ -12241,18 +12274,55 @@ void Backend::ensureVideoPoster(const QString &attachmentGuid, const QString &vi
             proc->deleteLater();
             m_generatingPosters.remove(attachmentGuid);
             QFile::remove(tmpPoster);
+            m_failedPosterCooldownUntilMs.insert(attachmentGuid, QDateTime::currentMSecsSinceEpoch() + 300000LL);
         }
     });
     killTimer->start(10000);
     proc->start(ffmpegBin, QStringList{
         QStringLiteral("-y"),
         QStringLiteral("-loglevel"), QStringLiteral("error"),
-        QStringLiteral("-ss"), QStringLiteral("0.1"),
+        QStringLiteral("-ss"), zeroSeekFallback ? QStringLiteral("0") : QStringLiteral("0.1"),
         QStringLiteral("-i"), videoLocalPath,
         QStringLiteral("-frames:v"), QStringLiteral("1"),
         QStringLiteral("-vf"), QStringLiteral("scale='min(640,iw)':-2"),
+        QStringLiteral("-f"), QStringLiteral("image2"),
         QStringLiteral("-q:v"), QStringLiteral("3"),
         tmpPoster
+    });
+}
+
+void Backend::fetchVideoPoster(const QString &guid) {
+    if (guid.isEmpty() || m_demoMode || m_serverUrl.isEmpty() || m_password.isEmpty()) return;
+    if (!isSecureOrLocalIcloudEndpoint()) return;
+    if (!attachmentPosterUrl(guid).isEmpty()) return;
+    if (m_fetchingPosters.contains(guid)) return;
+    const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+    if (m_failedPosterCooldownUntilMs.value(guid, 0) > nowMs) return;
+
+    const QString cacheDir = effectiveHomePath() + QStringLiteral("/.cache/imsg/attachments");
+    QDir().mkpath(cacheDir);
+    const QString safeGuid = sanitizeCacheComponent(guid, 16);
+    const QString posterPath = cacheDir + QLatin1Char('/') + safeGuid + QStringLiteral(".poster.jpg");
+    if (!isPathWithinDir(posterPath, cacheDir)) return;
+
+    m_fetchingPosters.insert(guid);
+    const QString encoded = QString::fromUtf8(QUrl::toPercentEncoding(guid));
+    QNetworkRequest req = makeRequest(QStringLiteral("/api/v1/attachment/%1/live?preview=1&height=480").arg(encoded));
+    req.setTransferTimeout(20000);
+    QNetworkReply *reply = m_mediaNam.get(req);
+    connect(reply, &QNetworkReply::finished, this, [this, reply, guid, posterPath]() {
+        reply->deleteLater();
+        m_fetchingPosters.remove(guid);
+        const int httpStatus = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        const QByteArray bytes = reply->isOpen() ? reply->readAll() : QByteArray();
+        if (reply->error() == QNetworkReply::NoError && (httpStatus == 0 || httpStatus == 200) &&
+            bytes.size() >= 100 && bytes.size() <= 10 * 1024 * 1024 && isDecodableImageData(bytes)) {
+            if (writePrivateFileAtomically(posterPath, bytes)) {
+                applyVideoPosterPath(guid, posterPath);
+                return;
+            }
+        }
+        m_failedPosterCooldownUntilMs.insert(guid, QDateTime::currentMSecsSinceEpoch() + 300000LL);
     });
 }
 
@@ -15774,11 +15844,15 @@ QString Backend::attachmentPosterUrl(const QString &guid) const {
             return QUrl::fromLocalFile(sidecar).toString();
         }
     }
-    if (!isSecureOrLocalIcloudEndpoint()) return QString();
-    return m_serverUrl + QStringLiteral("/api/v1/attachment/")
-           + QString::fromUtf8(QUrl::toPercentEncoding(guid))
-           + QStringLiteral("/live?preview=1&height=480&password=")
-           + QString::fromUtf8(QUrl::toPercentEncoding(m_password));
+    const QString cacheDir = effectiveHomePath() + QStringLiteral("/.cache/imsg/attachments");
+    const QString safeGuid = sanitizeCacheComponent(guid, 16);
+    if (!safeGuid.isEmpty()) {
+        const QString fetchedPoster = cacheDir + QLatin1Char('/') + safeGuid + QStringLiteral(".poster.jpg");
+        if (isPathWithinDir(fetchedPoster, cacheDir) && QFileInfo::exists(fetchedPoster) && QFileInfo(fetchedPoster).size() >= 100) {
+            return QUrl::fromLocalFile(fetchedPoster).toString();
+        }
+    }
+    return QString();
 }
 
 bool Backend::shouldNotifyForIncomingMessage(const QJsonObject &m, const QString &chatGuid, qint64 dateCreated, qint64 rowId) const {
@@ -19976,9 +20050,22 @@ void Backend::deleteIcloudNote(const QString &id) {
                 return;
             }
             if (httpStatus >= 500) {
+                ++m_icloudNotesSnapshotEpoch;
+                clearIcloudMutationRetryState(mutKey);
+                m_pendingIcloudNoteDeletes.remove(id);
+                if (dataVal.isArray() && gen == m_icloudNotesGeneration) {
+                    applyRemoteIcloudNotes(dataVal.toArray());
+                } else {
+                    saveAppState();
+                    fetchIcloudNotes();
+                }
                 emit toastMessage(serverErr.isEmpty()
                                       ? QStringLiteral("Failed to delete note (HTTP %1)").arg(httpStatus)
                                       : QStringLiteral("Failed to delete note: %1").arg(serverErr));
+                if (m_pendingIcloudNoteSaves.contains(id)) {
+                    scheduleIcloudMutationRetry(true);
+                }
+                return;
             }
             recordIcloudMutationFailure(mutKey);
         });
@@ -20315,9 +20402,22 @@ void Backend::deleteIcloudEvent(const QString &id) {
                 return;
             }
             if (httpStatus >= 500) {
+                ++m_icloudEventsSnapshotEpoch;
+                clearIcloudMutationRetryState(mutKey);
+                m_pendingIcloudEventDeletes.remove(id);
+                if (dataVal.isArray() && gen == m_icloudEventsGeneration) {
+                    applyRemoteIcloudEvents(dataVal.toArray());
+                } else {
+                    saveAppState();
+                    fetchIcloudEvents();
+                }
                 emit toastMessage(serverErr.isEmpty()
                                       ? QStringLiteral("Failed to delete event (HTTP %1)").arg(httpStatus)
                                       : QStringLiteral("Failed to delete event: %1").arg(serverErr));
+                if (m_pendingIcloudEventSaves.contains(id)) {
+                    scheduleIcloudMutationRetry(true);
+                }
+                return;
             }
             recordIcloudMutationFailure(mutKey);
         });
@@ -20621,6 +20721,11 @@ void Backend::deleteIcloudPhotos(const QStringList &guids) {
         return;
     }
 
+    const QVariantList prevPhotos = m_icloudPhotos;
+    const int prevTotal = m_icloudPhotosTotal;
+    const bool prevHasMore = m_icloudPhotosHasMore;
+    const quint64 navGen = m_icloudPhotosRequestSeq;
+
     QVariantList remaining;
     remaining.reserve(m_icloudPhotos.size());
     for (const QVariant &v : std::as_const(m_icloudPhotos)) {
@@ -20658,10 +20763,11 @@ void Backend::deleteIcloudPhotos(const QStringList &guids) {
     req.setTransferTimeout(45000);
     QNetworkReply *reply = m_nam.post(req, QJsonDocument(body).toJson(QJsonDocument::Compact));
     const int requestedCount = int(cleanGuids.size());
-    connect(reply, &QNetworkReply::finished, this, [this, reply, requestedCount]() {
+    connect(reply, &QNetworkReply::finished, this, [this, reply, requestedCount, prevPhotos, prevTotal, prevHasMore, navGen]() {
         reply->deleteLater();
         const int httpStatus = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
         const QJsonObject doc = QJsonDocument::fromJson(reply->readAll()).object();
+        const QJsonObject dataObj = doc.value(QStringLiteral("data")).toObject();
         const QString serverErr = doc.value(QStringLiteral("error")).toString().trimmed().isEmpty()
                                       ? doc.value(QStringLiteral("message")).toString().trimmed()
                                       : doc.value(QStringLiteral("error")).toString().trimmed();
@@ -20669,16 +20775,35 @@ void Backend::deleteIcloudPhotos(const QStringList &guids) {
                         (httpStatus == 200 || httpStatus == 0) &&
                         (doc.value(QStringLiteral("status")).toInt(200) == 200);
         if (ok) {
-            int deletedCount = doc.value(QStringLiteral("deletedCount")).toInt(0);
+            int deletedCount = dataObj.value(QStringLiteral("deletedCount")).toInt(0);
             if (deletedCount <= 0) {
-                const QJsonArray delArr = doc.value(QStringLiteral("deletedGuids")).toArray();
-                deletedCount = delArr.isEmpty() ? requestedCount : int(delArr.size());
+                const QJsonArray delArr = dataObj.value(QStringLiteral("deletedGuids")).toArray();
+                if (!delArr.isEmpty()) {
+                    deletedCount = int(delArr.size());
+                } else {
+                    deletedCount = doc.value(QStringLiteral("deletedCount")).toInt(0);
+                    if (deletedCount <= 0) {
+                        const QJsonArray topArr = doc.value(QStringLiteral("deletedGuids")).toArray();
+                        deletedCount = topArr.isEmpty() ? requestedCount : int(topArr.size());
+                    }
+                }
             }
             emit toastMessage(QStringLiteral("Moved %1 photo%2 to Recently Deleted")
                                   .arg(deletedCount)
                                   .arg(deletedCount == 1 ? QString() : QStringLiteral("s")));
-            fetchIcloudPhotos(m_icloudPhotosPage, false);
+            if (m_icloudPhotos.size() <= std::max(12, m_icloudPhotosPageSize)) {
+                fetchIcloudPhotos(m_icloudPhotosPage, false);
+            } else {
+                fetchIcloudPhotosTotalOnly();
+            }
             return;
+        }
+        // Immediate local rollback so UI restores even if refetch fails
+        if (m_icloudPhotosRequestSeq == navGen) {
+            m_icloudPhotos = prevPhotos;
+            m_icloudPhotosTotal = prevTotal;
+            m_icloudPhotosHasMore = prevHasMore;
+            emit icloudPhotosChanged();
         }
         fetchIcloudPhotos(m_icloudPhotosPage, false);
         if (!serverErr.isEmpty()) {

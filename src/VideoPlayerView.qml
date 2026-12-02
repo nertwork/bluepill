@@ -56,6 +56,10 @@ Item {
         }
     }
 
+    onVisibleChanged: {
+        if (!visible) player.stop()
+    }
+
     Component.onDestruction: {
         player.stop()
     }
@@ -110,6 +114,39 @@ Item {
             anchors.fill: videoOut
             cursorShape: Qt.PointingHandCursor
             onClicked: rootView.togglePlayPause()
+        }
+
+        // Downloading / loading indicator while waiting for local video cache
+        Rectangle {
+            objectName: "videoPlayerLoadingOverlay"
+            visible: !rootView.hasError && String(rootView.source).length === 0
+            anchors.centerIn: videoOut
+            width: Math.min(300, parent.width - 32)
+            height: 76
+            radius: theme.radius + 2
+            color: theme.darkBackground
+            border.width: 1
+            border.color: theme.subtleBorder
+            ColumnLayout {
+                anchors.centerIn: parent
+                spacing: 6
+                Text {
+                    Layout.alignment: Qt.AlignHCenter
+                    text: "🎬 " + i18n.tr("Downloading video...")
+                    textFormat: Text.PlainText
+                    font.pixelSize: theme.fontSize
+                    font.bold: true
+                    color: theme.brightForeground
+                }
+                Text {
+                    Layout.alignment: Qt.AlignHCenter
+                    text: rootView.fileName || i18n.tr("Preparing playback...")
+                    textFormat: Text.PlainText
+                    font.pixelSize: theme.fontSize - 3
+                    color: theme.darkForeground
+                    elide: Text.ElideMiddle
+                }
+            }
         }
 
         // Centered play indicator when paused/stopped
@@ -213,7 +250,12 @@ Item {
                     from: 0
                     to: Math.max(1, player.duration)
                     enabled: !rootView.hasError && player.seekable && player.duration > 0
-                    value: pressed ? value : player.position
+                    Binding {
+                        target: scrubSlider
+                        property: "value"
+                        value: player.position
+                        when: !scrubSlider.pressed
+                    }
                     onMoved: {
                         if (player.seekable) {
                             player.position = Math.round(value)

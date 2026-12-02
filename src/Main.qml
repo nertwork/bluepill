@@ -1067,8 +1067,8 @@ ApplicationWindow {
             return
         }
         if (cur.isVideo) {
-            var streamUrl = backend.attachmentStreamUrl(cur.guid, cur.name || "")
-            if (streamUrl && streamUrl.length > 0) return
+            backend.attachmentStreamUrl(cur.guid, cur.name || "")
+            return
         }
         backend.openAttachment(cur.guid, cur.name || "")
     }
@@ -1683,11 +1683,10 @@ ApplicationWindow {
             if (!photos || photos.length === 0) return
             var changed = false
             var updated = []
-            var pendingOpenGuid = ""
-            var pendingOpenName = ""
+            var pendingRequestItem = null
             for (var i = 0; i < root.photoViewerItems.length; ++i) {
                 var item = root.photoViewerItems[i]
-                var ig = item.guid || ""
+                var ig = item ? (item.guid || "") : ""
                 var matched = null
                 for (var j = 0; j < photos.length; ++j) {
                     var p = photos[j]
@@ -1698,26 +1697,27 @@ ApplicationWindow {
                 }
                 if (matched) {
                     var nextUrl = (matched.localUrl && matched.localUrl.length > 0) ? matched.localUrl : (item.localUrl || "")
+                    var nextPreview = (matched.previewUrl && matched.previewUrl.length > 0) ? matched.previewUrl : (item.previewUrl || "")
+                    var nextPoster = (matched.posterUrl && matched.posterUrl.length > 0) ? matched.posterUrl : (nextPreview || item.posterUrl || "")
                     var nextEvicted = !!matched.isCloudEvicted && nextUrl.length === 0
                     var nextCanUnpurge = matched.canUnpurge !== false
                     var nextCanReq = !nextEvicted || nextCanUnpurge
-                    if (nextUrl !== (item.localUrl || "") || nextEvicted !== !!item.isCloudEvicted || nextCanReq !== !!item.canRequestAttachment) {
+                    if (nextUrl !== (item.localUrl || "") || nextPreview !== (item.previewUrl || "") || nextPoster !== (item.posterUrl || "") || nextEvicted !== !!item.isCloudEvicted || nextCanReq !== !!item.canRequestAttachment) {
                         changed = true
                     }
-                    updated.push({
-                        guid: item.guid,
-                        name: item.name,
-                        mimeType: item.mimeType || "",
+                    var mergedItem = Object.assign({}, item, {
                         localUrl: nextUrl,
-                        previewUrl: item.previewUrl || "",
-                        sourceUrl: item.sourceUrl || "",
+                        previewUrl: nextPreview,
+                        posterUrl: nextPoster,
+                        isVideo: Boolean(item.isVideo || matched.isVideo || matched.mediaType === "video"),
+                        isIcloudPhoto: Boolean(item.isIcloudPhoto !== false),
                         isCloudEvicted: nextEvicted,
                         canUnpurge: nextCanUnpurge,
                         canRequestAttachment: nextCanReq
                     })
+                    updated.push(mergedItem)
                     if (i === root.photoViewerIndex && root.showPhotoViewer && nextUrl.length === 0 && !nextEvicted && ig.length > 0) {
-                        pendingOpenGuid = ig
-                        pendingOpenName = item.name || ""
+                        pendingRequestItem = mergedItem
                     }
                 } else {
                     updated.push(item)
@@ -1726,8 +1726,8 @@ ApplicationWindow {
             if (changed) {
                 root.photoViewerItems = updated
             }
-            if (pendingOpenGuid.length > 0) {
-                backend.openAttachment(pendingOpenGuid, pendingOpenName)
+            if (pendingRequestItem !== null) {
+                root.requestViewerAttachmentIfNeeded(pendingRequestItem)
             }
         }
         function onIcloudPhotoStaged(chatGuid, localPath, fileName) {
@@ -1922,7 +1922,7 @@ ApplicationWindow {
             }
         }
     }
-    readonly property bool _blockingModalOrPopupOpen: firstRunOnboardingModal.visible || root.showPhotoViewer || root.showServerConfigModal || root.showUpdateModal || root.showNewChatModal || root.showContactModal || root.showDeleteChatModal || root.showShortcutsModal || effectMenuPopup.visible || scheduleMenuPopup.visible || composerAppsMenu.visible || filterMenuPopup.visible || renameChatPopup.visible || chatContextMenuPopup.visible || icloudNotesPopup.visible || icloudCalendarPopup.visible || icloudPhotosPopup.visible
+    readonly property bool _blockingModalOrPopupOpen: rootConfirmPopup.visible || firstRunOnboardingModal.visible || root.showPhotoViewer || root.showServerConfigModal || root.showUpdateModal || root.showNewChatModal || root.showContactModal || root.showDeleteChatModal || root.showShortcutsModal || effectMenuPopup.visible || scheduleMenuPopup.visible || composerAppsMenu.visible || filterMenuPopup.visible || renameChatPopup.visible || chatContextMenuPopup.visible || icloudNotesPopup.visible || icloudCalendarPopup.visible || icloudPhotosPopup.visible
     Shortcut {
         sequences: ["Alt+Down", "Ctrl+J", "Ctrl+Tab"]
         enabled: !root._blockingModalOrPopupOpen
@@ -2091,7 +2091,9 @@ ApplicationWindow {
     Shortcut {
         sequence: "Escape"
         onActivated: {
-            if (root.showPhotoViewer) {
+            if (rootConfirmPopup.visible) {
+                rootConfirmPopup.close()
+            } else if (root.showPhotoViewer) {
                 root.closePhotoViewer()
             } else if (firstRunOnboardingModal.visible) {
                 root.forceShowOnboarding = false
@@ -5693,8 +5695,17 @@ ApplicationWindow {
                                                 objectName: "inlineVideoAttachmentCard"
                                                 required property var modelData
                                                 required property int index
+                                                property string livePosterUrl: ""
                                                 readonly property string resolvedVidUrl: msgDelegate.resolveAttachmentUrl(modelData.guid || "", modelData.localUrl || "")
-                                                readonly property string resolvedPosterUrl: modelData.posterUrl || ""
+                                                readonly property string resolvedPosterUrl: livePosterUrl.length > 0 ? livePosterUrl : (modelData.posterUrl || "")
+                                                Connections {
+                                                    target: backend
+                                                    function onVideoPosterReady(guid, posterUrl) {
+                                                        if (modelData && modelData.guid === guid && posterUrl && posterUrl.length > 0) {
+                                                            inlineVideoCard.livePosterUrl = posterUrl
+                                                        }
+                                                    }
+                                                }
                                                 width: Math.min(msgDelegate.isBubblelessMedia ? 320 : 280, bubbleContent.maxTextW + (msgDelegate.isBubblelessMedia ? 0 : 28))
                                                 height: 190
                                                 radius: msgDelegate.isBubblelessMedia ? 16 : 10
@@ -8013,7 +8024,13 @@ ApplicationWindow {
         Shortcut {
             sequence: "Escape"
             context: Qt.WindowShortcut
-            onActivated: noteDetailWindow.close()
+            onActivated: {
+                if (noteDetailConfirmPopup.visible) {
+                    noteDetailConfirmPopup.close()
+                } else {
+                    noteDetailWindow.close()
+                }
+            }
         }
 
         ThemedConfirmPopup {
@@ -8562,8 +8579,8 @@ ApplicationWindow {
                         var noteTitle = noteDetailTitleInput.text.trim() || i18n.tr("Untitled Note")
                         var isIcloud = noteDetailWindow.noteSyncSource === "apple_notes_ro"
                         var bodyMsg = isIcloud
-                                      ? i18n.tr("Delete "%1"? This moves the iCloud Note to Recently Deleted across your Apple devices.").arg(noteTitle)
-                                      : i18n.tr("Delete "%1" from Local Hub Notes?").arg(noteTitle)
+                                      ? i18n.tr("Delete \"%1\"? This moves the iCloud Note to Recently Deleted across your Apple devices.").arg(noteTitle)
+                                      : i18n.tr("Delete \"%1\" from Local Hub Notes?").arg(noteTitle)
                         noteDetailConfirmPopup.ask(
                             "🗑 " + i18n.tr("Delete Note?"),
                             bodyMsg,
@@ -9447,8 +9464,8 @@ ApplicationWindow {
                                     var noteTitle = noteTitleInput.text.trim() || i18n.tr("Untitled Note")
                                     var isIcloud = icloudNotesPopup.selectedNoteSyncSource === "apple_notes_ro"
                                     var bodyMsg = isIcloud
-                                                  ? i18n.tr("Delete "%1"? This moves the iCloud Note to Recently Deleted across your Apple devices.").arg(noteTitle)
-                                                  : i18n.tr("Delete "%1" from Local Hub Notes?").arg(noteTitle)
+                                                  ? i18n.tr("Delete \"%1\"? This moves the iCloud Note to Recently Deleted across your Apple devices.").arg(noteTitle)
+                                                  : i18n.tr("Delete \"%1\" from Local Hub Notes?").arg(noteTitle)
                                     rootConfirmPopup.ask(
                                         "🗑 " + i18n.tr("Delete Note?"),
                                         bodyMsg,
@@ -9772,8 +9789,8 @@ ApplicationWindow {
                                 var eventTitle = modelData.title || i18n.tr("Untitled Event")
                                 var isIcloud = modelData.syncSource === "apple_calendar_ro"
                                 var bodyMsg = isIcloud
-                                              ? i18n.tr("Delete "%1" from iCloud Calendar? This removes the event across your Apple devices.").arg(eventTitle)
-                                              : i18n.tr("Delete "%1" from Calendar?").arg(eventTitle)
+                                              ? i18n.tr("Delete \"%1\" from iCloud Calendar? This removes the event across your Apple devices.").arg(eventTitle)
+                                              : i18n.tr("Delete \"%1\" from Calendar?").arg(eventTitle)
                                 rootConfirmPopup.ask(
                                     "🗑 " + i18n.tr("Delete Event?"),
                                     bodyMsg,
@@ -10003,9 +10020,16 @@ ApplicationWindow {
                     Connections {
                         target: backend
                         function onAttachmentReady(guid, localUrl) {
-                            if (modelData && modelData.guid === guid && localUrl && localUrl.length > 0) {
+                            if (!modelData || modelData.guid !== guid || !localUrl || localUrl.length === 0) return
+                            var isVid = Boolean(modelData.isVideo || modelData.mediaType === "video")
+                            if (isVid) return
+                            photoTileDelegate.readyLocalGuid = guid
+                            photoTileDelegate.readyLocalUrl = localUrl
+                        }
+                        function onVideoPosterReady(guid, posterUrl) {
+                            if (modelData && modelData.guid === guid && posterUrl && posterUrl.length > 0) {
                                 photoTileDelegate.readyLocalGuid = guid
-                                photoTileDelegate.readyLocalUrl = localUrl
+                                photoTileDelegate.readyLocalUrl = posterUrl
                             }
                         }
                     }
@@ -10245,7 +10269,7 @@ ApplicationWindow {
                                     var itemName = modelData.name || i18n.tr("this item")
                                     rootConfirmPopup.ask(
                                         "🗑 " + i18n.tr("Delete Photo?"),
-                                        i18n.tr("Move "%1" to Recently Deleted in iCloud Photos? macOS may prompt for approval on your Mac.").arg(itemName),
+                                        i18n.tr("Move \"%1\" to Recently Deleted in iCloud Photos? macOS may prompt for approval on your Mac.").arg(itemName),
                                         "🗑 " + i18n.tr("Delete"),
                                         function() {
                                             var nextSel = Object.assign({}, icloudPhotosPopup.selectedPhotos || ({}))
@@ -11008,10 +11032,24 @@ ApplicationWindow {
                             ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
                             model: root.contactInfoMedia.photos || []
                             delegate: Item {
+                                id: infoPhotoTile
                                 required property var modelData
                                 required property int index
+                                property string livePosterUrl: ""
+                                readonly property bool tileIsVideo: Boolean(modelData && modelData.isVideo)
+                                readonly property string tileThumbUrl: tileIsVideo
+                                                                       ? (livePosterUrl.length > 0 ? livePosterUrl : (modelData.posterUrl || ""))
+                                                                       : (modelData.localUrl || "")
                                 width: infoPhotoGrid.cellWidth
                                 height: infoPhotoGrid.cellHeight
+                                Connections {
+                                    target: backend
+                                    function onVideoPosterReady(guid, posterUrl) {
+                                        if (modelData && modelData.guid === guid && posterUrl && posterUrl.length > 0) {
+                                            infoPhotoTile.livePosterUrl = posterUrl
+                                        }
+                                    }
+                                }
                                 Rectangle {
                                     anchors.fill: parent
                                     anchors.margins: 3
@@ -11019,8 +11057,9 @@ ApplicationWindow {
                                     clip: true
                                     color: theme.lighterBackground
                                     Image {
+                                        id: infoPhotoThumbImg
                                         anchors.fill: parent
-                                        source: modelData.localUrl || ""
+                                        source: infoPhotoTile.tileThumbUrl
                                         sourceSize.width: 240
                                         asynchronous: true
                                         autoTransform: true
@@ -11028,9 +11067,26 @@ ApplicationWindow {
                                     }
                                     Text {
                                         anchors.centerIn: parent
-                                        visible: !(modelData.localUrl || "").length
+                                        visible: !infoPhotoTile.tileIsVideo && infoPhotoThumbImg.status !== Image.Ready
                                         text: "📷"
                                         font.pixelSize: theme.fontSize + 6
+                                    }
+                                    Rectangle {
+                                        visible: infoPhotoTile.tileIsVideo
+                                        anchors.centerIn: parent
+                                        width: 34
+                                        height: 34
+                                        radius: 17
+                                        color: theme.overlayBackground
+                                        border.width: 1.5
+                                        border.color: theme.accent
+                                        Text {
+                                            anchors.centerIn: parent
+                                            anchors.horizontalCenterOffset: 1
+                                            text: "▶"
+                                            font.pixelSize: 14
+                                            color: theme.brightForeground
+                                        }
                                     }
                                     MouseArea {
                                         anchors.fill: parent
@@ -15225,6 +15281,22 @@ ApplicationWindow {
                     root.photoViewerItems = items
                 }
             }
+            function onVideoPosterReady(guid, posterUrl) {
+                if (!root.showPhotoViewer || !guid || !posterUrl) return
+                var items = root.photoViewerItems ? root.photoViewerItems.slice() : []
+                var changed = false
+                for (var i = 0; i < items.length; ++i) {
+                    if (items[i] && items[i].guid === guid && items[i].posterUrl !== posterUrl) {
+                        var copy = Object.assign({}, items[i])
+                        copy.posterUrl = posterUrl
+                        items[i] = copy
+                        changed = true
+                    }
+                }
+                if (changed) {
+                    root.photoViewerItems = items
+                }
+            }
         }
 
         // Backdrop click to close
@@ -15469,9 +15541,12 @@ ApplicationWindow {
                         var itemName = cp.name || i18n.tr("this item")
                         rootConfirmPopup.ask(
                             "🗑 " + i18n.tr("Delete Photo?"),
-                            i18n.tr("Move "%1" to Recently Deleted in iCloud Photos? macOS may prompt for approval on your Mac.").arg(itemName),
+                            i18n.tr("Move \"%1\" to Recently Deleted in iCloud Photos? macOS may prompt for approval on your Mac.").arg(itemName),
                             "🗑 " + i18n.tr("Delete"),
                             function() {
+                                if (videoPlayerLoader.item && typeof videoPlayerLoader.item.stopPlayback === "function") {
+                                    videoPlayerLoader.item.stopPlayback()
+                                }
                                 backend.deleteIcloudPhotos([targetGuid])
                                 var remaining = []
                                 for (var i = 0; i < root.photoViewerItems.length; ++i) {
@@ -15484,6 +15559,7 @@ ApplicationWindow {
                                 } else {
                                     root.photoViewerItems = remaining
                                     root.photoViewerIndex = Math.min(root.photoViewerIndex, remaining.length - 1)
+                                    root.requestViewerAttachmentIfNeeded(remaining[root.photoViewerIndex])
                                 }
                             }
                         )
@@ -15642,11 +15718,11 @@ ApplicationWindow {
                 if (!fullItemIsVideo) return ""
                 var cp = photoViewerModal.currentPhoto
                 if (cp.localUrl && cp.localUrl.length > 0) return cp.localUrl
-                if (cp.guid && cp.guid.length > 0 && !cp.isCloudEvicted) {
-                    var streamUrl = backend.attachmentStreamUrl(cp.guid, cp.name || "")
-                    if (streamUrl && streamUrl.length > 0) return streamUrl
+                if (cp.guid && cp.guid.length > 0) {
+                    var cachedUrl = backend.cachedAttachmentUrl(cp.guid)
+                    if (cachedUrl && cachedUrl.length > 0) return cachedUrl
                 }
-                return cp.sourceUrl || ""
+                return ""
             }
             readonly property string fullPhotoSource: fullItemIsVideo ? "" : (photoViewerModal.currentPhoto.localUrl || photoViewerModal.currentPhoto.previewUrl || photoViewerModal.currentPhoto.sourceUrl || ((photoViewerModal.currentPhoto.guid && !photoViewerModal.currentPhoto.isCloudEvicted) ? backend.attachmentDownloadUrl(photoViewerModal.currentPhoto.guid) : ""))
             readonly property bool fullPhotoIsAnimated: !fullItemIsVideo && (backend.isAnimatedImageAttachment(photoViewerModal.currentPhoto.mimeType || "", photoViewerModal.currentPhoto.name || "")

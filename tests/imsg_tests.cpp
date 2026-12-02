@@ -15090,7 +15090,10 @@ private slots:
         QVERIFY(cachedMovUrl.endsWith(QStringLiteral(".mov")));
         QVERIFY(!cachedMovUrl.endsWith(QStringLiteral(".jpg")));
         QVERIFY(cachedMp4Url.endsWith(QStringLiteral(".mp4")));
-        QVERIFY(b.attachmentPosterUrl(QStringLiteral("vidguid000000001")).endsWith(QStringLiteral(".poster.jpg")));
+        const QString posterUrl = b.attachmentPosterUrl(QStringLiteral("vidguid000000001"));
+        QVERIFY(posterUrl.endsWith(QStringLiteral(".poster.jpg")));
+        QVERIFY(!posterUrl.contains(QStringLiteral("password=")));
+        QVERIFY(!b.attachmentPosterUrl(QStringLiteral("uncached-vid-guid")).contains(QStringLiteral("password=")));
         QCOMPARE(b.attachmentStreamUrl(QStringLiteral("vidguid000000001"), QStringLiteral("clip.mov")), cachedMovUrl);
 
         // 5. openAttachment() on uncached video triggers download + pending open and keeps .mp4 intact
@@ -15144,7 +15147,7 @@ private slots:
         QVERIFY(mockServer.listen(QHostAddress::LocalHost, 0));
 
         int deleteHttpStatus = 200;
-        QByteArray deleteResponseBody = R"({"status":200,"deletedCount":1,"deletedGuids":["photo-a"]})";
+        QByteArray deleteResponseBody = R"({"status":200,"data":{"deletedCount":1,"deletedGuids":["photo-a"]}})";
         QByteArray photosListJson = R"({"status":200,"total":1,"hasMore":false,"data":[{"guid":"photo-b","name":"IMG_0002.JPG","mediaType":"photo"}]})";
         int deletePostCount = 0;
         QByteArray lastDeleteBody;

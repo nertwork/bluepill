@@ -32,6 +32,7 @@ Controls.Popup {
     padding: 22
     width: Math.min(460, Math.max(320, (Controls.Overlay.overlay ? Controls.Overlay.overlay.width : 500) - 32))
     closePolicy: Controls.Popup.CloseOnEscape | Controls.Popup.CloseOnPressOutside
+    onClosed: onConfirmCallback = null
 
     Controls.Overlay.modal: Rectangle {
         color: theme.modalScrim

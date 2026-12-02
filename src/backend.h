@@ -625,6 +625,7 @@ public:
     Q_INVOKABLE void openAttachmentExternally(const QString &guid, const QString &transferName = QString());
     Q_INVOKABLE QString attachmentStreamUrl(const QString &guid, const QString &transferName = QString());
     Q_INVOKABLE QString attachmentPosterUrl(const QString &guid) const;
+    Q_INVOKABLE void fetchVideoPoster(const QString &guid);
     Q_INVOKABLE void openUrl(const QString &url);
     bool cloudLoggedIn() const;
     bool cloudSignInPending() const { return m_cloudSignInPending; }
@@ -1081,7 +1082,8 @@ private:
     void prefetchRecentChatAttachments();
     void rebuildSelectedChatMessages();
     void downloadAttachment(const QString &attachmentGuid, const QString &transferName, bool highPriority = false);
-    void ensureVideoPoster(const QString &attachmentGuid, const QString &videoLocalPath);
+    void ensureVideoPoster(const QString &attachmentGuid, const QString &videoLocalPath, bool zeroSeekFallback = false);
+    void applyVideoPosterPath(const QString &attachmentGuid, const QString &posterPath);
     void pumpAttachmentDownloadQueue();
     bool sendAttachmentInternal(const QString &chatGuid, const QString &filePath, const QString &caption, bool ownedVoiceRecording);
     QString resolveMergedOutgoingReceiptAndPending(const QString &canonicalGuid, const QString &realGuid, const QJsonObject &fallbackObj, int *outErrCode = nullptr);
@@ -1482,6 +1484,8 @@ private:
     QString m_pendingOpenGuid;
     QString m_pendingOpenName;
     QSet<QString> m_generatingPosters;
+    QSet<QString> m_fetchingPosters;
+    QHash<QString, qint64> m_failedPosterCooldownUntilMs;
     QString m_lastOpenedUrl;
     qint64 m_lastOpenedUrlTimeMs = 0;
     QPointer<QSystemTrayIcon> m_trayIcon;
