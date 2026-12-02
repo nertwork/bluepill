@@ -65,7 +65,8 @@ On any Mac signed into your Apple ID (`Messages.app`):
 
 ```bash
 brew install nertwork/tap/bluepill
-bluepill-server login   # Opens https://bluepill.app/portal to link your Mac
+bluepill-server login               # Opens https://bluepill.app/portal to link your Mac
+bluepill-server setup-permissions   # Checks FDA, BluePillPhotoHelper.app Photos & Notes/Calendar Automation
 brew services start bluepill
 ```
 
@@ -122,6 +123,7 @@ bluepill --webui
   - **Paginated & Full-Screen (`⛶ Full Screen`) iCloud Photos, Notes & Calendar** with customizable `24 / 60 / 120` items per page selector, custom scrollbar, and page navigator.
   - Full local macOS **Photos.app** library browser with instant preview, zoom, copy, and download, plus Apple **Calendar** events with schedule and day agendas.
   - `bluepill-server preflight` verifies macOS Full Disk Access for `NoteStore.sqlite`, `Calendar.sqlitedb`, and `Photos.sqlite`, and automatically enables/kickstarts `com.apple.photolibraryd` and `com.apple.cloudphotod` on macOS so iCloud `Photos.app` library assets and derivatives stay synced.
+  - `bluepill-server setup-permissions` (with optional `--check-only` / `--json`) checks and guides setup for all required macOS Privacy & Security permissions: Full Disk Access (`chat.db`), **`BluePillPhotoHelper.app`** Photos Full Access (installed into `/Library/Application Support/BluePill/BluePillPhotoHelper.app` or `~/Library/Application Support/BluePill/BluePillPhotoHelper.app` for iCloud Photos deletion), and macOS Automation for `Notes.app` and `Calendar.app`.
 - **Customizable Notifications, System Tray, Auto-Updates & Calm Collapsible Settings:**
   - Eliminates spurious startup/historical/self-echo audio alerts via startup baseline (`m_initialSyncComplete`, `m_startupTimestamp`, `m_startupHighestRowId`), persistent `notifiedMessageGuids` in `state.json`, and active-chat focus mute (`notificationMuteWhenActive`).
   - Configurable in **`⚙ Settings` (`Ctrl+,`) -> Notifications** with toggles for **Desktop Banner**, **Audio Ding**, **Mute Focused Chat**, **Minimize to Tray on Close** (`minimizeToTrayOnClose`, default ON; use `Ctrl+Q` or tray **Quit** to exit), single-instance window wake, click-to-focus desktop notifications, and **6 built-in synthesized `.wav` presets** (`Classic Chime`, `Crystal Ding`, `Tri-Tone Marimba`, `Soft Pop`, `Glass Ping`, `System Tone`).
@@ -133,6 +135,7 @@ bluepill --webui
   bluepill status --json
   bluepill recent --limit 10 --json
   bluepill send "+14155550142" "Hello from BluePill CLI" --json
+  bluepill-server setup-permissions --check-only
   bluepill-server preflight --json
   bluepill-server doctor
   bluepill --webui
@@ -143,10 +146,11 @@ bluepill --webui
 ## Configuring Your Endpoint, Apple Account & Relay Settings
 
 1. **Sign into Apple Messages on your Mac:** Open `Messages.app`, sign in with your Apple Account, and (optionally, for SMS/RCS) enable **Settings → Apps → Messages → Text Message Forwarding** on your iPhone.
-2. **Grant macOS Permissions & Start the Relay:** Under **System Settings → Privacy & Security**, enable:
+2. **Grant macOS Permissions & Start the Relay:** Run `bluepill-server setup-permissions` (or `bluepill-server setup-permissions --check-only`) and under **System Settings → Privacy & Security**, enable:
    - **Full Disk Access** for Terminal / Homebrew Python (`chat.db`, Notes, Calendar, Photos)
-   - **Automation → Messages** for Python / `bluepill-server` (required for sending when Private API is not enabled)
-   Then run `brew services start bluepill` and verify with `bluepill-server doctor` (`Messages Automation: ok`).
+   - **Automation** for Python / `bluepill-server` to control **Messages.app**, **Notes.app**, and **Calendar.app** (required for sending via AppleScript and deleting iCloud Notes/Events)
+   - **Photos (Full Access)** for **`BluePillPhotoHelper.app`** (installed automatically by Homebrew into `/Library/Application Support/BluePill/BluePillPhotoHelper.app` or `~/Library/Application Support/BluePill/BluePillPhotoHelper.app`, required for moving deleted iCloud Photos to Recently Deleted)
+   Then run `brew services start bluepill` and verify with `bluepill-server doctor` and `bluepill-server setup-permissions --check-only`.
 3. **Connect Your Linux Desktop Client:** Launch `bluepill` and press **`Ctrl+,`** (or click **`⚙ Settings`**) to enter your **Primary Server URL** (`http://<mac-ip>:1235`, `https://your-relay.example.com`, or Direct SSH `ssh://user@mac-host`), optional **Failover URL**, and **API Password**, or pre-configure `~/.config/bluepill/config.json` (`0600`) or environment variables (`BLUEPILL_SERVER_URL`, `BLUEPILL_PASSWORD`).
 
 ### Local Database & Credential Privacy

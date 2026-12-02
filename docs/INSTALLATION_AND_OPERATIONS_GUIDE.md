@@ -428,8 +428,9 @@ brew install nertwork/tap/bluepill
 bluepill-server --version
 # Output: bluepill-server 1.2.19
 
-# Link your Mac to BluePill Cloud (opens https://bluepill.app/portal) & start service
+# Link your Mac to BluePill Cloud (opens https://bluepill.app/portal), verify permissions, & start service
 bluepill-server login
+bluepill-server setup-permissions
 brew services start bluepill
 
 # Verify Cloud Relay status & Cloud Managed Updates at any time
@@ -461,11 +462,17 @@ macOS Privacy protections (TCC) protect `~/Library/Messages/chat.db` and Contact
    - The `bluepill-server` executable (run `which bluepill-server`).
 
 #### Granting Automation Permissions:
-Under **Privacy & Security** -> **Automation**, ensure your terminal / service has permission to control **Messages.app**.
+Under **Privacy & Security** -> **Automation**, ensure Python / `bluepill-server` has permission to control **Messages.app**, **Notes.app**, and **Calendar.app**.
+
+#### Granting Photos Full Access (`BluePillPhotoHelper.app`):
+Homebrew installs the universal **`BluePillPhotoHelper.app`** PhotoKit helper into `/Library/Application Support/BluePill/BluePillPhotoHelper.app` (or `~/Library/Application Support/BluePill/BluePillPhotoHelper.app` when non-root) so `bluepill-server` can delete iCloud Photos via Apple's official PhotoKit API.
+- Run **`bluepill-server setup-permissions`** in a macOS GUI terminal session to inspect Full Disk Access, trigger the official Photos consent dialog (`open -W -a BluePillPhotoHelper.app --args --authorize`) if `notDetermined`, and trigger the official Notes/Calendar Automation prompts (`AEDeterminePermissionToAutomateTarget`) if needed.
+- For non-interactive scripts or SSH checks, run **`bluepill-server setup-permissions --check-only`** (supports `--json`).
 
 #### Verification Command:
-Run this non-interactive check in your terminal:
+Run these non-interactive checks in your terminal:
 ```bash
+bluepill-server setup-permissions --check-only
 sqlite3 ~/Library/Messages/chat.db "SELECT count(*) FROM chat;" </dev/null
 ```
 If this prints an integer (e.g., `42`), Full Disk Access is working properly. If you receive `Error: unable to open database file: unable to open database file` or `Operation not permitted`, re-verify your Full Disk Access entries.

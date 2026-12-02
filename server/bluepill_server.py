@@ -498,11 +498,16 @@ class _AEDesc(ctypes.Structure):
     ]
 
 
-def _check_macos_automation_permission(bundle_id: str) -> Optional[int]:
-    """Non-blocking TCC Automation preflight via AEDeterminePermissionToAutomateTarget.
+def _check_macos_automation_permission(
+    bundle_id: str,
+    ask_user_if_needed: bool = False,
+    raise_on_deny: bool = True,
+) -> Optional[int]:
+    """TCC Automation preflight via AEDeterminePermissionToAutomateTarget.
 
-    Uses askUserIfNeeded=False to fail fast (<10ms) with PermissionError (HTTP 403) on
-    -1743 (denied) or -1744 (errAEEventWouldRequireUserConsent) instead of wedging tccd.
+    Defaults to askUserIfNeeded=False to fail fast (<10ms) with PermissionError (HTTP 403)
+    on -1743 (denied) or -1744 (errAEEventWouldRequireUserConsent) instead of wedging tccd.
+    Interactive setup-permissions passes ask_user_if_needed=True, raise_on_deny=False.
     Gracefully skips on non-darwin, unavailable ApplicationServices, or -600 (procNotFound).
     """
     if sys.platform != "darwin" or not bundle_id:
@@ -556,13 +561,22 @@ def _check_macos_automation_permission(bundle_id: str) -> Optional[int]:
     if err != 0:
         return None
     try:
-        status = int(ae_determine(ctypes.byref(target_desc), type_wildcard, type_wildcard, False))
+        status = int(
+            ae_determine(
+                ctypes.byref(target_desc),
+                type_wildcard,
+                type_wildcard,
+                bool(ask_user_if_needed),
+            )
+        )
     finally:
         try:
             ae_dispose(ctypes.byref(target_desc))
         except Exception:
             pass
 
+    if not raise_on_deny:
+        return status
     if status == 0 or status == -600:
         return status
     if status in (-1743, -1744):
@@ -9939,6 +9953,10 @@ end run
             candidates.append(os.path.expanduser(env_path))
         candidates.append("/Library/Application Support/BluePill/BluePillPhotoHelper.app")
         candidates.append(os.path.expanduser("~/Library/Application Support/BluePill/BluePillPhotoHelper.app"))
+        real_dir = os.path.dirname(os.path.realpath(__file__))
+        candidates.append(os.path.join(os.path.dirname(real_dir), "libexec", "BluePillPhotoHelper.app"))
+        candidates.append("/opt/homebrew/opt/bluepill/libexec/BluePillPhotoHelper.app")
+        candidates.append("/usr/local/opt/bluepill/libexec/BluePillPhotoHelper.app")
         server_dir = os.path.dirname(os.path.abspath(__file__))
         candidates.append(os.path.join(server_dir, "BluePillPhotoHelper.app"))
         candidates.append(os.path.join(server_dir, "macos", "BluePillPhotoHelper.app"))
@@ -10663,15 +10681,30 @@ end run
         if actual_sha != expected_sha:
             raise RuntimeError(f"SHA256 mismatch for {bottle_name}: {actual_sha} != {expected_sha}")
         extracted_src: Optional[bytes] = None
+        helper_members: List[Tuple[str, bytes]] = []
         with tarfile.open(fileobj=io.BytesIO(bottle_bytes), mode="r:gz") as tf:
             for member in tf.getmembers():
-                if member.isfile() and member.name.endswith("/bin/bluepill-server"):
+                if not member.isfile():
+                    continue
+                if member.name.endswith("/bin/bluepill-server"):
                     if member.size > 10 * 1024 * 1024:
                         raise RuntimeError("bluepill-server script exceeded maximum allowed size")
                     fobj = tf.extractfile(member)
                     if fobj is not None:
                         extracted_src = self._read_bounded(fobj, 10 * 1024 * 1024, "bluepill-server")
-                    break
+                elif "/libexec/BluePillPhotoHelper.app/" in member.name:
+                    rel_part = member.name.split("/libexec/BluePillPhotoHelper.app/", 1)[1].lstrip("/")
+                    if (
+                        rel_part
+                        and ".." not in rel_part.split("/")
+                        and not os.path.isabs(rel_part)
+                        and member.size <= 20 * 1024 * 1024
+                    ):
+                        fobj = tf.extractfile(member)
+                        if fobj is not None:
+                            helper_members.append(
+                                (rel_part, self._read_bounded(fobj, 20 * 1024 * 1024, rel_part))
+                            )
         if not extracted_src:
             raise RuntimeError(f"bluepill-server missing from {bottle_name}")
         ast.parse(extracted_src.decode("utf-8"))
@@ -10698,6 +10731,23 @@ end run
                     os.unlink(tmp_path)
                 except OSError:
                     pass
+        if helper_members and sys.platform == "darwin":
+            try:
+                with tempfile.TemporaryDirectory(prefix="bp_photo_stage_") as stage_root:
+                    stage_app = os.path.join(stage_root, "BluePillPhotoHelper.app")
+                    stage_app_real = os.path.realpath(stage_app)
+                    os.makedirs(stage_app_real, exist_ok=True)
+                    for rel_part, data in helper_members:
+                        dest_f = os.path.realpath(os.path.join(stage_app_real, rel_part))
+                        if not dest_f.startswith(stage_app_real + os.sep):
+                            continue
+                        os.makedirs(os.path.dirname(dest_f), exist_ok=True)
+                        with open(dest_f, "wb") as hf:
+                            hf.write(data)
+                    if os.path.isfile(os.path.join(stage_app_real, "Contents", "MacOS", "BluePillPhotoHelper")):
+                        _install_photo_helper_app(source_app=stage_app_real, force=True)
+            except Exception as exc:
+                self.logger.warning("[updates] Failed to install bundled BluePillPhotoHelper.app: %s", exc)
         self.logger.info("[updates] Replaced %s with verified v%s release bottle; restarting service...", target_path, ver)
         self._restart_macos_service()
 
@@ -20431,6 +20481,150 @@ const collectText = (el) => [el.textContent || '', ...(el.children || []).map(co
             v19_srv.shutdown()
             v19_srv.server_close()
 
+    # --- Selftest: setup-permissions & BluePillPhotoHelper.app installer ---
+    with tempfile.TemporaryDirectory() as sp_dir:
+        sp_db_ok = os.path.join(sp_dir, "chat.db")
+        with open(sp_db_ok, "wb") as sp_f:
+            sp_f.write(b"SQLite format 3\x00")
+        sp_db_missing = os.path.join(sp_dir, "missing_chat.db")
+        sp_eng = BluePillEngine(db_path=sp_db_ok, password="sp-pw", enable_background_daemons=False)
+
+        # 1. _install_photo_helper_app (non-darwin skip + darwin install into fallback user dir)
+        src_helper = os.path.join(sp_dir, "src", "BluePillPhotoHelper.app")
+        os.makedirs(os.path.join(src_helper, "Contents", "MacOS"), exist_ok=True)
+        with open(os.path.join(src_helper, "Contents", "MacOS", "BluePillPhotoHelper"), "wb") as shf:
+            shf.write(b"#!/bin/sh\nexit 0\n")
+        non_dar = _install_photo_helper_app(source_app=src_helper, platform_name="linux")
+        assert non_dar["installed"] is False and non_dar["action"] == "skipped_non_darwin", non_dar
+
+        xattr_calls: List[List[str]] = []
+        target_user_dir = os.path.join(sp_dir, "user_app_support", "BluePill")
+        inst_res = _install_photo_helper_app(
+            source_app=src_helper,
+            target_dir=target_user_dir,
+            force=True,
+            runner=lambda cmd, **_kw: xattr_calls.append(list(cmd)) or subprocess.CompletedProcess(cmd, 0, "", ""),
+            platform_name="darwin",
+        )
+        assert inst_res["installed"] is True and inst_res["action"] == "installed", inst_res
+        installed_helper = inst_res["path"]
+        assert os.path.isfile(os.path.join(installed_helper, "Contents", "MacOS", "BluePillPhotoHelper"))
+        if shutil.which("xattr"):
+            assert any("com.apple.quarantine" in c for c in xattr_calls), xattr_calls
+
+        # 2. Non-darwin setup_macos_permissions skips gracefully
+        sp_non_darwin = setup_macos_permissions(sp_eng, check_only=False, platform_name="linux")
+        assert sp_non_darwin["status"] == "ok" and sp_non_darwin["all_ok"] is True, sp_non_darwin
+
+        # 3. Check-only mode reports [ACTION NEEDED] without launching prompts or System Settings
+        sp_calls: List[List[str]] = []
+        ask_flags: List[Tuple[str, bool]] = []
+        photo_state = {"status": "notDetermined"}
+        tcc_codes = {"com.apple.Notes": -1744, "com.apple.iCal": -1743}
+
+        def _sp_runner(cmd: List[str], **_kw: Any) -> Any:
+            sp_calls.append(list(cmd))
+            if cmd and cmd[0] == "/usr/bin/open":
+                if "--status" in cmd:
+                    out_p = cmd[cmd.index("--output") + 1]
+                    with open(out_p, "w", encoding="utf-8") as of:
+                        json.dump({"ok": True, "authStatus": photo_state["status"]}, of)
+                    return subprocess.CompletedProcess(cmd, 0, "", "")
+                if "--authorize" in cmd:
+                    photo_state["status"] = "authorized"
+                    return subprocess.CompletedProcess(cmd, 0, "", "")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        def _sp_auto_checker(bundle_id: str, ask_user_if_needed: bool = False, raise_on_deny: bool = True) -> int:
+            assert raise_on_deny is False
+            ask_flags.append((bundle_id, ask_user_if_needed))
+            if ask_user_if_needed and tcc_codes.get(bundle_id) == -1744:
+                tcc_codes[bundle_id] = 0
+            return int(tcc_codes.get(bundle_id, 0))
+
+        sp_eng.db_path = sp_db_missing
+        chk_only_rep = setup_macos_permissions(
+            sp_eng,
+            check_only=True,
+            runner=_sp_runner,
+            platform_name="darwin",
+            auto_checker=_sp_auto_checker,
+            helper_finder=lambda: installed_helper,
+        )
+        assert chk_only_rep["status"] == "action_needed" and chk_only_rep["all_ok"] is False, chk_only_rep
+        assert chk_only_rep["checks"]["full_disk_access"]["ok"] is False
+        assert chk_only_rep["checks"]["photos_helper"]["authStatus"] == "notDetermined"
+        assert chk_only_rep["checks"]["automation_notes"]["code"] == -1744
+        assert chk_only_rep["checks"]["automation_calendar"]["code"] == -1743
+        assert all(not a[1] for a in ask_flags), f"--check-only must never set askUserIfNeeded=True: {ask_flags}"
+        assert not any(
+            c[:2] == ["open", "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles"]
+            or "--authorize" in c
+            or any("Privacy_" in tok for tok in c)
+            for c in sp_calls
+        ), f"--check-only must never open System Settings or prompts: {sp_calls}"
+
+        # 4. Interactive mode triggers --authorize, askUserIfNeeded=True (-1744), and Privacy_* panes (-1743/FDA/denied)
+        sp_calls.clear()
+        ask_flags.clear()
+        interactive_rep = setup_macos_permissions(
+            sp_eng,
+            check_only=False,
+            runner=_sp_runner,
+            platform_name="darwin",
+            auto_checker=_sp_auto_checker,
+            helper_finder=lambda: installed_helper,
+        )
+        assert interactive_rep["checks"]["full_disk_access"]["openedSettings"] is True
+        assert interactive_rep["checks"]["photos_helper"]["prompted"] is True
+        assert interactive_rep["checks"]["photos_helper"]["ok"] is True
+        assert interactive_rep["checks"]["automation_notes"]["prompted"] is True
+        assert interactive_rep["checks"]["automation_notes"]["ok"] is True
+        assert interactive_rep["checks"]["automation_calendar"]["openedSettings"] is True
+        assert interactive_rep["checks"]["automation_calendar"]["ok"] is False
+        assert ("com.apple.Notes", True) in ask_flags, ask_flags
+        assert any("--authorize" in c for c in sp_calls), sp_calls
+        assert any("Privacy_AllFiles" in tok for c in sp_calls for tok in c), sp_calls
+        assert any("Privacy_Automation" in tok for c in sp_calls for tok in c), sp_calls
+
+        # 5. Interactive denied Photos opens Privacy_Photos; all-OK yields status='ok'
+        sp_calls.clear()
+        photo_state["status"] = "denied"
+        denied_rep = setup_macos_permissions(
+            sp_eng,
+            check_only=False,
+            runner=_sp_runner,
+            platform_name="darwin",
+            auto_checker=lambda _b, ask_user_if_needed=False, raise_on_deny=True: 0,
+            helper_finder=lambda: installed_helper,
+        )
+        assert denied_rep["checks"]["photos_helper"]["openedSettings"] is True
+        assert any("Privacy_Photos" in tok for c in sp_calls for tok in c), sp_calls
+
+        sp_eng.db_path = sp_db_ok
+        photo_state["status"] = "authorized"
+        all_ok_rep = setup_macos_permissions(
+            sp_eng,
+            check_only=True,
+            runner=_sp_runner,
+            platform_name="darwin",
+            auto_checker=lambda _b, ask_user_if_needed=False, raise_on_deny=True: 0,
+            helper_finder=lambda: installed_helper,
+        )
+        assert all_ok_rep["status"] == "ok" and all_ok_rep["all_ok"] is True and not all_ok_rep["next_steps"], all_ok_rep
+
+        # 6. CLI wrapper run_setup_permissions_cli --json & text
+        cli_buf = io.StringIO()
+        orig_stdout = sys.stdout
+        sys.stdout = cli_buf
+        try:
+            rc_cli = run_setup_permissions_cli(argparse.Namespace(check_only=True, json=True), sp_eng)
+        finally:
+            sys.stdout = orig_stdout
+        assert rc_cli == 0
+        parsed_cli = json.loads(cli_buf.getvalue())
+        assert "checks" in parsed_cli and "full_disk_access" in parsed_cli["checks"], parsed_cli
+
     info = engine.get_server_info()
     print(
         json.dumps(
@@ -20864,6 +21058,459 @@ def run_update_apply_cli(args: argparse.Namespace, engine: BluePillEngine) -> in
     return 0
 
 
+def _resolve_photo_helper_install_dir(
+    system_root: str = "/Library/Application Support",
+    user_dir: Optional[str] = None,
+) -> str:
+    """Choose /Library/Application Support/BluePill when writable, else ~/Library/Application Support/BluePill."""
+    sys_dir = os.path.join(system_root, "BluePill")
+    if (os.path.isdir(sys_dir) and os.access(sys_dir, os.W_OK)) or (
+        not os.path.exists(sys_dir) and os.path.isdir(system_root) and os.access(system_root, os.W_OK)
+    ):
+        return sys_dir
+    return os.path.expanduser(user_dir or "~/Library/Application Support/BluePill")
+
+
+def _install_photo_helper_app(
+    source_app: Optional[str] = None,
+    target_dir: Optional[str] = None,
+    force: bool = False,
+    runner: Any = None,
+    platform_name: Optional[str] = None,
+    system_root: str = "/Library/Application Support",
+    user_dir: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Install BluePillPhotoHelper.app into Application Support/BluePill and strip quarantine."""
+    plat = platform_name if platform_name is not None else sys.platform
+    if plat != "darwin":
+        return {"installed": False, "path": None, "action": "skipped_non_darwin"}
+
+    installed_candidates = [
+        "/Library/Application Support/BluePill/BluePillPhotoHelper.app",
+        os.path.expanduser("~/Library/Application Support/BluePill/BluePillPhotoHelper.app"),
+    ]
+    if not force:
+        for existing in installed_candidates:
+            if os.path.isfile(os.path.join(existing, "Contents", "MacOS", "BluePillPhotoHelper")):
+                return {"installed": True, "path": existing, "action": "already_installed"}
+
+    src = source_app
+    if not src:
+        real_dir = os.path.dirname(os.path.realpath(__file__))
+        staged_candidates = [
+            os.path.join(os.path.dirname(real_dir), "libexec", "BluePillPhotoHelper.app"),
+            "/opt/homebrew/opt/bluepill/libexec/BluePillPhotoHelper.app",
+            "/usr/local/opt/bluepill/libexec/BluePillPhotoHelper.app",
+            os.path.join(real_dir, "BluePillPhotoHelper.app"),
+            os.path.join(real_dir, "macos", "BluePillPhotoHelper.app"),
+        ]
+        for cand in staged_candidates:
+            if os.path.isfile(os.path.join(cand, "Contents", "MacOS", "BluePillPhotoHelper")):
+                src = cand
+                break
+    if not src or not os.path.isfile(os.path.join(src, "Contents", "MacOS", "BluePillPhotoHelper")):
+        return {"installed": False, "path": None, "action": "source_not_found"}
+
+    dest_parent = target_dir or _resolve_photo_helper_install_dir(system_root=system_root, user_dir=user_dir)
+    dest_app = os.path.join(dest_parent, "BluePillPhotoHelper.app")
+    if os.path.realpath(src) == os.path.realpath(dest_app):
+        return {"installed": True, "path": dest_app, "action": "already_in_place"}
+
+    os.makedirs(dest_parent, exist_ok=True)
+    if os.path.exists(dest_app):
+        shutil.rmtree(dest_app)
+    shutil.copytree(src, dest_app)
+    helper_bin = os.path.join(dest_app, "Contents", "MacOS", "BluePillPhotoHelper")
+    if os.path.isfile(helper_bin):
+        os.chmod(helper_bin, 0o755)
+    run_fn = runner or subprocess.run
+    if shutil.which("xattr"):
+        try:
+            run_fn(
+                ["xattr", "-dr", "com.apple.quarantine", dest_app],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+        except Exception:
+            pass
+    return {"installed": True, "path": dest_app, "action": "installed"}
+
+
+def _query_photo_helper_status(
+    helper_app: str,
+    runner: Any = None,
+    timeout: float = 15.0,
+) -> Dict[str, Any]:
+    """Query BluePillPhotoHelper.app --status via LaunchServices (`open -W -n -a`), falling back to binary."""
+    run_fn = runner or subprocess.run
+    parsed: Optional[Dict[str, Any]] = None
+    last_err = ""
+    with tempfile.TemporaryDirectory(prefix="bp_photo_status_") as tmp_dir:
+        out_json_path = os.path.join(tmp_dir, "status.json")
+        cmd = [
+            "/usr/bin/open",
+            "-W",
+            "-n",
+            "-a",
+            helper_app,
+            "--args",
+            "--output",
+            out_json_path,
+            "--status",
+        ]
+        try:
+            res = run_fn(cmd, capture_output=True, text=True, timeout=timeout, check=False)
+            if not os.path.isfile(out_json_path):
+                deadline = time.monotonic() + 1.2
+                while time.monotonic() < deadline and not os.path.isfile(out_json_path):
+                    time.sleep(0.05)
+            if os.path.isfile(out_json_path):
+                with open(out_json_path, "r", encoding="utf-8") as hf:
+                    raw_obj = json.load(hf)
+                if isinstance(raw_obj, dict):
+                    parsed = raw_obj
+            elif res.returncode != 0:
+                last_err = (res.stderr or res.stdout or f"open exited {res.returncode}").strip()
+        except Exception as exc:
+            last_err = str(exc)
+
+    if parsed is None:
+        helper_bin = os.path.join(helper_app, "Contents", "MacOS", "BluePillPhotoHelper")
+        if os.path.isfile(helper_bin):
+            try:
+                res2 = run_fn([helper_bin, "--status"], capture_output=True, text=True, timeout=timeout, check=False)
+                out_s = (res2.stdout or "").strip()
+                if out_s:
+                    raw_obj2 = json.loads(out_s.splitlines()[-1])
+                    if isinstance(raw_obj2, dict):
+                        parsed = raw_obj2
+            except Exception as exc:
+                if not last_err:
+                    last_err = str(exc)
+
+    if isinstance(parsed, dict):
+        auth_status = str(parsed.get("authStatus") or "unknown").strip() or "unknown"
+        return {
+            "ok": bool(parsed.get("ok", True)),
+            "authStatus": auth_status,
+            "error": str(parsed.get("error") or ""),
+        }
+    return {
+        "ok": False,
+        "authStatus": "unknown",
+        "error": last_err or "BluePillPhotoHelper --status returned no JSON output",
+    }
+
+
+def _authorize_photo_helper(
+    helper_app: str,
+    runner: Any = None,
+    timeout: float = 125.0,
+) -> Dict[str, Any]:
+    """Invoke official macOS Photos authorization prompt via `open -W -a BluePillPhotoHelper.app --args --authorize`."""
+    run_fn = runner or subprocess.run
+    cmd = ["/usr/bin/open", "-W", "-a", helper_app, "--args", "--authorize"]
+    try:
+        res = run_fn(cmd, capture_output=True, text=True, timeout=timeout, check=False)
+        return {
+            "invoked": True,
+            "returncode": int(getattr(res, "returncode", 0)),
+            "error": (getattr(res, "stderr", "") or "").strip(),
+        }
+    except Exception as exc:
+        return {"invoked": False, "returncode": -1, "error": str(exc)}
+
+
+def setup_macos_permissions(
+    engine: BluePillEngine,
+    check_only: bool = False,
+    runner: Any = None,
+    platform_name: Optional[str] = None,
+    auto_checker: Any = None,
+    helper_finder: Any = None,
+    helper_installer: Any = None,
+) -> Dict[str, Any]:
+    """Check (and optionally trigger official macOS prompts/System Settings for) TCC permissions."""
+    plat = platform_name if platform_name is not None else sys.platform
+    run_fn = runner or subprocess.run
+    if plat != "darwin":
+        return {
+            "status": "ok",
+            "all_ok": True,
+            "platform": plat,
+            "check_only": bool(check_only),
+            "checks": {
+                "full_disk_access": {
+                    "ok": True,
+                    "status": "ok",
+                    "detail": f"skipped on {plat}",
+                    "dbPath": engine.db_path,
+                    "openedSettings": False,
+                    "nextStep": "",
+                },
+                "photos_helper": {
+                    "ok": True,
+                    "status": "ok",
+                    "installed": False,
+                    "helperPath": None,
+                    "authStatus": "skipped",
+                    "detail": f"skipped on {plat}",
+                    "prompted": False,
+                    "openedSettings": False,
+                    "nextStep": "",
+                },
+                "automation_notes": {
+                    "ok": True,
+                    "status": "ok",
+                    "bundleId": "com.apple.Notes",
+                    "code": None,
+                    "detail": f"skipped on {plat}",
+                    "prompted": False,
+                    "openedSettings": False,
+                    "nextStep": "",
+                },
+                "automation_calendar": {
+                    "ok": True,
+                    "status": "ok",
+                    "bundleId": "com.apple.iCal",
+                    "code": None,
+                    "detail": f"skipped on {plat}",
+                    "prompted": False,
+                    "openedSettings": False,
+                    "nextStep": "",
+                },
+            },
+            "next_steps": [],
+        }
+
+    if not check_only:
+        install_fn = helper_installer or _install_photo_helper_app
+        try:
+            install_fn(force=False, runner=run_fn, platform_name=plat)
+        except Exception:
+            pass
+
+    # 1. Full Disk Access (chat.db readability)
+    fda = _check_fda_and_prompt(
+        open_settings=not check_only,
+        db_path=engine.db_path,
+        logger=engine.logger,
+        announce=False,
+        runner=run_fn,
+        platform_name=plat,
+    )
+    fda_ok = bool(fda.get("readable", False))
+    fda_next = (
+        ""
+        if fda_ok
+        else (
+            "Grant Full Disk Access to Terminal / Python / bluepill-server in "
+            f"System Settings -> Privacy & Security -> Full Disk Access (cannot read {fda.get('dbPath')})."
+        )
+    )
+    fda_entry = {
+        "ok": fda_ok,
+        "status": "ok" if fda_ok else "action_needed",
+        "detail": f"readable ({fda.get('dbPath')})" if fda_ok else f"not readable ({fda.get('dbPath')})",
+        "dbPath": fda.get("dbPath"),
+        "openedSettings": bool(fda.get("openedSettings", False)),
+        "nextStep": fda_next,
+    }
+
+    # 2. BluePillPhotoHelper.app & Photos Authorization
+    find_fn = helper_finder or engine._find_photo_helper_app
+    helper_app = find_fn()
+    photos_prompted = False
+    photos_opened = False
+    if not helper_app:
+        photos_entry = {
+            "ok": False,
+            "status": "action_needed",
+            "installed": False,
+            "helperPath": None,
+            "authStatus": "missing",
+            "detail": "BluePillPhotoHelper.app not installed",
+            "prompted": False,
+            "openedSettings": False,
+            "nextStep": (
+                "Install BluePillPhotoHelper.app to '/Library/Application Support/BluePill/BluePillPhotoHelper.app' "
+                "(or '~/Library/Application Support/BluePill/BluePillPhotoHelper.app') via "
+                "'brew upgrade nertwork/tap/bluepill'."
+            ),
+        }
+    else:
+        st_info = _query_photo_helper_status(helper_app, runner=run_fn)
+        auth_status = str(st_info.get("authStatus") or "unknown")
+        if not check_only and auth_status == "notDetermined":
+            photos_prompted = True
+            _authorize_photo_helper(helper_app, runner=run_fn)
+            st_info = _query_photo_helper_status(helper_app, runner=run_fn)
+            auth_status = str(st_info.get("authStatus") or "unknown")
+        if not check_only and auth_status in ("denied", "restricted"):
+            try:
+                run_fn(
+                    ["open", "x-apple.systempreferences:com.apple.preference.security?Privacy_Photos"],
+                    check=False,
+                    timeout=5,
+                )
+                photos_opened = True
+            except Exception:
+                pass
+
+        photos_ok = auth_status in ("authorized", "limited")
+        if auth_status == "authorized":
+            photos_detail = f"authorized ({helper_app})"
+            photos_next = ""
+        elif auth_status == "limited":
+            photos_detail = f"limited ({helper_app}; Full Access recommended)"
+            photos_next = ""
+        elif auth_status == "notDetermined":
+            photos_detail = f"notDetermined ({helper_app})"
+            photos_next = (
+                "Run 'bluepill-server setup-permissions' in a macOS GUI session "
+                f"(or 'open -W -a \"{helper_app}\" --args --authorize') and click Allow."
+            )
+        elif auth_status in ("denied", "restricted"):
+            photos_detail = f"{auth_status} ({helper_app})"
+            photos_next = (
+                "Enable Photos access (Full Access) for BluePillPhotoHelper in "
+                "System Settings -> Privacy & Security -> Photos."
+            )
+        else:
+            err_tail = f": {st_info.get('error')}" if st_info.get("error") else ""
+            photos_detail = f"{auth_status} ({helper_app}{err_tail})"
+            photos_next = (
+                "Verify BluePillPhotoHelper.app and grant Photos access in "
+                "System Settings -> Privacy & Security -> Photos."
+            )
+        photos_entry = {
+            "ok": photos_ok,
+            "status": "ok" if photos_ok else "action_needed",
+            "installed": True,
+            "helperPath": helper_app,
+            "authStatus": auth_status,
+            "detail": photos_detail,
+            "prompted": photos_prompted,
+            "openedSettings": photos_opened,
+            "nextStep": photos_next,
+        }
+
+    # 3. macOS Automation for Notes.app and Calendar.app
+    checker_fn = auto_checker or _check_macos_automation_permission
+    auto_results: Dict[str, Dict[str, Any]] = {}
+    for key, bundle_id, label in (
+        ("automation_notes", "com.apple.Notes", "Notes.app"),
+        ("automation_calendar", "com.apple.iCal", "Calendar.app"),
+    ):
+        prompted = False
+        opened = False
+        code = checker_fn(bundle_id, ask_user_if_needed=False, raise_on_deny=False)
+        if not check_only and code == -1744:
+            prompted = True
+            code = checker_fn(bundle_id, ask_user_if_needed=True, raise_on_deny=False)
+        if not check_only and code == -1743:
+            try:
+                run_fn(
+                    ["open", "x-apple.systempreferences:com.apple.preference.security?Privacy_Automation"],
+                    check=False,
+                    timeout=5,
+                )
+                opened = True
+            except Exception:
+                pass
+
+        if code == 0:
+            ok = True
+            detail = f"authorized ({bundle_id})"
+            next_step = ""
+        elif code is None:
+            ok = True
+            detail = f"ApplicationServices unavailable ({bundle_id})"
+            next_step = ""
+        elif code == -600:
+            ok = True
+            detail = f"{label} not running (-600; macOS will prompt on first use if needed)"
+            next_step = ""
+        elif code == -1744:
+            ok = False
+            detail = "not yet granted (-1744; user consent required)"
+            next_step = (
+                f"Run 'bluepill-server setup-permissions' in a macOS GUI session or enable "
+                f"Python/bluepill-server -> {label} in System Settings -> Privacy & Security -> Automation."
+            )
+        elif code == -1743:
+            ok = False
+            detail = "denied (-1743)"
+            next_step = (
+                f"Enable Automation access for Python/bluepill-server -> {label} in "
+                "System Settings -> Privacy & Security -> Automation."
+            )
+        else:
+            ok = False
+            detail = f"OSStatus={code} ({bundle_id})"
+            next_step = (
+                f"Check Automation access for {label} ({bundle_id}) in "
+                "System Settings -> Privacy & Security -> Automation."
+            )
+        auto_results[key] = {
+            "ok": ok,
+            "status": "ok" if ok else "action_needed",
+            "bundleId": bundle_id,
+            "code": code,
+            "detail": detail,
+            "prompted": prompted,
+            "openedSettings": opened,
+            "nextStep": next_step,
+        }
+
+    checks = {
+        "full_disk_access": fda_entry,
+        "photos_helper": photos_entry,
+        **auto_results,
+    }
+    all_ok = all(bool(item["ok"]) for item in checks.values())
+    next_steps = [str(item["nextStep"]) for item in checks.values() if item.get("nextStep")]
+    return {
+        "status": "ok" if all_ok else "action_needed",
+        "all_ok": all_ok,
+        "platform": plat,
+        "check_only": bool(check_only),
+        "checks": checks,
+        "next_steps": next_steps,
+    }
+
+
+def run_setup_permissions_cli(args: argparse.Namespace, engine: BluePillEngine) -> int:
+    check_only = bool(getattr(args, "check_only", False))
+    report = setup_macos_permissions(engine, check_only=check_only)
+    if getattr(args, "json", False):
+        print(json.dumps(report, indent=2))
+        return 0
+
+    mode_label = "check-only (non-interactive)" if check_only else "interactive"
+    print(f"BluePill macOS Permissions Setup (v{VERSION} on {report.get('platform')}, mode={mode_label})")
+    rows = [
+        ("Full Disk Access (chat.db)", report["checks"]["full_disk_access"]),
+        ("Photos (BluePillPhotoHelper)", report["checks"]["photos_helper"]),
+        ("Automation: Notes.app", report["checks"]["automation_notes"]),
+        ("Automation: Calendar.app", report["checks"]["automation_calendar"]),
+    ]
+    for label, entry in rows:
+        badge = "[OK]           " if entry["ok"] else "[ACTION NEEDED]"
+        print(f"  {badge} {label:<28} {entry['detail']}")
+
+    next_steps = report.get("next_steps") or []
+    if next_steps:
+        print("\nNext steps:")
+        for step in next_steps:
+            print(f"  - {step}")
+    else:
+        print("\nAll required macOS permissions are granted.")
+    return 0
+
+
 def run_init_cli(args: argparse.Namespace, engine: BluePillEngine) -> int:
     cfg_path = os.path.expanduser(os.environ.get("BLUEPILL_SERVER_CONFIG") or "~/.config/bluepill/server.json")
     cfg = _load_server_config(cfg_path)
@@ -20910,7 +21557,7 @@ def main() -> int:
         "command",
         nargs="?",
         default="serve",
-        help="serve | init | login | relay-setup | relay-status | update-status | update | status | doctor | preflight | logs | stdio | selftest | sync-icloud-photos",
+        help="serve | init | setup-permissions | login | relay-setup | relay-status | update-status | update | status | doctor | preflight | logs | stdio | selftest | sync-icloud-photos",
     )
     parser.add_argument("--host", default=None, help="Listen host (CLI > BLUEPILL_HOST > server.json > 127.0.0.1)")
     parser.add_argument("--port", type=int, default=None, help="Listen port (CLI > BLUEPILL_PORT > server.json > 1235)")
@@ -20937,6 +21584,8 @@ def main() -> int:
         help="Download purged iCloud camera photos (uses brctl fallback in standalone CLI mode) and cache as JPEGs",
     )
     parser.add_argument("--preflight", action="store_true", help="Run iCloud Hub & macOS preflight check and exit")
+    parser.add_argument("--setup-permissions", action="store_true", help="Check and request macOS Privacy & Security permissions (FDA, Photos, Notes/Calendar Automation) and exit")
+    parser.add_argument("--check-only", action="store_true", help="Non-interactive check mode for 'setup-permissions' (never opens prompts or System Settings)")
     parser.add_argument("--no-fix", action="store_true", help="Do not auto-enable macOS iCloud daemons during preflight")
     parser.add_argument("--enable-notes", action="store_true", help="Enable iCloud Notes hub module")
     parser.add_argument("--disable-notes", action="store_true", help="Disable iCloud Notes hub module")
@@ -20958,10 +21607,12 @@ def main() -> int:
         args.selftest
         or args.stdio
         or args.preflight
+        or args.setup_permissions
         or args.sync_icloud_photos
         or args.command
         in (
             "init",
+            "setup-permissions",
             "selftest",
             "status",
             "doctor",
@@ -21038,6 +21689,9 @@ def main() -> int:
 
     if args.command == "init":
         return run_init_cli(args, engine)
+
+    if args.setup_permissions or args.command == "setup-permissions":
+        return run_setup_permissions_cli(args, engine)
 
     if args.command in ("login", "relay-setup"):
         return run_relay_setup_cli(args, engine)
