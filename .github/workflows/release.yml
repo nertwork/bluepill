@@ -58,9 +58,68 @@ jobs:
           fi
           python3 .github/scripts/verify_release_version.py "${args[@]}"
 
+  build-macos-helpers:
+    name: macOS Universal Helpers (Dylib & PhotoHelper.app)
+    needs: verify-release-version
+    runs-on: macos-15
+    steps:
+      - name: Checkout Tag
+        uses: actions/checkout@v7
+        with:
+          ref: refs/tags/${{ needs.verify-release-version.outputs.tag }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Compile Universal Mach-O Dylib
+        run: |
+          mkdir -p dist
+          xcrun clang \
+            -arch x86_64 -arch arm64 \
+            -mmacosx-version-min=13.0 \
+            -dynamiclib \
+            -fobjc-arc \
+            -Wall -Wextra -Werror \
+            -framework Foundation \
+            -install_name "/Library/Application Support/BluePill/BluePillEmojiTapback.dylib" \
+            -o dist/BluePillEmojiTapback.dylib \
+            server/macos/BluePillEmojiTapback.m
+          codesign -f -s - dist/BluePillEmojiTapback.dylib
+          file dist/BluePillEmojiTapback.dylib
+          lipo -info dist/BluePillEmojiTapback.dylib
+
+      - name: Compile Universal BluePillPhotoHelper.app
+        run: |
+          mkdir -p dist/BluePillPhotoHelper.app/Contents/MacOS
+          cp server/macos/BluePillPhotoHelper-Info.plist dist/BluePillPhotoHelper.app/Contents/Info.plist
+          xcrun clang \
+            -arch x86_64 -arch arm64 \
+            -mmacosx-version-min=13.0 \
+            -fobjc-arc \
+            -Wall -Wextra -Werror \
+            -framework Foundation \
+            -framework Photos \
+            -framework ApplicationServices \
+            -framework CoreServices \
+            -Wl,-sectcreate,__TEXT,__info_plist,server/macos/BluePillPhotoHelper-Info.plist \
+            -o dist/BluePillPhotoHelper.app/Contents/MacOS/BluePillPhotoHelper \
+            server/macos/BluePillPhotoHelper.m
+          codesign -f -s - -i com.nertwork.bluepill.photo-helper dist/BluePillPhotoHelper.app
+          file dist/BluePillPhotoHelper.app/Contents/MacOS/BluePillPhotoHelper
+          lipo -info dist/BluePillPhotoHelper.app/Contents/MacOS/BluePillPhotoHelper
+          codesign -dvvv dist/BluePillPhotoHelper.app
+          tar -C dist -czf dist/BluePillPhotoHelper.app.tar.gz BluePillPhotoHelper.app
+
+      - name: Upload macOS Helper Artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-macos-helpers
+          path: |
+            dist/BluePillEmojiTapback.dylib
+            dist/BluePillPhotoHelper.app.tar.gz
+
   build-arch-and-bottle:
     name: Arch Linux Package & Homebrew Bottle
-    needs: verify-release-version
+    needs: [verify-release-version, build-macos-helpers]
     runs-on: ubuntu-latest
     container:
       image: archlinux:latest
@@ -92,14 +151,23 @@ jobs:
           su builder -c "cd pkgbuild && makepkg -fs --noconfirm"
           ls -lh pkgbuild/*.pkg.tar.zst
 
+      - name: Download macOS Helper Artifacts
+        uses: actions/download-artifact@v8
+        with:
+          name: release-macos-helpers
+          path: /tmp/macos-helpers
+
       - name: Build Homebrew Universal Bottles
         run: |
           VER="${{ steps.vars.outputs.version }}"
           BOTTLE_DIR="/tmp/bottle-build/bluepill/${VER}"
-          mkdir -p "${BOTTLE_DIR}/bin"
+          mkdir -p "${BOTTLE_DIR}/bin" "${BOTTLE_DIR}/libexec"
 
           install -m 755 server/bluepill_server.py "${BOTTLE_DIR}/bin/bluepill-server"
           ln -s bluepill-server "${BOTTLE_DIR}/bin/imsgd"
+          test -f /tmp/macos-helpers/BluePillPhotoHelper.app.tar.gz
+          tar -xzf /tmp/macos-helpers/BluePillPhotoHelper.app.tar.gz -C "${BOTTLE_DIR}/libexec"
+          chmod 755 "${BOTTLE_DIR}/libexec/BluePillPhotoHelper.app/Contents/MacOS/BluePillPhotoHelper"
           [ -f LICENSE ] && cp LICENSE "${BOTTLE_DIR}/"
           [ -f README.md ] && cp README.md "${BOTTLE_DIR}/"
 
@@ -299,7 +367,7 @@ jobs:
 
   publish-release:
     name: Publish GitHub Release & Sync Package Managers
-    needs: [verify-release-version, build-arch-and-bottle, build-deb, build-rpm, build-windows]
+    needs: [verify-release-version, build-macos-helpers, build-arch-and-bottle, build-deb, build-rpm, build-windows]
     runs-on: ubuntu-latest
     steps:
       - name: Checkout Tag
@@ -371,8 +439,8 @@ jobs:
 
           - **macOS Relay (`bluepill-server` via Homebrew):**
             ```bash
-            brew upgrade nertwork/tap/bluepill && brew services restart bluepill
-            # Fresh install: brew install nertwork/tap/bluepill && bluepill-server login && brew services start bluepill
+            brew upgrade nertwork/tap/bluepill && bluepill-server setup-permissions && brew services restart bluepill
+            # Fresh install: brew install nertwork/tap/bluepill && bluepill-server login && bluepill-server setup-permissions && brew services start bluepill
             ```
           - **Arch Linux / Omarchy (AUR):**
             ```bash

@@ -15,6 +15,24 @@ class Bluepill < Formula
   def install
     bin.install "server/bluepill_server.py" => "bluepill-server"
     bin.install_symlink "bluepill-server" => "imsgd"
+    if OS.mac? && File.exist?("server/macos/BluePillPhotoHelper.m")
+      helper_app = libexec/"BluePillPhotoHelper.app"
+      (helper_app/"Contents/MacOS").mkpath
+      cp "server/macos/BluePillPhotoHelper-Info.plist", helper_app/"Contents/Info.plist"
+      system "/usr/bin/clang",
+             "-arch", "x86_64", "-arch", "arm64",
+             "-mmacosx-version-min=13.0",
+             "-fobjc-arc",
+             "-Wall", "-Wextra", "-Werror",
+             "-framework", "Foundation",
+             "-framework", "Photos",
+             "-framework", "ApplicationServices",
+             "-framework", "CoreServices",
+             "-Wl,-sectcreate,__TEXT,__info_plist,server/macos/BluePillPhotoHelper-Info.plist",
+             "-o", helper_app/"Contents/MacOS/BluePillPhotoHelper",
+             "server/macos/BluePillPhotoHelper.m"
+      system "codesign", "-f", "-s", "-", "-i", "com.nertwork.bluepill.photo-helper", helper_app
+    end
   end
 
   def post_install
@@ -33,11 +51,17 @@ class Bluepill < Formula
       BluePill Cloud Setup (Default — Zero Port-Forwarding):
         1. bluepill-server login
            (Opens https://bluepill.app/portal to link your Mac to BluePill Cloud)
-        2. brew services start bluepill
-        3. Grant macOS Permissions (System Settings -> Privacy & Security):
+        2. bluepill-server setup-permissions
+           (Installs BluePillPhotoHelper.app from #{opt_libexec}/BluePillPhotoHelper.app into
+            /Library/Application Support/BluePill/ or ~/Library/Application Support/BluePill/
+            outside Homebrew's sandbox, and checks Full Disk Access, Photos access, and
+            unified Notes/Calendar Automation)
+        3. brew services start bluepill
+        4. Grant any remaining macOS Permissions (System Settings -> Privacy & Security):
            - Full Disk Access: allow Terminal / Homebrew Python (reads chat.db, Notes, Calendar, Photos)
-           - Automation -> Messages: allow Python / bluepill-server to control Messages.app (required for sending)
-        4. Verify everything is green:
+           - Photos: allow BluePillPhotoHelper.app Full Access (required for iCloud Photos deletion)
+           - Automation: allow BluePillPhotoHelper.app to control Notes.app and Calendar.app (and Python / bluepill-server for Messages.app)
+        5. Verify everything is green:
            bluepill-server doctor
 
       Cloud Managed Updates (BluePill Cloud Perk):
@@ -47,7 +71,8 @@ class Bluepill < Formula
           bluepill-server update --confirm
 
       Local-Only / iCloud Hub Preflight:
-        Verify Full Disk Access for Messages, Notes, Calendar, and Photos:
+        Verify Full Disk Access & macOS permissions:
+          bluepill-server setup-permissions --check-only
           bluepill-server preflight
         Check Cloud Relay status at any time:
           bluepill-server relay-status

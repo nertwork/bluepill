@@ -1,4 +1,4 @@
-name: Build macOS Emoji Tapback Helper
+name: Build macOS Helpers
 
 on:
   push:
@@ -13,7 +13,7 @@ permissions:
 
 jobs:
   build-helper:
-    name: Build BluePillEmojiTapback.dylib (macOS 15)
+    name: Build BluePillEmojiTapback.dylib & BluePillPhotoHelper.app (macOS 15)
     runs-on: macos-15
     steps:
       - name: Checkout Repository
@@ -26,7 +26,7 @@ jobs:
           mkdir -p dist
           xcrun clang \
             -arch x86_64 -arch arm64 \
-            -mmacosx-version-min=14.0 \
+            -mmacosx-version-min=13.0 \
             -dynamiclib \
             -fobjc-arc \
             -Wall -Wextra -Werror \
@@ -38,9 +38,38 @@ jobs:
           file dist/BluePillEmojiTapback.dylib
           lipo -info dist/BluePillEmojiTapback.dylib
 
+      - name: Compile Universal BluePillPhotoHelper.app
+        run: |
+          mkdir -p dist/BluePillPhotoHelper.app/Contents/MacOS
+          cp server/macos/BluePillPhotoHelper-Info.plist dist/BluePillPhotoHelper.app/Contents/Info.plist
+          xcrun clang \
+            -arch x86_64 -arch arm64 \
+            -mmacosx-version-min=13.0 \
+            -fobjc-arc \
+            -Wall -Wextra -Werror \
+            -framework Foundation \
+            -framework Photos \
+            -framework ApplicationServices \
+            -framework CoreServices \
+            -Wl,-sectcreate,__TEXT,__info_plist,server/macos/BluePillPhotoHelper-Info.plist \
+            -o dist/BluePillPhotoHelper.app/Contents/MacOS/BluePillPhotoHelper \
+            server/macos/BluePillPhotoHelper.m
+          codesign -f -s - -i com.nertwork.bluepill.photo-helper dist/BluePillPhotoHelper.app
+          file dist/BluePillPhotoHelper.app/Contents/MacOS/BluePillPhotoHelper
+          lipo -info dist/BluePillPhotoHelper.app/Contents/MacOS/BluePillPhotoHelper
+          codesign -dvvv dist/BluePillPhotoHelper.app
+          tar -C dist -czf dist/BluePillPhotoHelper.app.tar.gz BluePillPhotoHelper.app
+
       - name: Upload Dylib Artifact
         uses: actions/upload-artifact@v7
         with:
           name: BluePillEmojiTapback-macos15
           path: dist/BluePillEmojiTapback.dylib
+          retention-days: 30
+
+      - name: Upload Photo Helper Artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: BluePillPhotoHelper-macos15
+          path: dist/BluePillPhotoHelper.app.tar.gz
           retention-days: 30

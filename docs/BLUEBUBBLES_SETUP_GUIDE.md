@@ -12,6 +12,8 @@
 - macOS Ventura (`13.x`), Sonoma (`14.x`), Sequoia (`15.x`), or newer (`arm64` Apple Silicon or `x86_64` Intel / KVM VM).
 - Signed into `Messages.app` with your Apple Account (and **Text Message Forwarding** enabled on your iPhone under **Settings -> Apps -> Messages -> Text Message Forwarding** for SMS/RCS).
 - **Full Disk Access** granted to your terminal / Python / `sshd-keygen-wrapper` under **System Settings -> Privacy & Security -> Full Disk Access** so `bluepill-server` can read `~/Library/Messages/chat.db`.
+- **Photos (Full Access)** granted to **`BluePillPhotoHelper.app`** (automatically installed by Homebrew to `/Library/Application Support/BluePill/BluePillPhotoHelper.app` or `~/Library/Application Support/BluePill/BluePillPhotoHelper.app`) under **System Settings -> Privacy & Security -> Photos** for iCloud Photos deletion.
+- **Automation** granted to Python / `bluepill-server` for **Messages.app**, **Notes.app**, and **Calendar.app** under **System Settings -> Privacy & Security -> Automation**.
 
 ### 2. Install via Homebrew & Link BluePill Cloud (Default)
 ```bash
@@ -20,6 +22,9 @@ brew install nertwork/tap/bluepill
 # Link your Mac to BluePill Cloud (opens https://bluepill.app/portal)
 bluepill-server login
 
+# Guided macOS permissions check & prompts (FDA, BluePillPhotoHelper.app Photos, Notes/Calendar Automation)
+bluepill-server setup-permissions
+
 # Start the relay daemon (auto-connects Cloud Relay when configured)
 brew services start bluepill
 ```
@@ -27,6 +32,7 @@ brew services start bluepill
 ### 3. Verify the Relay, Cloud Relay & Built-In Web UI
 ```bash
 bluepill-server status
+bluepill-server setup-permissions --check-only
 bluepill-server relay-status
 curl -s "http://127.0.0.1:1235/api/v1/server/info"
 ```
