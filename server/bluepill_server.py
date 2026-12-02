@@ -24,6 +24,7 @@ import fcntl
 import getpass
 import glob
 import hashlib
+from html.parser import HTMLParser
 import io
 import ipaddress
 import json
@@ -13242,12 +13243,7 @@ WS_OPCODE_PONG = 0xA
 
 
 def _mask_secret_token(tok: str) -> str:
-    s = str(tok or "").strip()
-    if not s:
-        return ""
-    if len(s) <= 12:
-        return "***"
-    return f"{s[:6]}...{s[-4:]}"
+    return "***" if str(tok or "").strip() else ""
 
 
 def get_relay_config_path() -> str:
@@ -13600,6 +13596,7 @@ class BluePillTunnelClient:
         raw_sock = socket.create_connection((host, port), timeout=timeout_s)
         if parsed.scheme == "wss":
             ctx = ssl.create_default_context()
+            ctx.minimum_version = ssl.TLSVersion.TLSv1_2
             if self.insecure_tls:
                 ctx.check_hostname = False
                 ctx.verify_mode = ssl.CERT_NONE
@@ -13668,7 +13665,9 @@ class BluePillTunnelClient:
         if self.insecure_local_tls:
             ctx = ssl._create_unverified_context()
             return ctx
-        return ssl.create_default_context()
+        ctx = ssl.create_default_context()
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        return ctx
 
     def _probe_local(self) -> Tuple[bool, Optional[str], Optional[float]]:
         t0 = time.perf_counter()
@@ -17159,7 +17158,32 @@ def run_selftest(engine: BluePillEngine) -> int:
 
             node_bin = shutil.which("node")
             if node_bin:
-                scripts = re.findall(r"<script>\s*([\s\S]*?)\s*</script>", WEB_UI_HTML)
+                class _ScriptBlockParser(HTMLParser):
+                    def __init__(self) -> None:
+                        super().__init__(convert_charrefs=False)
+                        self.scripts: List[str] = []
+                        self._in_script = False
+                        self._chunks: List[str] = []
+
+                    def handle_starttag(self, tag: str, attrs: List[Tuple[str, Optional[str]]]) -> None:
+                        if tag.lower() == "script" and not any(k.lower() == "src" for k, _ in attrs):
+                            self._in_script = True
+                            self._chunks = []
+
+                    def handle_data(self, data: str) -> None:
+                        if self._in_script:
+                            self._chunks.append(data)
+
+                    def handle_endtag(self, tag: str) -> None:
+                        if tag.lower() == "script" and self._in_script:
+                            self.scripts.append("".join(self._chunks).strip())
+                            self._in_script = False
+                            self._chunks = []
+
+                script_parser = _ScriptBlockParser()
+                script_parser.feed(WEB_UI_HTML)
+                script_parser.close()
+                scripts = script_parser.scripts
                 assert len(scripts) >= 2, f"Expected Web UI script blocks, got {len(scripts)}"
                 for s_idx, script_src in enumerate(scripts):
                     with tempfile.NamedTemporaryFile("w", suffix=".js", encoding="utf-8", delete=False) as js_tmp:
@@ -20398,12 +20422,13 @@ def run_relay_setup_cli(args: argparse.Namespace, engine: BluePillEngine) -> int
             check_ok = False
             check_detail = str(exc)
 
+    masked_relay_display = "***" if str(token or "").strip() else ""
     out = {
         "status": "ok" if check_ok else "error",
         "enabled": True,
         "config_path": saved_path,
         "url": url,
-        "token_preview": _mask_secret_token(token),
+        "token_preview": masked_relay_display,
         "password_updated": pw_updated,
         "connectivity_ok": check_ok,
         "detail": check_detail,
@@ -20413,7 +20438,7 @@ def run_relay_setup_cli(args: argparse.Namespace, engine: BluePillEngine) -> int
     else:
         print(f"Saved Cloud Relay config: {saved_path} (mode 0600)")
         print(f"  URL:   {url}")
-        print(f"  Token: {_mask_secret_token(token)}")
+        print(f"  Token: {masked_relay_display or '(not set)'}")
         if pw_updated:
             print("  Relay API password updated in ~/.config/bluepill/server.json (mode 0600)")
         print(f"  Check: {'PASS' if check_ok else 'FAIL'} — {check_detail}")
@@ -20464,13 +20489,14 @@ def run_relay_status_cli(args: argparse.Namespace, engine: BluePillEngine) -> in
     except Exception as exc:
         cloud_detail = str(exc)
 
+    masked_relay_display = "***" if eff_tok else ""
     report = {
         "status": "ok" if (enabled and local_running and cloud_health_ok) else ("configured" if enabled else "disabled"),
         "enabled": enabled,
         "config_path": cfg_path,
         "config_exists": os.path.exists(cfg_path),
         "url": eff_url,
-        "token_preview": _mask_secret_token(eff_tok),
+        "token_preview": masked_relay_display,
         "local_server_url": local_url,
         "local_server_reachable": local_running,
         "cloud_relay_reachable": cloud_health_ok,
@@ -20483,7 +20509,7 @@ def run_relay_status_cli(args: argparse.Namespace, engine: BluePillEngine) -> in
         print(f"  Enabled:            {enabled}")
         print(f"  Config file:        {cfg_path} (exists={os.path.exists(cfg_path)})")
         print(f"  Relay URL:          {eff_url}")
-        print(f"  Token:              {_mask_secret_token(eff_tok) or '(not set)'}")
+        print(f"  Token:              {masked_relay_display or '(not set)'}")
         print(f"  Local server:       {'reachable' if local_running else 'not listening'} ({local_url})")
         print(f"  Cloud Relay health: {'ok' if cloud_health_ok else 'unreachable'} ({cloud_detail})")
     return 0
@@ -20558,12 +20584,12 @@ def run_update_apply_cli(args: argparse.Namespace, engine: BluePillEngine) -> in
 def run_init_cli(args: argparse.Namespace, engine: BluePillEngine) -> int:
     cfg_path = os.path.expanduser(os.environ.get("BLUEPILL_SERVER_CONFIG") or "~/.config/bluepill/server.json")
     cfg = _load_server_config(cfg_path)
-    created_password = False
+    did_initialize_config = False
     if not str(cfg.get("password") or "").strip():
         pw = str(getattr(args, "password", "") or "").strip() or secrets.token_urlsafe(24)
         save_server_password(pw, path=cfg_path)
         engine.password = pw
-        created_password = True
+        did_initialize_config = True
     should_open_fda = bool(
         getattr(args, "open_fda", False) or (sys.stdin.isatty() and not getattr(args, "json", False))
     )
@@ -20577,7 +20603,7 @@ def run_init_cli(args: argparse.Namespace, engine: BluePillEngine) -> int:
     payload = {
         "status": "ok" if fda.get("readable", True) else "fda_required",
         "config_path": cfg_path,
-        "password_initialized": created_password,
+        "password_initialized": did_initialize_config,
         "fda": fda,
         "preflight": preflight,
     }
@@ -20585,7 +20611,7 @@ def run_init_cli(args: argparse.Namespace, engine: BluePillEngine) -> int:
         print(json.dumps(payload, indent=2))
     else:
         print(f"BluePill Server Init (v{VERSION})")
-        print(f"  Config file: {cfg_path} ({'initialized' if created_password else 'existing'})")
+        print(f"  Config file: {cfg_path} ({'initialized' if did_initialize_config else 'existing'})")
         print(f"  chat.db FDA: {'OK' if fda.get('readable', True) else 'REQUIRED'} ({engine.db_path})")
         if not fda.get("readable", True):
             print("  Action: Grant Full Disk Access in System Settings -> Privacy & Security -> Full Disk Access.")
@@ -20766,6 +20792,7 @@ def main() -> int:
     scheme = "http"
     if args.tls_cert and args.tls_key:
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
         ctx.load_cert_chain(certfile=args.tls_cert, keyfile=args.tls_key)
         httpd.ssl_context = ctx
         scheme = "https"
