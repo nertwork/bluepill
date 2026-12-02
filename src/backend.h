@@ -627,6 +627,9 @@ public:
     Q_INVOKABLE QString attachmentPosterUrl(const QString &guid) const;
     Q_INVOKABLE void fetchVideoPoster(const QString &guid);
     Q_INVOKABLE void openUrl(const QString &url);
+    Q_INVOKABLE static QVariantMap classifyMediaUrl(const QString &url);
+    Q_INVOKABLE bool hasYtDlp() const;
+    Q_INVOKABLE void resolveMediaStreamUrl(const QString &pageUrl);
     bool cloudLoggedIn() const;
     bool cloudSignInPending() const { return m_cloudSignInPending; }
     QString cloudAccountEmail() const { return m_cloudAccountEmail; }
@@ -671,6 +674,7 @@ public:
     static QString sanitizeNetworkErrorString(const QString &rawError, const QString &secret = QString());
     static bool isPublicLinkPreviewAddress(const QHostAddress &raw);
     static bool isSafeLinkPreviewUrl(const QUrl &url, bool allowLocalhostForTest = false);
+    static bool isSafeRemoteMediaUrl(const QString &rawUrl, QUrl *outParsed = nullptr, bool allowLocalhostForTest = false);
     static bool isBlockedExecutableAttachment(const QString &filePathOrName);
     Q_INVOKABLE static int compareSemver(const QString &a, const QString &b);
     Q_INVOKABLE void checkForUpdatesNow();
@@ -681,6 +685,10 @@ public:
     void setAllowLocalhostCloudForTest(bool allow) { m_allowLocalhostCloudForTest = allow; }
     void setAllowLocalhostUpdatesForTest(bool allow) { m_allowLocalhostUpdatesForTest = allow; }
     void setAllowLocalhostLinkPreviewForTest(bool allow) { m_allowLocalhostLinkPreviewForTest = allow; }
+    void setYtDlpPathForTest(const QString &path) { m_ytDlpPathOverrideForTest = path; }
+    void setMediaResolveTimeoutMsForTest(int ms) { m_mediaResolveTimeoutMs = std::max(50, ms); }
+    void setAllowLocalhostMediaResolveForTest(bool allow) { m_allowLocalhostMediaResolveForTest = allow; }
+    void clearMediaResolveCacheForTest() { m_resolvedMediaCache.clear(); }
     void setNoNewPrivsOverrideForTest(std::optional<bool> overrideVal) { m_noNewPrivsOverrideForTest = overrideVal; }
     void setLinuxTerminalLaunchEnvOverrideForTest(std::optional<LinuxTerminalLaunchEnv> env) {
         m_linuxTerminalLaunchEnvOverrideForTest = std::move(env);
@@ -1018,6 +1026,7 @@ signals:
     void attachmentReady(const QString &attachmentGuid, const QString &localUrl);
     void videoPosterReady(const QString &attachmentGuid, const QString &posterUrl);
     void linkPreviewUpdated(const QString &messageGuid, const QVariantMap &previewData);
+    void mediaStreamResolved(const QString &pageUrl, const QString &streamUrl, const QString &title, const QString &error);
     void pendingDeliveryCheckFinishedForTest();
 
 private slots:
@@ -1500,4 +1509,15 @@ private:
     std::unique_ptr<QTemporaryDir> m_pasteTempDir;
     QPointer<Theme> m_theme;
     QString m_themeMode = QStringLiteral("system");
+    struct ResolvedMediaCacheEntry {
+        QString streamUrl;
+        QString title;
+        qint64 expiresAtMs = 0;
+    };
+    QString effectiveYtDlpPath() const;
+    QHash<QString, ResolvedMediaCacheEntry> m_resolvedMediaCache;
+    QList<QPointer<QProcess>> m_mediaResolverProcesses;
+    std::optional<QString> m_ytDlpPathOverrideForTest;
+    int m_mediaResolveTimeoutMs = 15000;
+    bool m_allowLocalhostMediaResolveForTest = false;
 };

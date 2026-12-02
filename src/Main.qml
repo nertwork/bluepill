@@ -1060,7 +1060,14 @@ ApplicationWindow {
     }
 
     function requestViewerAttachmentIfNeeded(cur) {
-        if (!cur || !cur.guid || cur.guid.length === 0 || !cur.canRequestAttachment) return
+        if (!cur) return
+        if (cur.isRemoteMedia && cur.pageUrl && cur.pageUrl.length > 0) {
+            if ((!cur.localUrl || cur.localUrl.length === 0) && (!cur.mediaResolveError || cur.mediaResolveError.length === 0)) {
+                backend.resolveMediaStreamUrl(cur.pageUrl)
+            }
+            return
+        }
+        if (!cur.guid || cur.guid.length === 0 || !cur.canRequestAttachment) return
         if (cur.localUrl && cur.localUrl.length > 0) return
         if (cur.isCloudEvicted) {
             backend.downloadCloudAttachment(cur.guid)
@@ -1090,7 +1097,14 @@ ApplicationWindow {
                     previewUrl: it.previewUrl || it.posterUrl || "",
                     posterUrl: it.posterUrl || it.previewUrl || "",
                     sourceUrl: it.sourceUrl || "",
+                    pageUrl: it.pageUrl || "",
+                    mediaProvider: it.mediaProvider || "",
+                    mediaLabel: it.mediaLabel || "",
                     isVideo: itemIsVideo,
+                    isRemoteMedia: Boolean(it.isRemoteMedia || (it.pageUrl && it.pageUrl.length > 0)),
+                    directPlayable: Boolean(it.directPlayable),
+                    resolvingMedia: Boolean(it.resolvingMedia),
+                    mediaResolveError: it.mediaResolveError || "",
                     isIcloudPhoto: Boolean(it.isIcloudPhoto || it.source === "photos_library"),
                     isCloudEvicted: !!it.isCloudEvicted,
                     canUnpurge: it.canUnpurge !== false,
@@ -4746,6 +4760,39 @@ ApplicationWindow {
                         property string updatedLinkPreviewGuid: ""
                         readonly property var liveLinkPreview: (updatedLinkPreviewGuid.length > 0 && updatedLinkPreviewGuid === (modelData.guid || "") && updatedLinkPreview !== null) ? updatedLinkPreview : (modelData.linkPreview || null)
                         readonly property bool liveHasPreview: (updatedLinkPreviewGuid.length > 0 && updatedLinkPreviewGuid === (modelData.guid || "") && updatedLinkPreview !== null) ? ((updatedLinkPreview.url || "").length > 0) : (Boolean(modelData.hasLinkPreview) || (liveLinkPreview !== null && liveLinkPreview !== undefined && (liveLinkPreview.url || "").length > 0))
+                        readonly property string mediaEmbedUrl: (liveLinkPreview && liveLinkPreview.url) ? liveLinkPreview.url : (modelData.linkUrl || "")
+                        readonly property var mediaEmbedInfo: mediaEmbedUrl.length > 0 ? backend.classifyMediaUrl(mediaEmbedUrl) : ({ isMedia: false })
+                        readonly property bool hasMediaEmbed: Boolean(mediaEmbedInfo && mediaEmbedInfo.isMedia)
+
+                        function openMediaEmbedInViewer() {
+                            if (!hasMediaEmbed || mediaEmbedUrl.length === 0) return
+                            var lp = liveLinkPreview
+                            var info = mediaEmbedInfo
+                            var thumb = (lp && lp.thumbnail && lp.thumbnail.length > 0)
+                                        ? lp.thumbnail
+                                        : ((info && info.thumbnailUrl) ? info.thumbnailUrl : "")
+                            var fallbackTitle = (info && info.directPlayable)
+                                                ? (mediaEmbedUrl.split("/").pop().split("?")[0] || i18n.tr("Video"))
+                                                : (((info && info.label) ? info.label : i18n.tr("Video")) + " " + i18n.tr("Video"))
+                            var title = (lp && lp.title && lp.title.length > 0) ? lp.title : fallbackTitle
+                            root.openPhotoViewer([{
+                                guid: "",
+                                name: title,
+                                mimeType: "video/mp4",
+                                localUrl: "",
+                                previewUrl: thumb,
+                                posterUrl: thumb,
+                                sourceUrl: "",
+                                pageUrl: mediaEmbedUrl,
+                                mediaProvider: (info && info.provider) ? info.provider : "",
+                                mediaLabel: (info && info.label) ? info.label : i18n.tr("Video"),
+                                isVideo: true,
+                                isRemoteMedia: true,
+                                directPlayable: Boolean(info && info.directPlayable),
+                                resolvingMedia: true,
+                                mediaResolveError: ""
+                            }], 0)
+                        }
 
                         // Like iOS Messages: photos and up to three emoji sent without
                         // text are shown on their own, without a bubble.
@@ -4757,7 +4804,7 @@ ApplicationWindow {
                             if (hasVideoAttachment && (t === "🎬 Video" || t === "🎥 Video" || /^🎬 \d+ Videos$/.test(t))) return false
                             return true
                         }
-                        readonly property bool hasNonImageContent: Boolean(modelData.hasFileAttachment || liveHasPreview || isInvisibleInkMsg
+                        readonly property bool hasNonImageContent: Boolean(modelData.hasFileAttachment || liveHasPreview || hasMediaEmbed || isInvisibleInkMsg
                                                                          || (modelData.verificationCode || "").length > 0
                                                                          || (modelData.attachments || []).some(function(a) { return a.isAudio === true }))
                         readonly property bool isBubblelessMedia: Boolean(modelData.hasImageAttachment || hasVideoAttachment) && !hasCaptionText && !hasNonImageContent
@@ -5976,10 +6023,10 @@ ApplicationWindow {
                                             }
                                         }
 
-                                        // Rich Link Preview Card (YouTube & Web OpenGraph)
+                                        // Rich Link Preview Card (Non-Video OpenGraph)
                                         Rectangle {
                                             id: linkPreviewCard
-                                            visible: msgDelegate.liveHasPreview
+                                            visible: msgDelegate.liveHasPreview && !msgDelegate.hasMediaEmbed
                                             width: Math.min(320, bubbleContent.maxTextW + 28)
                                             height: (msgDelegate.liveLinkPreview && msgDelegate.liveLinkPreview.thumbnail && msgDelegate.liveLinkPreview.thumbnail.length > 0) ? 200 : 70
                                             radius: 8
@@ -6089,6 +6136,210 @@ ApplicationWindow {
                                                     var mGuid = modelData.guid;
                                                     root.clearActionMenu();
                                                     backend.sendReaction(cGuid, mGuid, "❤️");
+                                                }
+                                            }
+                                        }
+
+                                        // Rich In-Chat Video & Web Media Embed Card (YouTube, Vimeo, TikTok, Direct Video)
+                                        Rectangle {
+                                            id: mediaEmbedCard
+                                            objectName: "mediaEmbedCard"
+                                            visible: msgDelegate.hasMediaEmbed
+                                            width: Math.min(320, bubbleContent.maxTextW + 28)
+                                            height: visible ? mediaEmbedCol.implicitHeight : 0
+                                            radius: 10
+                                            color: theme.darkBackground
+                                            border.width: 1
+                                            border.color: theme.subtleBorder
+                                            clip: true
+
+                                            readonly property string thumbSource: {
+                                                var lp = msgDelegate.liveLinkPreview
+                                                if (lp && lp.thumbnail && lp.thumbnail.length > 0) return lp.thumbnail
+                                                var info = msgDelegate.mediaEmbedInfo
+                                                if (info && info.thumbnailUrl && info.thumbnailUrl.length > 0) return info.thumbnailUrl
+                                                return ""
+                                            }
+                                            readonly property string providerLabel: (msgDelegate.mediaEmbedInfo && msgDelegate.mediaEmbedInfo.label)
+                                                                                  ? msgDelegate.mediaEmbedInfo.label
+                                                                                  : i18n.tr("Video")
+                                            readonly property bool isYouTubeEmbed: Boolean(msgDelegate.mediaEmbedInfo && msgDelegate.mediaEmbedInfo.provider === "youtube")
+                                            readonly property string displayTitle: {
+                                                var lp = msgDelegate.liveLinkPreview
+                                                if (lp && lp.title && lp.title.length > 0) return lp.title
+                                                if (msgDelegate.mediaEmbedInfo && msgDelegate.mediaEmbedInfo.directPlayable) {
+                                                    var cleanFile = (msgDelegate.mediaEmbedUrl.split("/").pop() || "").split("?")[0]
+                                                    if (cleanFile && cleanFile.length > 0) return cleanFile
+                                                }
+                                                return providerLabel + " " + i18n.tr("Video")
+                                            }
+                                            readonly property string displaySubtitle: {
+                                                var lp = msgDelegate.liveLinkPreview
+                                                if (lp && lp.description && lp.description.length > 0) return lp.description
+                                                if (lp && lp.domain && lp.domain.length > 0) return lp.domain
+                                                return msgDelegate.mediaEmbedUrl
+                                            }
+
+                                            ColumnLayout {
+                                                id: mediaEmbedCol
+                                                width: parent.width
+                                                spacing: 0
+
+                                                // 16:9 Thumbnail Area with Play Overlay
+                                                Item {
+                                                    id: mediaEmbedThumbArea
+                                                    Layout.fillWidth: true
+                                                    Layout.preferredHeight: Math.round(mediaEmbedCard.width * 9 / 16)
+                                                    clip: true
+
+                                                    Rectangle {
+                                                        anchors.fill: parent
+                                                        color: theme.darkerBackground
+                                                    }
+
+                                                    Image {
+                                                        id: mediaEmbedThumbImg
+                                                        anchors.fill: parent
+                                                        source: mediaEmbedCard.thumbSource
+                                                        fillMode: Image.PreserveAspectCrop
+                                                        asynchronous: true
+                                                        cache: true
+                                                        autoTransform: true
+                                                        visible: mediaEmbedCard.thumbSource.length > 0 && status === Image.Ready
+                                                    }
+
+                                                    // Placeholder icon when no thumbnail image is available
+                                                    Text {
+                                                        anchors.centerIn: parent
+                                                        anchors.verticalCenterOffset: -30
+                                                        visible: !mediaEmbedThumbImg.visible
+                                                        text: "🎬"
+                                                        font.pixelSize: 24
+                                                        opacity: 0.45
+                                                    }
+
+                                                    // Scrim for crisp contrast
+                                                    Rectangle {
+                                                        anchors.fill: parent
+                                                        color: mediaEmbedThumbImg.visible ? Qt.rgba(0, 0, 0, 0.28) : "transparent"
+                                                    }
+
+                                                    // Centered Play Button Overlay
+                                                    Rectangle {
+                                                        anchors.centerIn: parent
+                                                        width: mediaEmbedCard.isYouTubeEmbed ? 54 : 50
+                                                        height: mediaEmbedCard.isYouTubeEmbed ? 38 : 50
+                                                        radius: mediaEmbedCard.isYouTubeEmbed ? 10 : 25
+                                                        color: mediaEmbedCard.isYouTubeEmbed ? "#E62117" : theme.overlayBackground
+                                                        border.width: 2
+                                                        border.color: mediaEmbedCard.isYouTubeEmbed ? "#ffffff" : theme.accent
+
+                                                        Text {
+                                                            anchors.centerIn: parent
+                                                            anchors.horizontalCenterOffset: 2
+                                                            text: "▶"
+                                                            font.pixelSize: 18
+                                                            color: "#ffffff"
+                                                        }
+                                                    }
+
+                                                    // Platform Badge Bottom-Left
+                                                    Rectangle {
+                                                        anchors.left: parent.left
+                                                        anchors.bottom: parent.bottom
+                                                        anchors.margins: 8
+                                                        height: 20
+                                                        radius: 5
+                                                        color: mediaEmbedCard.isYouTubeEmbed ? "#E62117" : "#CC000000"
+                                                        implicitWidth: mediaEmbedProviderTxt.implicitWidth + 12
+
+                                                        Text {
+                                                            id: mediaEmbedProviderTxt
+                                                            anchors.centerIn: parent
+                                                            text: mediaEmbedCard.providerLabel
+                                                            textFormat: Text.PlainText
+                                                            font.pixelSize: theme.fontSize - 4
+                                                            font.bold: true
+                                                            color: "#ffffff"
+                                                        }
+                                                    }
+
+                                                    MouseArea {
+                                                        anchors.fill: parent
+                                                        cursorShape: Qt.PointingHandCursor
+                                                        onClicked: msgDelegate.openMediaEmbedInViewer()
+                                                        onDoubleClicked: {
+                                                            var cGuid = backend.selectedChatGuid
+                                                            var mGuid = modelData.guid
+                                                            root.clearActionMenu()
+                                                            backend.sendReaction(cGuid, mGuid, "❤️")
+                                                        }
+                                                    }
+                                                }
+
+                                                // Title, Subtitle & Open in Browser Action Row
+                                                RowLayout {
+                                                    Layout.fillWidth: true
+                                                    Layout.margins: 8
+                                                    spacing: 8
+
+                                                    Item {
+                                                        Layout.fillWidth: true
+                                                        implicitHeight: mediaEmbedMetaCol.implicitHeight
+
+                                                        ColumnLayout {
+                                                            id: mediaEmbedMetaCol
+                                                            width: parent.width
+                                                            spacing: 2
+
+                                                            Text {
+                                                                id: mediaEmbedTitleTxt
+                                                                Layout.fillWidth: true
+                                                                text: mediaEmbedCard.displayTitle
+                                                                textFormat: Text.PlainText
+                                                                font.pixelSize: theme.fontSize - 1
+                                                                font.bold: true
+                                                                color: theme.brightForeground
+                                                                elide: Text.ElideRight
+                                                                maximumLineCount: 2
+                                                                wrapMode: Text.Wrap
+                                                            }
+
+                                                            Text {
+                                                                visible: text.length > 0
+                                                                Layout.fillWidth: true
+                                                                text: mediaEmbedCard.displaySubtitle
+                                                                textFormat: Text.PlainText
+                                                                font.pixelSize: theme.fontSize - 4
+                                                                color: theme.darkForeground
+                                                                elide: Text.ElideRight
+                                                                maximumLineCount: 1
+                                                            }
+                                                        }
+
+                                                        MouseArea {
+                                                            anchors.fill: parent
+                                                            cursorShape: Qt.PointingHandCursor
+                                                            onClicked: msgDelegate.openMediaEmbedInViewer()
+                                                            onDoubleClicked: {
+                                                                var cGuid = backend.selectedChatGuid
+                                                                var mGuid = modelData.guid
+                                                                root.clearActionMenu()
+                                                                backend.sendReaction(cGuid, mGuid, "❤️")
+                                                            }
+                                                        }
+                                                    }
+
+                                                    ThemedButton {
+                                                        id: mediaEmbedOpenBrowserBtn
+                                                        objectName: "mediaEmbedOpenBrowserBtn"
+                                                        compact: true
+                                                        variant: "secondary"
+                                                        text: "↗"
+                                                        ToolTip.visible: hovered
+                                                        ToolTip.text: i18n.tr("Open in Browser")
+                                                        onClicked: backend.openUrl(msgDelegate.mediaEmbedUrl)
+                                                    }
                                                 }
                                             }
                                         }
@@ -13731,6 +13982,56 @@ ApplicationWindow {
                                     }
                                 }
                             }
+
+                            Rectangle { Layout.fillWidth: true; height: 1; color: theme.subtleBorder }
+
+                            RowLayout {
+                                Layout.fillWidth: true
+                                spacing: 10
+
+                                ColumnLayout {
+                                    Layout.fillWidth: true
+                                    spacing: 2
+                                    Text {
+                                        Layout.fillWidth: true
+                                        text: "🎬 " + i18n.tr("In-Chat YouTube & Web Video Playback")
+                                        font.pixelSize: theme.fontSize - 2
+                                        font.bold: true
+                                        color: theme.brightForeground
+                                        elide: Text.ElideRight
+                                    }
+                                    Text {
+                                        Layout.fillWidth: true
+                                        text: backend.hasYtDlp()
+                                              ? i18n.tr("Qt6 Multimedia + yt-dlp detected — YouTube, web, and direct video links play in-app")
+                                              : i18n.tr("Direct .mp4/.webm/.m3u8 links play in-app; install yt-dlp for YouTube & web video playback")
+                                        font.pixelSize: theme.fontSize - 3
+                                        color: theme.darkForeground
+                                        wrapMode: Text.WordWrap
+                                    }
+                                }
+
+                                Rectangle {
+                                    implicitWidth: Math.max(104, ytDlpStatusTxt.implicitWidth + 24)
+                                    Layout.preferredWidth: Math.max(104, ytDlpStatusTxt.implicitWidth + 24)
+                                    implicitHeight: 28
+                                    Layout.preferredHeight: 28
+                                    radius: 14
+                                    color: (backend.multimediaSupported && backend.hasYtDlp()) ? theme.selection : theme.background
+                                    border.width: 1
+                                    border.color: (backend.multimediaSupported && backend.hasYtDlp()) ? theme.accent : theme.muted
+                                    Text {
+                                        id: ytDlpStatusTxt
+                                        anchors.centerIn: parent
+                                        text: !backend.multimediaSupported
+                                              ? i18n.tr("Browser Fallback")
+                                              : (backend.hasYtDlp() ? ("✓ " + i18n.tr("yt-dlp Ready")) : i18n.tr("Direct Only"))
+                                        font.pixelSize: theme.fontSize - 3
+                                        font.bold: true
+                                        color: (backend.multimediaSupported && backend.hasYtDlp()) ? theme.accent : theme.darkForeground
+                                    }
+                                }
+                            }
                         }
                     }
 
@@ -15261,7 +15562,7 @@ ApplicationWindow {
 
         readonly property var currentPhoto: (root.photoViewerItems && root.photoViewerIndex >= 0 && root.photoViewerIndex < root.photoViewerItems.length)
                                             ? root.photoViewerItems[root.photoViewerIndex]
-                                            : ({ guid: "", name: "", mimeType: "", localUrl: "", previewUrl: "", posterUrl: "", sourceUrl: "", isVideo: false, isIcloudPhoto: false, isCloudEvicted: false, canUnpurge: true, canRequestAttachment: true })
+                                            : ({ guid: "", name: "", mimeType: "", localUrl: "", previewUrl: "", posterUrl: "", sourceUrl: "", pageUrl: "", mediaProvider: "", mediaLabel: "", isVideo: false, isRemoteMedia: false, directPlayable: false, resolvingMedia: false, mediaResolveError: "", isIcloudPhoto: false, isCloudEvicted: false, canUnpurge: true, canRequestAttachment: true })
 
         Connections {
             target: backend
@@ -15289,6 +15590,32 @@ ApplicationWindow {
                     if (items[i] && items[i].guid === guid && items[i].posterUrl !== posterUrl) {
                         var copy = Object.assign({}, items[i])
                         copy.posterUrl = posterUrl
+                        items[i] = copy
+                        changed = true
+                    }
+                }
+                if (changed) {
+                    root.photoViewerItems = items
+                }
+            }
+            function onMediaStreamResolved(pageUrl, streamUrl, title, error) {
+                if (!root.showPhotoViewer || !pageUrl) return
+                var items = root.photoViewerItems ? root.photoViewerItems.slice() : []
+                var changed = false
+                for (var i = 0; i < items.length; ++i) {
+                    if (items[i] && items[i].pageUrl === pageUrl) {
+                        var copy = Object.assign({}, items[i])
+                        copy.resolvingMedia = false
+                        if (error && error.length > 0) {
+                            copy.mediaResolveError = error
+                            copy.localUrl = ""
+                        } else if (streamUrl && streamUrl.length > 0) {
+                            copy.mediaResolveError = ""
+                            copy.localUrl = streamUrl
+                            if (title && title.length > 0) {
+                                copy.name = title
+                            }
+                        }
                         items[i] = copy
                         changed = true
                     }
@@ -15461,7 +15788,7 @@ ApplicationWindow {
                 Rectangle {
                     id: photoViewerSendBtn
                     objectName: "photoViewerSendBtn"
-                    visible: backend.selectedChatGuid.length > 0 && ((!!photoViewerModal.currentPhoto.guid && !photoViewerModal.currentPhoto.isCloudEvicted) || (!!photoViewerModal.currentPhoto.localUrl && photoViewerModal.currentPhoto.localUrl.length > 0))
+                    visible: backend.selectedChatGuid.length > 0 && !photoViewerModal.currentPhoto.isRemoteMedia && ((!!photoViewerModal.currentPhoto.guid && !photoViewerModal.currentPhoto.isCloudEvicted) || (!!photoViewerModal.currentPhoto.localUrl && photoViewerModal.currentPhoto.localUrl.length > 0))
                     height: 30
                     implicitWidth: sendViewerTxt.implicitWidth + 16
                     radius: 7
@@ -15506,19 +15833,23 @@ ApplicationWindow {
                     }
                 }
 
-                // Open Externally Button (Videos)
+                // Open Externally / Open in Browser Button (Videos)
                 ThemedButton {
                     id: photoViewerOpenExternallyBtn
                     objectName: "photoViewerOpenExternallyBtn"
-                    visible: Boolean(photoViewerModal.currentPhoto.isVideo && photoViewerModal.currentPhoto.guid)
+                    visible: Boolean(photoViewerModal.currentPhoto.isVideo && (photoViewerModal.currentPhoto.guid || photoViewerModal.currentPhoto.pageUrl))
                     compact: true
                     variant: "secondary"
-                    text: photoViewerTopBar.compactTopBar ? "↗" : ("↗ " + i18n.tr("Open Externally"))
+                    text: photoViewerTopBar.compactTopBar
+                          ? "↗"
+                          : ("↗ " + (photoViewerModal.currentPhoto.pageUrl ? i18n.tr("Open in Browser") : i18n.tr("Open Externally")))
                     ToolTip.visible: hovered
-                    ToolTip.text: i18n.tr("Open in External Player")
+                    ToolTip.text: photoViewerModal.currentPhoto.pageUrl ? i18n.tr("Open in Browser") : i18n.tr("Open in External Player")
                     onClicked: {
                         var cp = photoViewerModal.currentPhoto
-                        if (cp && cp.guid) {
+                        if (cp && cp.pageUrl && cp.pageUrl.length > 0) {
+                            backend.openUrl(cp.pageUrl)
+                        } else if (cp && cp.guid) {
                             backend.openAttachmentExternally(cp.guid, cp.name || "")
                         }
                     }
@@ -15742,9 +16073,19 @@ ApplicationWindow {
                         item.posterUrl = Qt.binding(function() { return photoViewerModal.currentPhoto.posterUrl || photoViewerModal.currentPhoto.previewUrl || "" })
                         item.fileName = Qt.binding(function() { return photoViewerModal.currentPhoto.name || "" })
                         item.attachmentGuid = Qt.binding(function() { return photoViewerModal.currentPhoto.guid || "" })
+                        item.isRemoteMedia = Qt.binding(function() { return Boolean(photoViewerModal.currentPhoto.isRemoteMedia) })
+                        item.resolving = Qt.binding(function() { return Boolean(photoViewerModal.currentPhoto.resolvingMedia) })
+                        item.resolveError = Qt.binding(function() { return photoViewerModal.currentPhoto.mediaResolveError || "" })
+                        item.externalLabel = Qt.binding(function() { return (photoViewerModal.currentPhoto.pageUrl && photoViewerModal.currentPhoto.pageUrl.length > 0) ? i18n.tr("Open in Browser") : i18n.tr("Open Externally") })
+                        item.isFullScreen = Qt.binding(function() { return root.photoViewerFullScreen })
+                        item.toggleFullScreenRequested.connect(function() {
+                            root.photoViewerFullScreen = !root.photoViewerFullScreen
+                        })
                         item.openExternallyRequested.connect(function() {
                             var cp = photoViewerModal.currentPhoto
-                            if (cp && cp.guid) {
+                            if (cp && cp.pageUrl && cp.pageUrl.length > 0) {
+                                backend.openUrl(cp.pageUrl)
+                            } else if (cp && cp.guid) {
                                 backend.openAttachmentExternally(cp.guid, cp.name || "")
                             }
                         })
@@ -15799,7 +16140,9 @@ ApplicationWindow {
                             Layout.fillWidth: true
                             horizontalAlignment: Text.AlignHCenter
                             wrapMode: Text.WordWrap
-                            text: i18n.tr("In-app video playback is unavailable on this system. Open in your default media player instead.")
+                            text: (photoViewerModal.currentPhoto.pageUrl && photoViewerModal.currentPhoto.pageUrl.length > 0)
+                                  ? i18n.tr("In-app video playback is unavailable on this system. Open in your browser instead.")
+                                  : i18n.tr("In-app video playback is unavailable on this system. Open in your default media player instead.")
                             textFormat: Text.PlainText
                             font.pixelSize: theme.fontSize - 2
                             color: theme.foreground
@@ -15809,10 +16152,14 @@ ApplicationWindow {
                             objectName: "videoFallbackOpenExternallyBtn"
                             Layout.alignment: Qt.AlignHCenter
                             variant: "primary"
-                            text: "↗ " + i18n.tr("Open Externally")
+                            text: "↗ " + ((photoViewerModal.currentPhoto.pageUrl && photoViewerModal.currentPhoto.pageUrl.length > 0)
+                                          ? i18n.tr("Open in Browser")
+                                          : i18n.tr("Open Externally"))
                             onClicked: {
                                 var cp = photoViewerModal.currentPhoto
-                                if (cp && cp.guid) {
+                                if (cp && cp.pageUrl && cp.pageUrl.length > 0) {
+                                    backend.openUrl(cp.pageUrl)
+                                } else if (cp && cp.guid) {
                                     backend.openAttachmentExternally(cp.guid, cp.name || "")
                                 }
                             }

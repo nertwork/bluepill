@@ -15265,6 +15265,222 @@ private slots:
         QVERIFY(QFile::exists(QStringLiteral(":/VideoPlayerView.qml")));
     }
 
+    void testMediaUrlClassificationAndSecurity() {
+        // 1. YouTube formats (watch?v=, youtu.be/, shorts/, live/, m.youtube.com)
+        {
+            const QVariantMap m = Backend::classifyMediaUrl(QStringLiteral("https://www.youtube.com/watch?v=dQw4w9WgXcQ"));
+            QVERIFY(m.value(QStringLiteral("isMedia")).toBool());
+            QCOMPARE(m.value(QStringLiteral("provider")).toString(), QStringLiteral("youtube"));
+            QCOMPARE(m.value(QStringLiteral("label")).toString(), QStringLiteral("YouTube"));
+            QCOMPARE(m.value(QStringLiteral("videoId")).toString(), QStringLiteral("dQw4w9WgXcQ"));
+            QCOMPARE(m.value(QStringLiteral("thumbnailUrl")).toString(), QStringLiteral("https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg"));
+            QCOMPARE(m.value(QStringLiteral("directPlayable")).toBool(), false);
+        }
+        {
+            const QVariantMap m = Backend::classifyMediaUrl(QStringLiteral("https://youtu.be/lSZx1OiSjwg"));
+            QVERIFY(m.value(QStringLiteral("isMedia")).toBool());
+            QCOMPARE(m.value(QStringLiteral("provider")).toString(), QStringLiteral("youtube"));
+            QCOMPARE(m.value(QStringLiteral("videoId")).toString(), QStringLiteral("lSZx1OiSjwg"));
+        }
+        {
+            const QVariantMap m = Backend::classifyMediaUrl(QStringLiteral("https://youtube.com/shorts/lSZx1OiSjwg?is=LQS5DrAr4XEZZMqh"));
+            QVERIFY(m.value(QStringLiteral("isMedia")).toBool());
+            QCOMPARE(m.value(QStringLiteral("provider")).toString(), QStringLiteral("youtube"));
+            QCOMPARE(m.value(QStringLiteral("videoId")).toString(), QStringLiteral("lSZx1OiSjwg"));
+        }
+        {
+            const QVariantMap m = Backend::classifyMediaUrl(QStringLiteral("https://www.youtube.com/live/jfKfPfyJRdk?feature=share"));
+            QVERIFY(m.value(QStringLiteral("isMedia")).toBool());
+            QCOMPARE(m.value(QStringLiteral("provider")).toString(), QStringLiteral("youtube"));
+            QCOMPARE(m.value(QStringLiteral("videoId")).toString(), QStringLiteral("jfKfPfyJRdk"));
+        }
+        {
+            const QVariantMap m = Backend::classifyMediaUrl(QStringLiteral("https://m.youtube.com/watch?v=dQw4w9WgXcQ"));
+            QVERIFY(m.value(QStringLiteral("isMedia")).toBool());
+            QCOMPARE(m.value(QStringLiteral("videoId")).toString(), QStringLiteral("dQw4w9WgXcQ"));
+        }
+        QVERIFY(!Backend::classifyMediaUrl(QStringLiteral("https://www.youtube.com/@channelname")).value(QStringLiteral("isMedia")).toBool());
+
+        // 2. Direct video file / HLS stream URLs
+        for (const QString &directUrl : {
+                 QStringLiteral("https://cdn.example.com/videos/clip.mp4?token=abc"),
+                 QStringLiteral("https://cdn.example.com/videos/clip.webm"),
+                 QStringLiteral("http://cdn.example.com/videos/clip.mov"),
+                 QStringLiteral("https://cdn.example.com/videos/clip.m4v"),
+                 QStringLiteral("https://cdn.example.com/videos/clip.mkv"),
+                 QStringLiteral("https://cdn.example.com/live/master.m3u8")
+             }) {
+            const QVariantMap m = Backend::classifyMediaUrl(directUrl);
+            QVERIFY2(m.value(QStringLiteral("isMedia")).toBool(), qPrintable(directUrl));
+            QCOMPARE(m.value(QStringLiteral("provider")).toString(), QStringLiteral("direct"));
+            QCOMPARE(m.value(QStringLiteral("label")).toString(), QStringLiteral("Video"));
+            QCOMPARE(m.value(QStringLiteral("directPlayable")).toBool(), true);
+        }
+
+        // 3. Supported web video platforms
+        const QList<QPair<QString, QString>> webPlatforms = {
+            {QStringLiteral("https://vimeo.com/123456789"), QStringLiteral("vimeo")},
+            {QStringLiteral("https://www.twitch.tv/videos/123456789"), QStringLiteral("twitch")},
+            {QStringLiteral("https://clips.twitch.tv/AwesomeClipSlug"), QStringLiteral("twitch")},
+            {QStringLiteral("https://www.tiktok.com/@creator/video/1234567890"), QStringLiteral("tiktok")},
+            {QStringLiteral("https://www.instagram.com/reel/Cxyz12345/"), QStringLiteral("instagram")},
+            {QStringLiteral("https://www.instagram.com/p/Cxyz12345/"), QStringLiteral("instagram")},
+            {QStringLiteral("https://x.com/user/status/1234567890"), QStringLiteral("x")},
+            {QStringLiteral("https://twitter.com/user/status/1234567890"), QStringLiteral("twitter")},
+            {QStringLiteral("https://www.reddit.com/r/videos/comments/abc123/cool_clip/"), QStringLiteral("reddit")},
+            {QStringLiteral("https://v.redd.it/xyz123"), QStringLiteral("reddit")},
+            {QStringLiteral("https://streamable.com/abc123"), QStringLiteral("streamable")},
+            {QStringLiteral("https://www.dailymotion.com/video/x8abcde"), QStringLiteral("dailymotion")}
+        };
+        for (const auto &entry : webPlatforms) {
+            const QVariantMap m = Backend::classifyMediaUrl(entry.first);
+            QVERIFY2(m.value(QStringLiteral("isMedia")).toBool(), qPrintable(entry.first));
+            QCOMPARE(m.value(QStringLiteral("provider")).toString(), entry.second);
+            QCOMPARE(m.value(QStringLiteral("directPlayable")).toBool(), false);
+        }
+
+        // 4. Non-media web links and strict security rejections (SSRF, schemes, CLI injection)
+        for (const QString &rejectedUrl : {
+                 QStringLiteral("https://example.com/article"),
+                 QStringLiteral("javascript:alert(1)"),
+                 QStringLiteral("file:///etc/passwd.mp4"),
+                 QStringLiteral("data:video/mp4;base64,AAAA"),
+                 QStringLiteral("-f https://www.youtube.com/watch?v=dQw4w9WgXcQ"),
+                 QStringLiteral("--exec=id"),
+                 QStringLiteral("https://www.youtube.com/watch?v=dQw4w9WgXcQ\n--exec=id"),
+                 QStringLiteral("http://localhost/video.mp4"),
+                 QStringLiteral("http://127.0.0.1/video.mp4"),
+                 QStringLiteral("http://10.0.0.5/video.mp4"),
+                 QStringLiteral("http://172.16.0.5/video.mp4"),
+                 QStringLiteral("http://192.168.1.50/video.mp4"),
+                 QStringLiteral("http://169.254.169.254/latest/meta-data/video.mp4"),
+                 QStringLiteral("http://[::1]/video.mp4"),
+                 QStringLiteral("http://[fc00::1]/video.mp4"),
+                 QStringLiteral("http://[fe80::1]/video.mp4"),
+                 QStringLiteral("http://mybox.local/video.mp4"),
+                 QStringLiteral("http://2130706433/video.mp4"),
+                 QStringLiteral("https://user:pass@www.youtube.com/watch?v=dQw4w9WgXcQ")
+             }) {
+            const QVariantMap m = Backend::classifyMediaUrl(rejectedUrl);
+            QVERIFY2(!m.value(QStringLiteral("isMedia")).toBool(), qPrintable(rejectedUrl));
+        }
+    }
+
+    void testMediaStreamResolverAndUiIntegration() {
+        QTemporaryDir tempDir;
+        QVERIFY(tempDir.isValid());
+        ScopedTestHome testHome(tempDir.path());
+
+        Backend b(false);
+        b.setStateFilePath(tempDir.filePath(QStringLiteral("state_media_res.json")));
+        b.setConfigFilePath(tempDir.filePath(QStringLiteral("config_media_res.json")));
+        b.setYtDlpPathForTest(QString());
+        QVERIFY(!b.hasYtDlp());
+
+        QSignalSpy resolvedSpy(&b, &Backend::mediaStreamResolved);
+
+        // 1. Direct video URL resolves immediately without yt-dlp
+        const QString directUrl = QStringLiteral("https://cdn.example.com/clips/demo_clip.mp4");
+        b.resolveMediaStreamUrl(directUrl);
+        QTRY_COMPARE_WITH_TIMEOUT(resolvedSpy.count(), 1, 3000);
+        QCOMPARE(resolvedSpy.last().at(0).toString(), directUrl);
+        QCOMPARE(resolvedSpy.last().at(1).toString(), directUrl);
+        QCOMPARE(resolvedSpy.last().at(2).toString(), QStringLiteral("demo_clip.mp4"));
+        QVERIFY(resolvedSpy.last().at(3).toString().isEmpty());
+
+        // 2. Missing yt-dlp emits clear user-friendly error for YouTube URL
+        resolvedSpy.clear();
+        const QString ytUrl = QStringLiteral("https://www.youtube.com/watch?v=dQw4w9WgXcQ");
+        b.resolveMediaStreamUrl(ytUrl);
+        QTRY_COMPARE_WITH_TIMEOUT(resolvedSpy.count(), 1, 3000);
+        QCOMPARE(resolvedSpy.last().at(0).toString(), ytUrl);
+        QVERIFY(resolvedSpy.last().at(1).toString().isEmpty());
+        QVERIFY(resolvedSpy.last().at(3).toString().contains(QStringLiteral("yt-dlp")));
+
+        // 3. Unsafe / private URL is rejected immediately
+        resolvedSpy.clear();
+        b.resolveMediaStreamUrl(QStringLiteral("http://127.0.0.1/secret.mp4"));
+        QTRY_COMPARE_WITH_TIMEOUT(resolvedSpy.count(), 1, 3000);
+        QVERIFY(resolvedSpy.last().at(1).toString().isEmpty());
+        QVERIFY(!resolvedSpy.last().at(3).toString().isEmpty());
+
+#ifndef Q_OS_WIN
+        // 4. Mock yt-dlp async QProcess execution, cache hit, unsafe output rejection, and timeout
+        const QString mockScript = tempDir.filePath(QStringLiteral("mock-yt-dlp.sh"));
+        {
+            QFile sf(mockScript);
+            QVERIFY(sf.open(QIODevice::WriteOnly | QIODevice::Text));
+            sf.write("#!/usr/bin/env bash\n"
+                     "URL=\"${@: -1}\"\n"
+                     "if [[ \"$URL\" == *\"timeout\"* ]]; then\n"
+                     "  sleep 2\n"
+                     "  exit 0\n"
+                     "fi\n"
+                     "if [[ \"$URL\" == *\"unsafeout\"* ]]; then\n"
+                     "  echo 'Evil Title'\n"
+                     "  echo 'file:///etc/passwd'\n"
+                     "  exit 0\n"
+                     "fi\n"
+                     "echo 'Demo Video Title'\n"
+                     "echo 'https://cdn.example.com/resolved_stream.mp4'\n");
+            sf.close();
+            QVERIFY(sf.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner));
+        }
+
+        b.setYtDlpPathForTest(mockScript);
+        QVERIFY(b.hasYtDlp());
+
+        resolvedSpy.clear();
+        b.resolveMediaStreamUrl(ytUrl);
+        QTRY_COMPARE_WITH_TIMEOUT(resolvedSpy.count(), 1, 5000);
+        QCOMPARE(resolvedSpy.last().at(0).toString(), ytUrl);
+        QCOMPARE(resolvedSpy.last().at(1).toString(), QStringLiteral("https://cdn.example.com/resolved_stream.mp4"));
+        QCOMPARE(resolvedSpy.last().at(2).toString(), QStringLiteral("Demo Video Title"));
+        QVERIFY(resolvedSpy.last().at(3).toString().isEmpty());
+
+        // Cache hit works even after clearing yt-dlp path
+        b.setYtDlpPathForTest(QString());
+        resolvedSpy.clear();
+        b.resolveMediaStreamUrl(ytUrl);
+        QTRY_COMPARE_WITH_TIMEOUT(resolvedSpy.count(), 1, 3000);
+        QCOMPARE(resolvedSpy.last().at(1).toString(), QStringLiteral("https://cdn.example.com/resolved_stream.mp4"));
+
+        // Unsafe stream URL returned by yt-dlp is rejected
+        b.setYtDlpPathForTest(mockScript);
+        resolvedSpy.clear();
+        b.resolveMediaStreamUrl(QStringLiteral("https://vimeo.com/unsafeout"));
+        QTRY_COMPARE_WITH_TIMEOUT(resolvedSpy.count(), 1, 5000);
+        QVERIFY(resolvedSpy.last().at(1).toString().isEmpty());
+        QVERIFY(!resolvedSpy.last().at(3).toString().isEmpty());
+
+        // Timeout guard kills hung yt-dlp process and emits error
+        b.setMediaResolveTimeoutMsForTest(150);
+        resolvedSpy.clear();
+        b.resolveMediaStreamUrl(QStringLiteral("https://vimeo.com/timeout"));
+        QTRY_COMPARE_WITH_TIMEOUT(resolvedSpy.count(), 1, 5000);
+        QVERIFY(resolvedSpy.last().at(1).toString().isEmpty());
+        QVERIFY(resolvedSpy.last().at(3).toString().contains(QStringLiteral("Timed out")));
+#endif
+
+        // 5. Verify QML UI integration symbols exist
+        QFile mainQml(QStringLiteral(":/Main.qml"));
+        if (!mainQml.exists()) mainQml.setFileName(QStringLiteral("../src/Main.qml"));
+        QVERIFY(mainQml.open(QIODevice::ReadOnly | QIODevice::Text));
+        const QString mainSrc = QString::fromUtf8(mainQml.readAll());
+        QVERIFY(mainSrc.contains(QStringLiteral("objectName: \"mediaEmbedCard\"")));
+        QVERIFY(mainSrc.contains(QStringLiteral("backend.classifyMediaUrl")));
+        QVERIFY(mainSrc.contains(QStringLiteral("backend.resolveMediaStreamUrl")));
+        QVERIFY(mainSrc.contains(QStringLiteral("function onMediaStreamResolved")));
+
+        QFile playerQml(QStringLiteral(":/VideoPlayerView.qml"));
+        if (!playerQml.exists()) playerQml.setFileName(QStringLiteral("../src/VideoPlayerView.qml"));
+        QVERIFY(playerQml.open(QIODevice::ReadOnly | QIODevice::Text));
+        const QString playerSrc = QString::fromUtf8(playerQml.readAll());
+        QVERIFY(playerSrc.contains(QStringLiteral("objectName: \"videoPlayerVolumeSlider\"")));
+        QVERIFY(playerSrc.contains(QStringLiteral("objectName: \"videoPlayerFullScreenBtn\"")));
+        QVERIFY(playerSrc.contains(QStringLiteral("Resolving video stream...")));
+    }
+
 };
 
 QTEST_MAIN(ImsgTests)
