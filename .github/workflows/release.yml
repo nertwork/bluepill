@@ -75,7 +75,7 @@ jobs:
           mkdir -p dist
           xcrun clang \
             -arch x86_64 -arch arm64 \
-            -mmacosx-version-min=14.0 \
+            -mmacosx-version-min=13.0 \
             -dynamiclib \
             -fobjc-arc \
             -Wall -Wextra -Werror \
@@ -93,11 +93,13 @@ jobs:
           cp server/macos/BluePillPhotoHelper-Info.plist dist/BluePillPhotoHelper.app/Contents/Info.plist
           xcrun clang \
             -arch x86_64 -arch arm64 \
-            -mmacosx-version-min=14.0 \
+            -mmacosx-version-min=13.0 \
             -fobjc-arc \
             -Wall -Wextra -Werror \
             -framework Foundation \
             -framework Photos \
+            -framework ApplicationServices \
+            -framework CoreServices \
             -Wl,-sectcreate,__TEXT,__info_plist,server/macos/BluePillPhotoHelper-Info.plist \
             -o dist/BluePillPhotoHelper.app/Contents/MacOS/BluePillPhotoHelper \
             server/macos/BluePillPhotoHelper.m
@@ -163,10 +165,9 @@ jobs:
 
           install -m 755 server/bluepill_server.py "${BOTTLE_DIR}/bin/bluepill-server"
           ln -s bluepill-server "${BOTTLE_DIR}/bin/imsgd"
-          if [ -f /tmp/macos-helpers/BluePillPhotoHelper.app.tar.gz ]; then
-            tar -xzf /tmp/macos-helpers/BluePillPhotoHelper.app.tar.gz -C "${BOTTLE_DIR}/libexec"
-            chmod 755 "${BOTTLE_DIR}/libexec/BluePillPhotoHelper.app/Contents/MacOS/BluePillPhotoHelper"
-          fi
+          test -f /tmp/macos-helpers/BluePillPhotoHelper.app.tar.gz
+          tar -xzf /tmp/macos-helpers/BluePillPhotoHelper.app.tar.gz -C "${BOTTLE_DIR}/libexec"
+          chmod 755 "${BOTTLE_DIR}/libexec/BluePillPhotoHelper.app/Contents/MacOS/BluePillPhotoHelper"
           [ -f LICENSE ] && cp LICENSE "${BOTTLE_DIR}/"
           [ -f README.md ] && cp README.md "${BOTTLE_DIR}/"
 

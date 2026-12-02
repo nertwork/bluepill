@@ -26,7 +26,7 @@ jobs:
           mkdir -p dist
           xcrun clang \
             -arch x86_64 -arch arm64 \
-            -mmacosx-version-min=14.0 \
+            -mmacosx-version-min=13.0 \
             -dynamiclib \
             -fobjc-arc \
             -Wall -Wextra -Werror \
@@ -44,11 +44,13 @@ jobs:
           cp server/macos/BluePillPhotoHelper-Info.plist dist/BluePillPhotoHelper.app/Contents/Info.plist
           xcrun clang \
             -arch x86_64 -arch arm64 \
-            -mmacosx-version-min=14.0 \
+            -mmacosx-version-min=13.0 \
             -fobjc-arc \
             -Wall -Wextra -Werror \
             -framework Foundation \
             -framework Photos \
+            -framework ApplicationServices \
+            -framework CoreServices \
             -Wl,-sectcreate,__TEXT,__info_plist,server/macos/BluePillPhotoHelper-Info.plist \
             -o dist/BluePillPhotoHelper.app/Contents/MacOS/BluePillPhotoHelper \
             server/macos/BluePillPhotoHelper.m

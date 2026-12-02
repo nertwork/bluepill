@@ -499,82 +499,155 @@ class _AEDesc(ctypes.Structure):
     ]
 
 
+def _run_photo_helper_json(
+    helper_app: str,
+    helper_args: List[str],
+    runner: Any = None,
+    timeout: float = 15.0,
+) -> Tuple[Optional[Dict[str, Any]], int, str]:
+    """Run BluePillPhotoHelper.app via `open -W -n -a ... --args --output <json>` and parse JSON."""
+    run_fn = runner or subprocess.run
+    parsed: Optional[Dict[str, Any]] = None
+    last_err = ""
+    returncode = -1
+    with tempfile.TemporaryDirectory(prefix="bp_helper_") as tmp_dir:
+        out_json_path = os.path.join(tmp_dir, "output.json")
+        cmd = [
+            "/usr/bin/open",
+            "-W",
+            "-n",
+            "-a",
+            helper_app,
+            "--args",
+            "--output",
+            out_json_path,
+            *helper_args,
+        ]
+        try:
+            res = run_fn(cmd, capture_output=True, text=True, timeout=timeout, check=False)
+            returncode = int(getattr(res, "returncode", 0))
+            if not os.path.isfile(out_json_path):
+                deadline = time.monotonic() + 1.2
+                while time.monotonic() < deadline and not os.path.isfile(out_json_path):
+                    time.sleep(0.05)
+            if os.path.isfile(out_json_path):
+                with open(out_json_path, "r", encoding="utf-8") as hf:
+                    raw_obj = json.load(hf)
+                if isinstance(raw_obj, dict):
+                    parsed = raw_obj
+            elif returncode != 0:
+                last_err = (getattr(res, "stderr", "") or getattr(res, "stdout", "") or f"open exited {returncode}").strip()
+        except subprocess.TimeoutExpired:
+            last_err = "timed_out"
+        except Exception as exc:
+            last_err = str(exc)
+    return parsed, returncode, last_err
+
+
 def _check_macos_automation_permission(
     bundle_id: str,
     ask_user_if_needed: bool = False,
     raise_on_deny: bool = True,
+    helper_app: Optional[str] = None,
+    runner: Any = None,
+    platform_name: Optional[str] = None,
 ) -> Optional[int]:
-    """TCC Automation preflight via AEDeterminePermissionToAutomateTarget.
+    """TCC Automation preflight via BluePillPhotoHelper.app (or ctypes AEDeterminePermissionToAutomateTarget fallback).
 
-    Defaults to askUserIfNeeded=False to fail fast (<10ms) with PermissionError (HTTP 403)
-    on -1743 (denied) or -1744 (errAEEventWouldRequireUserConsent) instead of wedging tccd.
+    Defaults to askUserIfNeeded=False to fail fast (<10ms in-process, or via BluePillPhotoHelper.app when installed)
+    with PermissionError (HTTP 403) on -1743 (denied) or -1744 (errAEEventWouldRequireUserConsent).
     Interactive setup-permissions passes ask_user_if_needed=True, raise_on_deny=False.
     Gracefully skips on non-darwin, unavailable ApplicationServices, or -600 (procNotFound).
     """
-    if sys.platform != "darwin" or not bundle_id:
+    plat = platform_name if platform_name is not None else sys.platform
+    if plat != "darwin" or not bundle_id:
         return None
-    global _AE_API_CACHE
-    cache_key = (id(ctypes.CDLL), id(ctypes.util.find_library))
-    with _AE_CHECK_LOCK:
-        api = _AE_API_CACHE[1] if (_AE_API_CACHE is not None and _AE_API_CACHE[0] == cache_key) else None
-        if api is None:
-            lib_path = ctypes.util.find_library("ApplicationServices")
-            if not lib_path:
-                fallback = "/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices"
-                if os.path.exists(fallback):
-                    lib_path = fallback
-            if not lib_path:
-                return None
-            try:
-                app_services = ctypes.CDLL(lib_path)
-                ae_create = app_services.AECreateDesc
-                ae_create.argtypes = [
-                    ctypes.c_uint32,
-                    ctypes.c_void_p,
-                    ctypes.c_long,
-                    ctypes.POINTER(_AEDesc),
-                ]
-                ae_create.restype = ctypes.c_int32
 
-                ae_determine = app_services.AEDeterminePermissionToAutomateTarget
-                ae_determine.argtypes = [
-                    ctypes.POINTER(_AEDesc),
-                    ctypes.c_uint32,
-                    ctypes.c_uint32,
-                    ctypes.c_bool,
-                ]
-                ae_determine.restype = ctypes.c_int32
+    resolved_helper = helper_app
+    if resolved_helper is None and "BluePillEngine" in globals():
+        resolved_helper = BluePillEngine._find_photo_helper_app()
 
-                ae_dispose = app_services.AEDisposeDesc
-                ae_dispose.argtypes = [ctypes.POINTER(_AEDesc)]
-                ae_dispose.restype = ctypes.c_int16
-                api = (ae_create, ae_determine, ae_dispose)
-                _AE_API_CACHE = (cache_key, api)
-            except (OSError, AttributeError):
-                return None
-
-    ae_create, ae_determine, ae_dispose = api
-    bundle_bytes = bundle_id.encode("utf-8")
-    type_bundle_id = 0x62756E64  # 'bund' (typeApplicationBundleID)
-    type_wildcard = 0x2A2A2A2A   # '****' (typeWildCard)
-    target_desc = _AEDesc()
-    err = int(ae_create(type_bundle_id, bundle_bytes, len(bundle_bytes), ctypes.byref(target_desc)))
-    if err != 0:
-        return None
-    try:
-        status = int(
-            ae_determine(
-                ctypes.byref(target_desc),
-                type_wildcard,
-                type_wildcard,
-                bool(ask_user_if_needed),
-            )
+    status: Optional[int] = None
+    used_helper = False
+    if resolved_helper:
+        helper_flag = "--authorize-automation" if ask_user_if_needed else "--automation-status"
+        helper_timeout = 125.0 if ask_user_if_needed else 15.0
+        parsed, _rc, _err = _run_photo_helper_json(
+            resolved_helper,
+            [helper_flag, bundle_id],
+            runner=runner,
+            timeout=helper_timeout,
         )
-    finally:
+        if isinstance(parsed, dict) and parsed.get("ok") is True and parsed.get("status") is not None:
+            try:
+                status = int(parsed["status"])
+                used_helper = True
+            except (TypeError, ValueError):
+                status = None
+
+    if status is None:
+        global _AE_API_CACHE
+        cache_key = (id(ctypes.CDLL), id(ctypes.util.find_library))
+        with _AE_CHECK_LOCK:
+            api = _AE_API_CACHE[1] if (_AE_API_CACHE is not None and _AE_API_CACHE[0] == cache_key) else None
+            if api is None:
+                lib_path = ctypes.util.find_library("ApplicationServices")
+                if not lib_path:
+                    fallback = "/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices"
+                    if os.path.exists(fallback):
+                        lib_path = fallback
+                if not lib_path:
+                    return None
+                try:
+                    app_services = ctypes.CDLL(lib_path)
+                    ae_create = app_services.AECreateDesc
+                    ae_create.argtypes = [
+                        ctypes.c_uint32,
+                        ctypes.c_void_p,
+                        ctypes.c_long,
+                        ctypes.POINTER(_AEDesc),
+                    ]
+                    ae_create.restype = ctypes.c_int16
+
+                    ae_determine = app_services.AEDeterminePermissionToAutomateTarget
+                    ae_determine.argtypes = [
+                        ctypes.POINTER(_AEDesc),
+                        ctypes.c_uint32,
+                        ctypes.c_uint32,
+                        ctypes.c_bool,
+                    ]
+                    ae_determine.restype = ctypes.c_int32
+
+                    ae_dispose = app_services.AEDisposeDesc
+                    ae_dispose.argtypes = [ctypes.POINTER(_AEDesc)]
+                    ae_dispose.restype = ctypes.c_int16
+                    api = (ae_create, ae_determine, ae_dispose)
+                    _AE_API_CACHE = (cache_key, api)
+                except (OSError, AttributeError):
+                    return None
+
+        ae_create, ae_determine, ae_dispose = api
+        bundle_bytes = bundle_id.encode("utf-8")
+        type_bundle_id = 0x62756E64  # 'bund' (typeApplicationBundleID)
+        type_wildcard = 0x2A2A2A2A   # '****' (typeWildCard)
+        target_desc = _AEDesc()
+        err = int(ae_create(type_bundle_id, bundle_bytes, len(bundle_bytes), ctypes.byref(target_desc)))
+        if err != 0:
+            return None
         try:
-            ae_dispose(ctypes.byref(target_desc))
-        except Exception:
-            pass
+            status = int(
+                ae_determine(
+                    ctypes.byref(target_desc),
+                    type_wildcard,
+                    type_wildcard,
+                    bool(ask_user_if_needed),
+                )
+            )
+        finally:
+            try:
+                ae_dispose(ctypes.byref(target_desc))
+            except Exception:
+                pass
 
     if not raise_on_deny:
         return status
@@ -587,6 +660,7 @@ def _check_macos_automation_permission(
             "com.apple.Photos": "Photos",
         }
         app_label = app_names.get(bundle_id, bundle_id)
+        actor_label = "BluePillPhotoHelper" if used_helper else "Python/bluepill-server"
         reason = (
             "Automation permission denied (-1743)"
             if status == -1743
@@ -594,7 +668,7 @@ def _check_macos_automation_permission(
         )
         raise PermissionError(
             f"macOS {app_label} ({bundle_id}) {reason}. "
-            f"Grant Automation access for Python/bluepill-server to control {app_label} in "
+            f"Grant Automation access for {actor_label} to control {app_label} in "
             "System Settings > Privacy & Security > Automation, then retry."
         )
     return status
@@ -740,6 +814,7 @@ class BluePillEngine:
         )
         self._photo_sync_lock = threading.Lock()
         self._photos_cache_lock = threading.Lock()
+        self._photo_delete_lock = threading.Lock()
         self._photo_sync_jobs: Dict[str, Dict[str, Any]] = {}
         self._active_photo_sync_job_id: Optional[str] = None
         self._photos_poster_cache: Dict[str, Tuple[str, str]] = {}
@@ -1336,8 +1411,9 @@ class BluePillEngine:
             if "Z_PK" not in album_cols or "ZTITLE" not in album_cols:
                 return ("", ())
             trashed_filter = " AND (ZTRASHEDSTATE IS NULL OR ZTRASHEDSTATE = 0)" if "ZTRASHEDSTATE" in album_cols else ""
+            kind_filter = " AND ZKIND = 2" if "ZKIND" in album_cols else ""
             album_rows = pconn.execute(
-                f"SELECT Z_PK FROM ZGENERICALBUM WHERE ZTITLE = ? COLLATE NOCASE{trashed_filter}",
+                f"SELECT Z_PK FROM ZGENERICALBUM WHERE ZTITLE = ? COLLATE NOCASE{kind_filter}{trashed_filter}",
                 (album_name,),
             ).fetchall()
             album_pks = [int(r[0]) for r in album_rows if r and r[0] is not None]
@@ -9506,6 +9582,88 @@ end run
             )
         raise RuntimeError(f"macOS {app_label} failed to {action_label}: {detail}")
 
+    def _run_macos_applescript(
+        self,
+        bundle_id: str,
+        app_label: str,
+        action_label: str,
+        script_source: str,
+        script_args: List[str],
+        timeout: float = 15.0,
+    ) -> None:
+        """Run an AppleScript via BluePillPhotoHelper.app when installed (unified TCC), else osascript."""
+        helper_app = self._find_photo_helper_app()
+        _check_macos_automation_permission(bundle_id, helper_app=helper_app or "")
+        if helper_app:
+            with tempfile.TemporaryDirectory(prefix="bp_osa_helper_") as tmp_dir:
+                script_path = os.path.join(tmp_dir, "script.applescript")
+                with open(script_path, "w", encoding="utf-8") as sf:
+                    sf.write(script_source)
+                parsed, rc, err_detail = _run_photo_helper_json(
+                    helper_app,
+                    [
+                        "--target-bundle-id",
+                        bundle_id,
+                        "--run-applescript",
+                        script_path,
+                        "--",
+                        *script_args,
+                    ],
+                    timeout=max(timeout + 10.0, 25.0),
+                )
+            if isinstance(parsed, dict):
+                if parsed.get("ok") is True:
+                    return
+                code = str(parsed.get("code") or "").strip().lower()
+                err_msg = str(parsed.get("error") or parsed.get("stderr") or "").strip()
+                if code == "invalid_args" and "unknown option" in err_msg.lower():
+                    helper_app = None
+                elif code == "timeout":
+                    self._raise_osascript_error(app_label, action_label, timed_out=True)
+                elif code == "unauthorized" or rc == 2:
+                    raise PermissionError(
+                        f"macOS {app_label} denied permission to {action_label}: "
+                        f"{err_msg or f'BluePillPhotoHelper Automation access denied for {bundle_id}'}"
+                    )
+                else:
+                    fake_proc = subprocess.CompletedProcess(
+                        ["/usr/bin/open"],
+                        int(parsed.get("returncode") or rc or 1),
+                        str(parsed.get("stdout") or ""),
+                        err_msg,
+                    )
+                    self._raise_osascript_error(app_label, action_label, proc=fake_proc)
+            elif helper_app:
+                if err_detail == "timed_out":
+                    self._raise_osascript_error(app_label, action_label, timed_out=True)
+                if rc == 2:
+                    raise PermissionError(
+                        f"macOS {app_label} denied permission to {action_label}: "
+                        f"{err_detail or f'BluePillPhotoHelper Automation access denied for {bundle_id}'}"
+                    )
+                fake_proc = subprocess.CompletedProcess(["/usr/bin/open"], rc, "", err_detail)
+                self._raise_osascript_error(app_label, action_label, proc=fake_proc)
+
+        cmd = [
+            "/usr/bin/osascript",
+            "-e",
+            script_source,
+            "--",
+            *script_args,
+        ]
+        try:
+            res = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            self._raise_osascript_error(app_label, action_label, timed_out=True)
+        if res.returncode != 0:
+            self._raise_osascript_error(app_label, action_label, proc=res)
+
     def delete_icloud_note(self, note_id: str, raise_on_missing: bool = False) -> List[Dict[str, Any]]:
         clean_id = str(note_id).strip()
         with self._icloud_store_lock:
@@ -9564,27 +9722,14 @@ end run
                 coredata_suffix = f"/ICNote/p{z_pk}" if z_pk > 0 else ""
                 if not coredata_id and not coredata_suffix:
                     raise PermissionError(f"Cannot resolve Notes CoreData ID for note: {clean_id}")
-                _check_macos_automation_permission("com.apple.Notes")
-                cmd = [
-                    "/usr/bin/osascript",
-                    "-e",
+                self._run_macos_applescript(
+                    "com.apple.Notes",
+                    "Notes",
+                    "delete note",
                     self._DELETE_NOTE_APPLESCRIPT,
-                    "--",
-                    coredata_id,
-                    coredata_suffix,
-                ]
-                try:
-                    res = subprocess.run(
-                        cmd,
-                        capture_output=True,
-                        text=True,
-                        timeout=15.0,
-                        check=False,
-                    )
-                except subprocess.TimeoutExpired:
-                    self._raise_osascript_error("Notes", "delete note", timed_out=True)
-                if res.returncode != 0:
-                    self._raise_osascript_error("Notes", "delete note", proc=res)
+                    [coredata_id, coredata_suffix],
+                    timeout=15.0,
+                )
 
         with self._icloud_store_lock:
             notes_path = self._get_notes_json_path()
@@ -9976,27 +10121,14 @@ end run
                 cal_uid, cal_title = caldb_info
                 if not cal_uid:
                     raise PermissionError(f"Cannot delete Calendar event without unique identifier: {clean_id}")
-                _check_macos_automation_permission("com.apple.iCal")
-                cmd = [
-                    "/usr/bin/osascript",
-                    "-e",
+                self._run_macos_applescript(
+                    "com.apple.iCal",
+                    "Calendar",
+                    "delete event",
                     self._DELETE_EVENT_APPLESCRIPT,
-                    "--",
-                    cal_uid,
-                    cal_title,
-                ]
-                try:
-                    res = subprocess.run(
-                        cmd,
-                        capture_output=True,
-                        text=True,
-                        timeout=15.0,
-                        check=False,
-                    )
-                except subprocess.TimeoutExpired:
-                    self._raise_osascript_error("Calendar", "delete event", timed_out=True)
-                if res.returncode != 0:
-                    self._raise_osascript_error("Calendar", "delete event", proc=res)
+                    [cal_uid, cal_title],
+                    timeout=15.0,
+                )
 
         with self._icloud_store_lock:
             events_path = self._get_calendar_events_json_path()
@@ -10172,165 +10304,174 @@ end run
 
         mode = self._normalize_photo_delete_mode(self.photo_delete_mode)
         album_name = (self.photo_trash_album_name or "BluePill Trash").strip() or "BluePill Trash"
-        helper_args = (
-            ["--trash-album", album_name, *found_guids]
-            if mode == "trash_album"
-            else ["--delete", *found_guids]
-        )
 
         confirmed_guids: List[str] = []
-        with tempfile.TemporaryDirectory(prefix="bp_photo_del_") as tmp_dir:
-            out_json_path = os.path.join(tmp_dir, "result.json")
-            cmd = [
-                "/usr/bin/open",
-                "-W",
-                "-n",
-                "-a",
-                helper_app,
-                "--args",
-                "--output",
-                out_json_path,
-                *helper_args,
-            ]
-            try:
-                res = subprocess.run(
-                    cmd,
-                    capture_output=True,
-                    text=True,
-                    timeout=60.0,
-                    check=False,
+        seen_confirmed: set[str] = set()
+        with self._photo_delete_lock:
+            for batch_idx in range(0, len(found_guids), 500):
+                batch_guids = found_guids[batch_idx : batch_idx + 500]
+                sep = ["--"] if any(g.startswith("-") for g in batch_guids) else []
+                helper_args = (
+                    ["--trash-album", album_name, *sep, *batch_guids]
+                    if mode == "trash_album"
+                    else ["--delete", *sep, *batch_guids]
                 )
-            except subprocess.TimeoutExpired:
-                raise RuntimeError(
-                    "Timed out waiting for BluePillPhotoHelper.app to delete photo(s) "
-                    "(approve any Photos permission or deletion confirmation prompt on the Mac host)"
-                )
+                with tempfile.TemporaryDirectory(prefix="bp_photo_del_") as tmp_dir:
+                    out_json_path = os.path.join(tmp_dir, "result.json")
+                    cmd = [
+                        "/usr/bin/open",
+                        "-W",
+                        "-n",
+                        "-a",
+                        helper_app,
+                        "--args",
+                        "--output",
+                        out_json_path,
+                        *helper_args,
+                    ]
+                    try:
+                        res = subprocess.run(
+                            cmd,
+                            capture_output=True,
+                            text=True,
+                            timeout=60.0,
+                            check=False,
+                        )
+                    except subprocess.TimeoutExpired:
+                        raise RuntimeError(
+                            "Timed out waiting for BluePillPhotoHelper.app to delete photo(s) "
+                            "(approve any Photos permission or deletion confirmation prompt on the Mac host)"
+                        )
 
-            helper_payload: Optional[Dict[str, Any]] = None
-            if os.path.isfile(out_json_path):
-                try:
-                    with open(out_json_path, "r", encoding="utf-8") as hf:
-                        parsed_out = json.load(hf)
-                    if isinstance(parsed_out, dict):
-                        helper_payload = parsed_out
-                except (OSError, ValueError):
-                    helper_payload = None
+                    helper_payload: Optional[Dict[str, Any]] = None
+                    if os.path.isfile(out_json_path):
+                        try:
+                            with open(out_json_path, "r", encoding="utf-8") as hf:
+                                parsed_out = json.load(hf)
+                            if isinstance(parsed_out, dict):
+                                helper_payload = parsed_out
+                        except (OSError, ValueError):
+                            helper_payload = None
 
-            if helper_payload is not None:
-                if helper_payload.get("ok") is False:
-                    code = str(helper_payload.get("code") or "").strip().lower()
-                    err_msg = str(helper_payload.get("error") or "").strip()
-                    auth_status = str(helper_payload.get("authStatus") or "").strip()
-                    low_err = err_msg.lower()
-                    if (
-                        code == "unauthorized"
-                        or res.returncode == 2
-                        or any(
-                            tok in low_err
-                            for tok in (
-                                "not granted",
-                                "not authorized",
-                                "not permitted",
-                                "denied",
-                                "restricted",
-                                "notdetermined",
-                                "cancel",
-                                "3072",
+                    if helper_payload is not None:
+                        if helper_payload.get("ok") is False:
+                            code = str(helper_payload.get("code") or "").strip().lower()
+                            err_msg = str(helper_payload.get("error") or "").strip()
+                            auth_status = str(helper_payload.get("authStatus") or "").strip()
+                            low_err = err_msg.lower()
+                            if (
+                                code == "unauthorized"
+                                or res.returncode == 2
+                                or any(
+                                    tok in low_err
+                                    for tok in (
+                                        "not granted",
+                                        "not authorized",
+                                        "not permitted",
+                                        "denied",
+                                        "restricted",
+                                        "notdetermined",
+                                        "cancel",
+                                        "3072",
+                                    )
+                                )
+                            ):
+                                raise PermissionError(
+                                    err_msg
+                                    or f"Photos access not granted ({auth_status or 'unauthorized'}). "
+                                    "Grant Photos permission to BluePillPhotoHelper.app in "
+                                    "System Settings > Privacy & Security > Photos."
+                                )
+                            raise RuntimeError(
+                                err_msg
+                                or f"BluePillPhotoHelper.app failed to delete photo(s) (exit {res.returncode})"
                             )
+                        batch_confirmed = self._parse_deleted_photo_guids(
+                            json.dumps(helper_payload), set(batch_guids)
                         )
-                    ):
-                        raise PermissionError(
-                            err_msg
-                            or f"Photos access not granted ({auth_status or 'unauthorized'}). "
-                            "Grant Photos permission to BluePillPhotoHelper.app in "
-                            "System Settings > Privacy & Security > Photos."
-                        )
-                    raise RuntimeError(
-                        err_msg
-                        or f"BluePillPhotoHelper.app failed to delete photo(s) (exit {res.returncode})"
-                    )
-                confirmed_guids = self._parse_deleted_photo_guids(
-                    json.dumps(helper_payload), set(found_guids)
+                        for cg in batch_confirmed:
+                            if cg not in seen_confirmed:
+                                seen_confirmed.add(cg)
+                                confirmed_guids.append(cg)
+                    else:
+                        if res.returncode == 2:
+                            raise PermissionError(
+                                "Photos access not granted for BluePillPhotoHelper.app. "
+                                "Grant Photos permission in System Settings > Privacy & Security > Photos."
+                            )
+                        if res.returncode != 0:
+                            detail = (res.stderr or "").strip() or (res.stdout or "").strip() or f"exit {res.returncode}"
+                            low_detail = detail.lower()
+                            if any(
+                                tok in low_detail
+                                for tok in (
+                                    "not authorized",
+                                    "not permitted",
+                                    "not granted",
+                                    "denied",
+                                    "permission",
+                                    "cancel",
+                                    "-128",
+                                    "1743",
+                                    "1744",
+                                )
+                            ):
+                                raise PermissionError(
+                                    f"macOS BluePillPhotoHelper.app denied permission to delete photo(s): {detail}"
+                                )
+                            raise RuntimeError(f"BluePillPhotoHelper.app failed to delete photo(s): {detail}")
+                        raise RuntimeError("BluePillPhotoHelper.app exited without writing output JSON")
+
+            if not confirmed_guids:
+                raise RuntimeError("BluePillPhotoHelper.app did not confirm deletion of any requested item(s)")
+
+            if mode == "delete":
+                with self._icloud_store_lock:
+                    deleted_path = self._get_deleted_photos_json_path()
+                    del_map = self._read_deleted_map_strict(deleted_path)
+                    del_revs = self._read_deleted_revs_strict(deleted_path)
+                    now_ms = int(time.time() * 1000)
+                    max_rev = max(list(del_revs.values()) + [0])
+                    for g in confirmed_guids:
+                        del_map[g] = max(del_map.get(g) or 0, now_ms)
+                        del_revs[g] = max(del_revs.get(g) or 0, max_rev + 1)
+                    self._write_deleted_map(deleted_path, del_map, del_revs)
+
+            cache_root = os.path.realpath(self.icloud_photos_cache_dir)
+            paths_to_unlink: set[str] = set()
+            for g in confirmed_guids:
+                zfn, zdir, is_vid = found_records[g]
+                asset_cand = self._find_photos_library_asset_file(
+                    photos_lib, g, zfn, zdir, is_video=is_vid, preview_only=False
                 )
-            else:
-                if res.returncode == 2:
-                    raise PermissionError(
-                        "Photos access not granted for BluePillPhotoHelper.app. "
-                        "Grant Photos permission in System Settings > Privacy & Security > Photos."
-                    )
-                if res.returncode != 0:
-                    detail = (res.stderr or "").strip() or (res.stdout or "").strip() or f"exit {res.returncode}"
-                    low_detail = detail.lower()
-                    if any(
-                        tok in low_detail
-                        for tok in (
-                            "not authorized",
-                            "not permitted",
-                            "not granted",
-                            "denied",
-                            "permission",
-                            "cancel",
-                            "-128",
-                            "1743",
-                            "1744",
-                        )
-                    ):
-                        raise PermissionError(
-                            f"macOS BluePillPhotoHelper.app denied permission to delete photo(s): {detail}"
-                        )
-                    raise RuntimeError(f"BluePillPhotoHelper.app failed to delete photo(s): {detail}")
-                raise RuntimeError("BluePillPhotoHelper.app exited without writing output JSON")
-
-        if not confirmed_guids:
-            raise RuntimeError("BluePillPhotoHelper.app did not confirm deletion of any requested item(s)")
-
-        if mode == "delete":
-            with self._icloud_store_lock:
-                deleted_path = self._get_deleted_photos_json_path()
-                del_map = self._read_deleted_map_strict(deleted_path)
-                del_revs = self._read_deleted_revs_strict(deleted_path)
-                now_ms = int(time.time() * 1000)
-                max_rev = max(list(del_revs.values()) + [0])
-                for g in confirmed_guids:
-                    del_map[g] = max(del_map.get(g) or 0, now_ms)
-                    del_revs[g] = max(del_revs.get(g) or 0, max_rev + 1)
-                self._write_deleted_map(deleted_path, del_map, del_revs)
-
-        cache_root = os.path.realpath(self.icloud_photos_cache_dir)
-        paths_to_unlink: set[str] = set()
-        for g in confirmed_guids:
-            zfn, zdir, is_vid = found_records[g]
-            asset_cand = self._find_photos_library_asset_file(
-                photos_lib, g, zfn, zdir, is_video=is_vid, preview_only=False
-            )
-            src_paths: set[str] = set()
-            if asset_cand:
-                src_paths.add(os.path.realpath(asset_cand))
-            with self._photos_cache_lock:
-                popped_asset = self._photos_library_assets.pop(g, None)
-                popped_poster = self._photos_poster_cache.pop(g, None)
-                if popped_asset and popped_asset[0]:
-                    src_paths.add(os.path.realpath(popped_asset[0]))
-                if popped_poster and popped_poster[0]:
-                    paths_to_unlink.add(os.path.realpath(popped_poster[0]))
-                for sp in src_paths:
-                    paths_to_unlink.update(self._photos_converted_cache_paths.pop(sp, set()))
-            for sp in src_paths:
-                paths_to_unlink.add(self._cached_converted_jpeg_path(sp, None))
+                src_paths: set[str] = set()
+                if asset_cand:
+                    src_paths.add(os.path.realpath(asset_cand))
                 with self._photos_cache_lock:
-                    self._photos_converted_cache_paths.pop(sp, None)
+                    popped_asset = self._photos_library_assets.pop(g, None)
+                    popped_poster = self._photos_poster_cache.pop(g, None)
+                    if popped_asset and popped_asset[0]:
+                        src_paths.add(os.path.realpath(popped_asset[0]))
+                    if popped_poster and popped_poster[0]:
+                        paths_to_unlink.add(os.path.realpath(popped_poster[0]))
+                    for sp in src_paths:
+                        paths_to_unlink.update(self._photos_converted_cache_paths.pop(sp, set()))
+                for sp in src_paths:
+                    paths_to_unlink.add(self._cached_converted_jpeg_path(sp, None))
+                    with self._photos_cache_lock:
+                        self._photos_converted_cache_paths.pop(sp, None)
 
-        for cp in paths_to_unlink:
-            try:
-                real_cp = os.path.realpath(cp)
-                if (
-                    cache_root
-                    and real_cp.startswith(cache_root + os.sep)
-                    and os.path.exists(real_cp)
-                ):
-                    os.unlink(real_cp)
-            except OSError:
-                pass
+            for cp in paths_to_unlink:
+                try:
+                    real_cp = os.path.realpath(cp)
+                    if (
+                        cache_root
+                        and real_cp.startswith(cache_root + os.sep)
+                        and os.path.exists(real_cp)
+                    ):
+                        os.unlink(real_cp)
+                except OSError:
+                    pass
 
         new_total = self.count_icloud_photos(source="photos_library")
         bcast_payload: Dict[str, Any] = {
@@ -13985,6 +14126,7 @@ class BluePillTunnelClient:
             return None
         if self.insecure_local_tls:
             ctx = ssl._create_unverified_context()
+            ctx.minimum_version = ssl.TLSVersion.TLSv1_2
             return ctx
         ctx = ssl.create_default_context()
         ctx.minimum_version = ssl.TLSVersion.TLSv1_2
@@ -20296,12 +20438,14 @@ const collectText = (el) => [el.textContent || '', ...(el.children || []).map(co
             pc = sqlite3.connect(os.path.join(photos_db_dir, "Photos.sqlite"))
             pc.executescript(
                 "CREATE TABLE ZASSET (Z_PK INTEGER PRIMARY KEY, ZUUID TEXT, ZFILENAME TEXT, ZUNIFORMTYPEIDENTIFIER TEXT, ZDIRECTORY TEXT, ZTRASHEDSTATE INTEGER, ZDATECREATED REAL, ZADDEDDATE REAL, ZKIND INTEGER, ZDURATION REAL, ZWIDTH INTEGER, ZHEIGHT INTEGER);"
-                "CREATE TABLE ZGENERICALBUM (Z_PK INTEGER PRIMARY KEY, ZTITLE TEXT, ZTRASHEDSTATE INTEGER);"
+                "CREATE TABLE ZGENERICALBUM (Z_PK INTEGER PRIMARY KEY, ZTITLE TEXT, ZKIND INTEGER, ZTRASHEDSTATE INTEGER);"
                 "CREATE TABLE Z_30ASSETS (Z_30ALBUMS INTEGER, Z_3ASSETS INTEGER, PRIMARY KEY (Z_30ALBUMS, Z_3ASSETS));"
                 "CREATE TABLE Z_29KEYASSETS (Z_29ALBUMSBEINGKEYASSETS INTEGER, Z_3KEYASSETS INTEGER, PRIMARY KEY (Z_29ALBUMSBEINGKEYASSETS, Z_3KEYASSETS));"
                 "INSERT INTO ZASSET VALUES (1, 'PH-DEL-1', 'IMG_1.HEIC', 'public.heic', '0', 0, 5000.0, 5000.0, 0, 0.0, 100, 100);"
                 "INSERT INTO ZASSET VALUES (2, 'PH-DEL-2', 'IMG_2.JPG', 'public.jpeg', '0', 0, 4000.0, 4000.0, 0, 0.0, 100, 100);"
                 "INSERT INTO ZASSET VALUES (3, 'PH-DEL-3', 'IMG_3.JPG', 'public.jpeg', '0', 0, 3000.0, 3000.0, 0, 0.0, 100, 100);"
+                "INSERT INTO ZGENERICALBUM VALUES (99, 'BluePill Trash', 4, 0);"
+                "INSERT INTO Z_30ASSETS VALUES (99, 3);"
             )
             pc.commit()
             pc.close()
@@ -20352,15 +20496,51 @@ const collectText = (el) => [el.textContent || '', ...(el.children || []).map(co
                     photo_open_cmds.append((list(cmd), float(_kw.get("timeout") or 0.0)))
                     out_idx = cmd.index("--output") + 1
                     out_json = cmd[out_idx]
+                    if "--automation-status" in cmd or "--authorize-automation" in cmd:
+                        flag = "--authorize-automation" if "--authorize-automation" in cmd else "--automation-status"
+                        b_id = cmd[cmd.index(flag) + 1]
+                        if flag == "--authorize-automation" and tcc_status_map.get(b_id) == -1744:
+                            tcc_status_map[b_id] = 0
+                        st_code = int(tcc_status_map.get(b_id, 0))
+                        with open(out_json, "w", encoding="utf-8") as of:
+                            json.dump(
+                                {
+                                    "ok": True,
+                                    "bundleId": b_id,
+                                    "status": st_code,
+                                    "authorized": st_code == 0,
+                                },
+                                of,
+                            )
+                        return subprocess.CompletedProcess(cmd, 0, "", "")
+                    if "--run-applescript" in cmd:
+                        osa_del_cmds.append(list(cmd))
+                        if osa_mode["mode"] == "deny":
+                            with open(out_json, "w", encoding="utf-8") as of:
+                                json.dump(
+                                    {
+                                        "ok": False,
+                                        "code": "unauthorized",
+                                        "returncode": 1,
+                                        "error": "execution error: Not authorized to send Apple events (-1743)",
+                                    },
+                                    of,
+                                )
+                            return subprocess.CompletedProcess(cmd, 2, "", "")
+                        with open(out_json, "w", encoding="utf-8") as of:
+                            json.dump({"ok": True, "returncode": 0, "stdout": "deleted", "stderr": ""}, of)
+                        return subprocess.CompletedProcess(cmd, 0, "", "")
                     is_trash_album = "--trash-album" in cmd
                     if is_trash_album:
                         ta_idx = cmd.index("--trash-album")
                         req_album = cmd[ta_idx + 1]
-                        req_guids = list(cmd[ta_idx + 2 :])
+                        sep_off = 1 if (ta_idx + 2 < len(cmd) and cmd[ta_idx + 2] == "--") else 0
+                        req_guids = list(cmd[ta_idx + 2 + sep_off :])
                     else:
                         req_album = ""
                         del_idx = cmd.index("--delete") + 1
-                        req_guids = list(cmd[del_idx:])
+                        sep_off = 1 if (del_idx < len(cmd) and cmd[del_idx] == "--") else 0
+                        req_guids = list(cmd[del_idx + sep_off :])
                     mode = osa_mode["mode"]
                     if mode == "deny":
                         payload = {
@@ -20401,14 +20581,14 @@ const collectText = (el) => [el.textContent || '', ...(el.children || []).map(co
                         pc_upd = sqlite3.connect(os.path.join(photos_db_dir, "Photos.sqlite"))
                         try:
                             arow = pc_upd.execute(
-                                "SELECT Z_PK FROM ZGENERICALBUM WHERE ZTITLE = ? AND (ZTRASHEDSTATE IS NULL OR ZTRASHEDSTATE = 0)",
+                                "SELECT Z_PK FROM ZGENERICALBUM WHERE ZTITLE = ? AND ZKIND = 2 AND (ZTRASHEDSTATE IS NULL OR ZTRASHEDSTATE = 0)",
                                 (req_album,),
                             ).fetchone()
                             if arow:
                                 alb_pk = int(arow[0])
                             else:
                                 pc_upd.execute(
-                                    "INSERT INTO ZGENERICALBUM (ZTITLE, ZTRASHEDSTATE) VALUES (?, 0)",
+                                    "INSERT INTO ZGENERICALBUM (ZTITLE, ZKIND, ZTRASHEDSTATE) VALUES (?, 2, 0)",
                                     (req_album,),
                                 )
                                 alb_pk = int(pc_upd.execute("SELECT last_insert_rowid()").fetchone()[0])
@@ -20477,9 +20657,12 @@ const collectText = (el) => [el.textContent || '', ...(el.children || []).map(co
                 return orig_expanduser(raw)
 
             os.path.expanduser = _mock_expanduser  # type: ignore[assignment]
+            orig_cand_v19 = BluePillEngine._photo_helper_candidate_paths
+            BluePillEngine._photo_helper_candidate_paths = staticmethod(lambda: [])  # type: ignore[assignment]
             try:
-                # 3.0 Verify TCC preflight behavior: 0 ok, -600 skip, -1743/-1744 fast PermissionError
+                # 3.0 Verify TCC preflight behavior (ctypes fallback): 0 ok, -600 skip, -1743/-1744 fast PermissionError, AECreateDesc restype=c_int16
                 assert _check_macos_automation_permission("com.apple.Notes") == 0
+                assert getattr(fake_app_services.AECreateDesc, "restype", None) is ctypes.c_int16
                 tcc_status_map["com.apple.Notes"] = -600
                 assert _check_macos_automation_permission("com.apple.Notes") == -600
                 for deny_code in (-1743, -1744):
@@ -20490,6 +20673,29 @@ const collectText = (el) => [el.textContent || '', ...(el.children || []).map(co
                     except PermissionError as tcc_exc:
                         assert "System Settings > Privacy & Security > Automation" in str(tcc_exc), str(tcc_exc)
                 tcc_status_map["com.apple.Notes"] = 0
+
+                # 3.0b Verify unified BluePillPhotoHelper.app Automation routing (--automation-status / --run-applescript)
+                BluePillEngine._photo_helper_candidate_paths = staticmethod(lambda: [fake_helper_app])  # type: ignore[assignment]
+                photo_open_cmds.clear()
+                assert _check_macos_automation_permission("com.apple.Notes") == 0
+                assert any("--automation-status" in c[0] for c in photo_open_cmds), photo_open_cmds
+                tcc_status_map["com.apple.Notes"] = -1744
+                try:
+                    _check_macos_automation_permission("com.apple.Notes")
+                    raise AssertionError("Expected PermissionError via BluePillPhotoHelper --automation-status")
+                except PermissionError as h_exc:
+                    assert "BluePillPhotoHelper" in str(h_exc), str(h_exc)
+                tcc_status_map["com.apple.Notes"] = 0
+                osascript_before_helper = len(osa_del_cmds)
+                v19_eng._run_macos_applescript(
+                    "com.apple.Notes", "Notes", "delete note", BluePillEngine._DELETE_NOTE_APPLESCRIPT, ["id1", "/ICNote/p1"]
+                )
+                assert len(osa_del_cmds) == osascript_before_helper + 1
+                assert "--run-applescript" in osa_del_cmds[-1] and "--target-bundle-id" in osa_del_cmds[-1], osa_del_cmds[-1]
+                assert not any(c[0] == "/usr/bin/osascript" for c in osa_del_cmds), osa_del_cmds
+                osa_del_cmds.clear()
+                photo_open_cmds.clear()
+                BluePillEngine._photo_helper_candidate_paths = staticmethod(lambda: [])  # type: ignore[assignment]
 
                 # 3a. Note delete (success + TCC preflight 403 fast-fail without spawning osascript + ERROR logged)
                 osa_mode["mode"] = "ok"
@@ -20539,7 +20745,6 @@ const collectText = (el) => [el.textContent || '', ...(el.children || []).map(co
 
                 # 3c-pre. Missing BluePillPhotoHelper.app returns HTTP 503 and logs [ERROR]
                 os.environ["BLUEPILL_PHOTO_HELPER_APP"] = os.path.join(v19_dir, "MissingHelper.app")
-                orig_cand_fn = BluePillEngine._photo_helper_candidate_paths
                 BluePillEngine._photo_helper_candidate_paths = staticmethod(lambda: [os.environ["BLUEPILL_PHOTO_HELPER_APP"]])  # type: ignore[assignment]
                 try:
                     try:
@@ -20557,9 +20762,10 @@ const collectText = (el) => [el.textContent || '', ...(el.children || []).map(co
                         assert herr.code == 503, herr.code
                     assert any("[ERROR]" in ln and "BluePillPhotoHelper.app not found" in ln for ln in list(LOG_RING))
                 finally:
-                    BluePillEngine._photo_helper_candidate_paths = orig_cand_fn  # type: ignore[assignment]
+                    BluePillEngine._photo_helper_candidate_paths = orig_cand_v19  # type: ignore[assignment]
 
                 os.environ["BLUEPILL_PHOTO_HELPER_APP"] = fake_helper_app
+                BluePillEngine._photo_helper_candidate_paths = staticmethod(lambda: [fake_helper_app])  # type: ignore[assignment]
 
                 # 3c. Photo batch delete denial (403) and failure (500) must NOT tombstone or purge caches
                 osa_mode["mode"] = "deny"
@@ -20738,10 +20944,42 @@ const collectText = (el) => [el.textContent || '', ...(el.children || []).map(co
                     # Warm cache entry must still be blocked by deleted_photos.json tombstone
                     v19_eng._cache_photos_entry(v19_eng._photos_library_assets, "PH-DEL-3", (p3_file, "image/jpeg"))
                     assert v19_eng.resolve_attachment_file("PH-DEL-3", allow_photos_library=True) is None
+
+                    # 3e. Verify 500-GUID batching + _photo_delete_lock + insecure_local_tls TLSv1.2 minimum
+                    assert hasattr(v19_eng, "_photo_delete_lock")
+                    batch_guids = [f"PH-BATCH-{bi:04d}" for bi in range(502)]
+                    pc_batch = sqlite3.connect(os.path.join(photos_db_dir, "Photos.sqlite"))
+                    try:
+                        for bi, bg in enumerate(batch_guids, start=100):
+                            pc_batch.execute(
+                                "INSERT INTO ZASSET VALUES (?, ?, ?, 'public.jpeg', '0', 0, 1000.0, 1000.0, 0, 0.0, 100, 100)",
+                                (bi, bg, f"IMG_B_{bi}.JPG"),
+                            )
+                        pc_batch.commit()
+                    finally:
+                        pc_batch.close()
+                    photo_open_cmds.clear()
+                    v19_eng.photo_delete_mode = "trash_album"
+                    batch_res = v19_eng.delete_icloud_photos(batch_guids)
+                    assert batch_res["deletedCount"] == 502, batch_res
+                    assert len(photo_open_cmds) == 2, f"Expected 2 batches of <=500 GUIDs, got {len(photo_open_cmds)}"
+                    b1_cmd = photo_open_cmds[0][0]
+                    b2_cmd = photo_open_cmds[1][0]
+                    assert len(b1_cmd[b1_cmd.index("--trash-album") + 2 :]) == 500
+                    assert len(b2_cmd[b2_cmd.index("--trash-album") + 2 :]) == 2
+                    tls_client = BluePillTunnelClient(
+                        url="wss://relay.example.com",
+                        token="tok",
+                        local_url="https://127.0.0.1:1235",
+                        insecure_local_tls=True,
+                    )
+                    tls_ctx = tls_client._local_ssl_context()
+                    assert tls_ctx is not None and tls_ctx.minimum_version == ssl.TLSVersion.TLSv1_2
                 finally:
                     v19_eng.photo_delete_mode = "trash_album"
                     v19_eng.broadcast_socketio = orig_bcast_v19
             finally:
+                BluePillEngine._photo_helper_candidate_paths = orig_cand_v19  # type: ignore[assignment]
                 os.path.expanduser = orig_expanduser  # type: ignore[assignment]
                 ctypes.util.find_library = orig_find_lib  # type: ignore[assignment]
                 ctypes.CDLL = orig_cdll  # type: ignore[misc]
@@ -20773,6 +21011,10 @@ const collectText = (el) => [el.textContent || '', ...(el.children || []).map(co
 
         xattr_calls: List[List[str]] = []
         target_user_dir = os.path.join(sp_dir, "user_app_support", "BluePill")
+        os.makedirs(target_user_dir, exist_ok=True)
+        # Verify broken symlink at dest_app is safely unlinked rather than crashing shutil.rmtree
+        broken_dest_app = os.path.join(target_user_dir, "BluePillPhotoHelper.app")
+        os.symlink(os.path.join(sp_dir, "nonexistent_helper_target"), broken_dest_app)
         inst_res = _install_photo_helper_app(
             source_app=src_helper,
             target_dir=target_user_dir,
@@ -20782,6 +21024,7 @@ const collectText = (el) => [el.textContent || '', ...(el.children || []).map(co
         )
         assert inst_res["installed"] is True and inst_res["action"] == "installed", inst_res
         installed_helper = inst_res["path"]
+        assert not os.path.islink(installed_helper)
         assert os.path.isfile(os.path.join(installed_helper, "Contents", "MacOS", "BluePillPhotoHelper"))
         if shutil.which("xattr"):
             assert any("com.apple.quarantine" in c for c in xattr_calls), xattr_calls
@@ -20805,7 +21048,19 @@ const collectText = (el) => [el.textContent || '', ...(el.children || []).map(co
                         json.dump({"ok": True, "authStatus": photo_state["status"]}, of)
                     return subprocess.CompletedProcess(cmd, 0, "", "")
                 if "--authorize" in cmd:
+                    assert "-n" in cmd, f"_authorize_photo_helper must pass -n: {cmd}"
                     photo_state["status"] = "authorized"
+                    return subprocess.CompletedProcess(cmd, 0, "", "")
+                if "--automation-status" in cmd or "--authorize-automation" in cmd:
+                    flag = "--authorize-automation" if "--authorize-automation" in cmd else "--automation-status"
+                    b_id = cmd[cmd.index(flag) + 1]
+                    out_p = cmd[cmd.index("--output") + 1]
+                    ask_flags.append((b_id, flag == "--authorize-automation"))
+                    if flag == "--authorize-automation" and tcc_codes.get(b_id) == -1744:
+                        tcc_codes[b_id] = 0
+                    st_val = int(tcc_codes.get(b_id, 0))
+                    with open(out_p, "w", encoding="utf-8") as of:
+                        json.dump({"ok": True, "bundleId": b_id, "status": st_val, "authorized": st_val == 0}, of)
                     return subprocess.CompletedProcess(cmd, 0, "", "")
             return subprocess.CompletedProcess(cmd, 0, "", "")
 
@@ -20822,7 +21077,7 @@ const collectText = (el) => [el.textContent || '', ...(el.children || []).map(co
             check_only=True,
             runner=_sp_runner,
             platform_name="darwin",
-            auto_checker=_sp_auto_checker,
+            auto_checker=None,
             helper_finder=lambda: installed_helper,
         )
         assert chk_only_rep["status"] == "action_needed" and chk_only_rep["all_ok"] is False, chk_only_rep
@@ -20860,6 +21115,22 @@ const collectText = (el) => [el.textContent || '', ...(el.children || []).map(co
         assert any("--authorize" in c for c in sp_calls), sp_calls
         assert any("Privacy_AllFiles" in tok for c in sp_calls for tok in c), sp_calls
         assert any("Privacy_Automation" in tok for c in sp_calls for tok in c), sp_calls
+
+        # 4b. Interactive mode with auto_checker=None routes --authorize-automation via BluePillPhotoHelper.app
+        sp_calls.clear()
+        ask_flags.clear()
+        tcc_codes["com.apple.Notes"] = -1744
+        helper_auto_rep = setup_macos_permissions(
+            sp_eng,
+            check_only=False,
+            runner=_sp_runner,
+            platform_name="darwin",
+            auto_checker=None,
+            helper_finder=lambda: installed_helper,
+        )
+        assert helper_auto_rep["checks"]["automation_notes"]["prompted"] is True
+        assert helper_auto_rep["checks"]["automation_notes"]["ok"] is True
+        assert any("--authorize-automation" in c for c in sp_calls), sp_calls
 
         # 5. Interactive denied Photos opens Privacy_Photos; all-OK yields status='ok'
         sp_calls.clear()
@@ -21393,7 +21664,11 @@ def _install_photo_helper_app(
         return {"installed": True, "path": dest_app, "action": "already_in_place"}
 
     os.makedirs(dest_parent, exist_ok=True)
-    if os.path.exists(dest_app):
+    if os.path.islink(dest_app):
+        os.unlink(dest_app)
+    elif os.path.isfile(dest_app):
+        os.unlink(dest_app)
+    elif os.path.exists(dest_app):
         shutil.rmtree(dest_app)
     shutil.copytree(src, dest_app)
     helper_bin = os.path.join(dest_app, "Contents", "MacOS", "BluePillPhotoHelper")
@@ -21421,36 +21696,7 @@ def _query_photo_helper_status(
 ) -> Dict[str, Any]:
     """Query BluePillPhotoHelper.app --status via LaunchServices (`open -W -n -a`), falling back to binary."""
     run_fn = runner or subprocess.run
-    parsed: Optional[Dict[str, Any]] = None
-    last_err = ""
-    with tempfile.TemporaryDirectory(prefix="bp_photo_status_") as tmp_dir:
-        out_json_path = os.path.join(tmp_dir, "status.json")
-        cmd = [
-            "/usr/bin/open",
-            "-W",
-            "-n",
-            "-a",
-            helper_app,
-            "--args",
-            "--output",
-            out_json_path,
-            "--status",
-        ]
-        try:
-            res = run_fn(cmd, capture_output=True, text=True, timeout=timeout, check=False)
-            if not os.path.isfile(out_json_path):
-                deadline = time.monotonic() + 1.2
-                while time.monotonic() < deadline and not os.path.isfile(out_json_path):
-                    time.sleep(0.05)
-            if os.path.isfile(out_json_path):
-                with open(out_json_path, "r", encoding="utf-8") as hf:
-                    raw_obj = json.load(hf)
-                if isinstance(raw_obj, dict):
-                    parsed = raw_obj
-            elif res.returncode != 0:
-                last_err = (res.stderr or res.stdout or f"open exited {res.returncode}").strip()
-        except Exception as exc:
-            last_err = str(exc)
+    parsed, _rc, last_err = _run_photo_helper_json(helper_app, ["--status"], runner=run_fn, timeout=timeout)
 
     if parsed is None:
         helper_bin = os.path.join(helper_app, "Contents", "MacOS", "BluePillPhotoHelper")
@@ -21485,9 +21731,9 @@ def _authorize_photo_helper(
     runner: Any = None,
     timeout: float = 125.0,
 ) -> Dict[str, Any]:
-    """Invoke official macOS Photos authorization prompt via `open -W -a BluePillPhotoHelper.app --args --authorize`."""
+    """Invoke official macOS Photos authorization prompt via `open -W -n -a BluePillPhotoHelper.app --args --authorize`."""
     run_fn = runner or subprocess.run
-    cmd = ["/usr/bin/open", "-W", "-a", helper_app, "--args", "--authorize"]
+    cmd = ["/usr/bin/open", "-W", "-n", "-a", helper_app, "--args", "--authorize"]
     try:
         res = run_fn(cmd, capture_output=True, text=True, timeout=timeout, check=False)
         return {
@@ -21673,8 +21919,8 @@ def setup_macos_permissions(
             "nextStep": photos_next,
         }
 
-    # 3. macOS Automation for Notes.app and Calendar.app
-    checker_fn = auto_checker or _check_macos_automation_permission
+    # 3. macOS Automation for Notes.app and Calendar.app (routed via BluePillPhotoHelper.app when installed)
+    auto_actor = "BluePillPhotoHelper" if helper_app else "Python/bluepill-server"
     auto_results: Dict[str, Dict[str, Any]] = {}
     for key, bundle_id, label in (
         ("automation_notes", "com.apple.Notes", "Notes.app"),
@@ -21682,10 +21928,30 @@ def setup_macos_permissions(
     ):
         prompted = False
         opened = False
-        code = checker_fn(bundle_id, ask_user_if_needed=False, raise_on_deny=False)
-        if not check_only and code == -1744:
-            prompted = True
-            code = checker_fn(bundle_id, ask_user_if_needed=True, raise_on_deny=False)
+        if auto_checker is not None:
+            code = auto_checker(bundle_id, ask_user_if_needed=False, raise_on_deny=False)
+            if not check_only and code == -1744:
+                prompted = True
+                code = auto_checker(bundle_id, ask_user_if_needed=True, raise_on_deny=False)
+        else:
+            code = _check_macos_automation_permission(
+                bundle_id,
+                ask_user_if_needed=False,
+                raise_on_deny=False,
+                helper_app=helper_app or "",
+                runner=run_fn,
+                platform_name=plat,
+            )
+            if not check_only and code == -1744:
+                prompted = True
+                code = _check_macos_automation_permission(
+                    bundle_id,
+                    ask_user_if_needed=True,
+                    raise_on_deny=False,
+                    helper_app=helper_app or "",
+                    runner=run_fn,
+                    platform_name=plat,
+                )
         if not check_only and code == -1743:
             try:
                 run_fn(
@@ -21714,13 +21980,13 @@ def setup_macos_permissions(
             detail = "not yet granted (-1744; user consent required)"
             next_step = (
                 f"Run 'bluepill-server setup-permissions' in a macOS GUI session or enable "
-                f"Python/bluepill-server -> {label} in System Settings -> Privacy & Security -> Automation."
+                f"{auto_actor} -> {label} in System Settings -> Privacy & Security -> Automation."
             )
         elif code == -1743:
             ok = False
             detail = "denied (-1743)"
             next_step = (
-                f"Enable Automation access for Python/bluepill-server -> {label} in "
+                f"Enable Automation access for {auto_actor} -> {label} in "
                 "System Settings -> Privacy & Security -> Automation."
             )
         else:
