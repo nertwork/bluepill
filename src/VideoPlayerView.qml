@@ -22,6 +22,7 @@ Item {
     property bool autoPlay: true
     property bool muted: false
     property real volume: 1.0
+    property real lastNonZeroVolume: 1.0
     property bool hasError: false
     property string errorText: ""
 
@@ -55,6 +56,9 @@ Item {
             hasError = true
             errorText = resolveError
             player.stop()
+        } else {
+            hasError = false
+            errorText = ""
         }
     }
 
@@ -148,7 +152,8 @@ Item {
         Rectangle {
             id: loadingOverlay
             objectName: "videoPlayerLoadingOverlay"
-            visible: !rootView.hasError && (String(rootView.source).length === 0
+            visible: !rootView.hasError && (rootView.resolving
+                                            || String(rootView.source).length === 0
                                             || (rootView.isRemoteMedia
                                                 && (player.mediaStatus === MediaPlayer.LoadingMedia
                                                     || player.mediaStatus === MediaPlayer.BufferingMedia
@@ -200,9 +205,11 @@ Item {
                     spacing: 4
                     Text {
                         Layout.fillWidth: true
-                        text: String(rootView.source).length === 0
-                              ? (rootView.isRemoteMedia ? i18n.tr("Resolving video stream...") : ("🎬 " + i18n.tr("Downloading video...")))
-                              : i18n.tr("Buffering video...")
+                        text: rootView.resolving
+                              ? i18n.tr("Resolving video stream...")
+                              : (String(rootView.source).length === 0
+                                 ? (rootView.isRemoteMedia ? i18n.tr("Resolving video stream...") : ("🎬 " + i18n.tr("Downloading video...")))
+                                 : i18n.tr("Buffering video..."))
                         textFormat: Text.PlainText
                         font.pixelSize: theme.fontSize
                         font.bold: true
@@ -223,7 +230,7 @@ Item {
 
         // Centered play indicator when paused/stopped
         Rectangle {
-            visible: !rootView.hasError && !rootView.isPlaying && String(rootView.source).length > 0
+            visible: !rootView.hasError && !rootView.resolving && !rootView.isPlaying && String(rootView.source).length > 0
             anchors.centerIn: videoOut
             width: 64
             height: 64
@@ -377,8 +384,18 @@ Item {
                     implicitWidth: 36
                     text: (rootView.muted || rootView.volume <= 0.01) ? "🔇" : "🔊"
                     ToolTip.visible: hovered
-                    ToolTip.text: rootView.muted ? i18n.tr("Unmute") : i18n.tr("Mute")
-                    onClicked: rootView.muted = !rootView.muted
+                    ToolTip.text: (rootView.muted || rootView.volume <= 0.01) ? i18n.tr("Unmute") : i18n.tr("Mute")
+                    onClicked: {
+                        if (rootView.muted || rootView.volume <= 0.01) {
+                            if (rootView.volume <= 0.01) {
+                                rootView.volume = (rootView.lastNonZeroVolume >= 0.1) ? rootView.lastNonZeroVolume : 0.5
+                            }
+                            rootView.muted = false
+                        } else {
+                            rootView.lastNonZeroVolume = rootView.volume
+                            rootView.muted = true
+                        }
+                    }
                 }
 
                 Slider {
@@ -388,12 +405,21 @@ Item {
                     Layout.preferredWidth: 72
                     from: 0.0
                     to: 1.0
-                    value: rootView.muted ? 0.0 : rootView.volume
+                    Binding {
+                        target: volumeSlider
+                        property: "value"
+                        value: rootView.muted ? 0.0 : rootView.volume
+                        when: !volumeSlider.pressed
+                    }
                     onMoved: {
-                        rootView.volume = value
-                        if (value > 0.01 && rootView.muted) {
-                            rootView.muted = false
-                        } else if (value <= 0.01) {
+                        if (value > 0.01) {
+                            rootView.lastNonZeroVolume = value
+                            rootView.volume = value
+                            if (rootView.muted) {
+                                rootView.muted = false
+                            }
+                        } else {
+                            rootView.volume = 0.0
                             rootView.muted = true
                         }
                     }

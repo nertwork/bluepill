@@ -630,6 +630,7 @@ public:
     Q_INVOKABLE static QVariantMap classifyMediaUrl(const QString &url);
     Q_INVOKABLE bool hasYtDlp() const;
     Q_INVOKABLE void resolveMediaStreamUrl(const QString &pageUrl);
+    Q_INVOKABLE void cancelMediaStreamResolution(const QString &pageUrl = QString());
     bool cloudLoggedIn() const;
     bool cloudSignInPending() const { return m_cloudSignInPending; }
     QString cloudAccountEmail() const { return m_cloudAccountEmail; }
@@ -688,6 +689,8 @@ public:
     void setYtDlpPathForTest(const QString &path) { m_ytDlpPathOverrideForTest = path; }
     void setMediaResolveTimeoutMsForTest(int ms) { m_mediaResolveTimeoutMs = std::max(50, ms); }
     void setAllowLocalhostMediaResolveForTest(bool allow) { m_allowLocalhostMediaResolveForTest = allow; }
+    using MediaHostLookupHook = std::function<QList<QHostAddress>(const QString &host)>;
+    void setMediaHostLookupHookForTest(MediaHostLookupHook hook) { m_mediaHostLookupHookForTest = std::move(hook); }
     void clearMediaResolveCacheForTest() { m_resolvedMediaCache.clear(); }
     void setNoNewPrivsOverrideForTest(std::optional<bool> overrideVal) { m_noNewPrivsOverrideForTest = overrideVal; }
     void setLinuxTerminalLaunchEnvOverrideForTest(std::optional<LinuxTerminalLaunchEnv> env) {
@@ -1514,10 +1517,24 @@ private:
         QString title;
         qint64 expiresAtMs = 0;
     };
+    struct InFlightMediaResolve {
+        QString normalizedUrl;
+        QStringList pendingPageUrls;
+        QPointer<QProcess> process;
+        QPointer<QTimer> killTimer;
+        bool cancelled = false;
+    };
     QString effectiveYtDlpPath() const;
+    void verifyMediaHostAndComplete(
+        const std::shared_ptr<InFlightMediaResolve> &state,
+        const QString &streamUrl,
+        const QString &title,
+        bool cacheResult);
     QHash<QString, ResolvedMediaCacheEntry> m_resolvedMediaCache;
+    QHash<QString, std::shared_ptr<InFlightMediaResolve>> m_inFlightMediaResolves;
     QList<QPointer<QProcess>> m_mediaResolverProcesses;
     std::optional<QString> m_ytDlpPathOverrideForTest;
+    MediaHostLookupHook m_mediaHostLookupHookForTest;
     int m_mediaResolveTimeoutMs = 15000;
     bool m_allowLocalhostMediaResolveForTest = false;
 };

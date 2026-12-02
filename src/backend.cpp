@@ -983,6 +983,7 @@ Backend::~Backend() {
     }
     stopAudioPlaybackProcess();
     stopVoiceRecordProcess(false);
+    cancelMediaStreamResolution();
     const QList<QPointer<QProcess>> activeResolvers = m_mediaResolverProcesses;
     m_mediaResolverProcesses.clear();
     for (const QPointer<QProcess> &proc : activeResolvers) {
@@ -12401,8 +12402,12 @@ bool Backend::isPublicLinkPreviewAddress(const QHostAddress &raw) {
     }
     if (addr.protocol() == QAbstractSocket::IPv6Protocol) {
         static const QList<QPair<QHostAddress, int>> kBlockedV6 = {
+            QHostAddress::parseSubnet(QStringLiteral("::/96")),
             QHostAddress::parseSubnet(QStringLiteral("::/128")),
             QHostAddress::parseSubnet(QStringLiteral("::1/128")),
+            QHostAddress::parseSubnet(QStringLiteral("100::/64")),
+            QHostAddress::parseSubnet(QStringLiteral("64:ff9b::/96")),
+            QHostAddress::parseSubnet(QStringLiteral("2002::/16")),
             QHostAddress::parseSubnet(QStringLiteral("fc00::/7")),
             QHostAddress::parseSubnet(QStringLiteral("fe80::/10")),
             QHostAddress::parseSubnet(QStringLiteral("ff00::/8")),
@@ -12419,6 +12424,9 @@ static QString cleanUrlHost(const QUrl &url) {
     QString host = url.host().trimmed().toLower();
     if (host.startsWith(QLatin1Char('[')) && host.endsWith(QLatin1Char(']'))) {
         host = host.mid(1, host.size() - 2);
+    }
+    while (host.endsWith(QLatin1Char('.'))) {
+        host.chop(1);
     }
     return host;
 }
@@ -15915,9 +15923,9 @@ QVariantMap Backend::classifyMediaUrl(const QString &url) {
         return makeResult(true, QStringLiteral("youtube"), QStringLiteral("YouTube"), ytId, thumb, false, normalizedUrl);
     }
 
-    // 2. Direct video file / HLS stream URLs
+    // 2. Direct video file URLs (HLS .m3u8 excluded from unverified direct playback)
     static const char *const kDirectVideoExts[] = {
-        ".mp4", ".mov", ".m4v", ".webm", ".mkv", ".m3u8"
+        ".mp4", ".mov", ".m4v", ".webm", ".mkv"
     };
     for (const char *ext : kDirectVideoExts) {
         if (lowerPath.endsWith(QLatin1String(ext))) {
@@ -15925,65 +15933,74 @@ QVariantMap Backend::classifyMediaUrl(const QString &url) {
         }
     }
 
-    // 3. Supported web video platforms (resolved via yt-dlp)
-    if ((host == QStringLiteral("vimeo.com") ||
-         host == QStringLiteral("www.vimeo.com") ||
-         host == QStringLiteral("player.vimeo.com")) &&
-        !segments.isEmpty()) {
+    // 3. Supported web video platforms (resolved via yt-dlp; video-specific routes only)
+    static const QRegularExpression reDigits(QStringLiteral(R"(^\d+$)"));
+    static const QRegularExpression reSlug(QStringLiteral(R"(^[A-Za-z0-9_-]+$)"));
+    if ((host == QStringLiteral("vimeo.com") || host == QStringLiteral("www.vimeo.com")) &&
+        segments.size() >= 1 && reDigits.match(segments.first()).hasMatch()) {
         return makeResult(true, QStringLiteral("vimeo"), QStringLiteral("Vimeo"), QString(), QString(), false, normalizedUrl);
     }
-    if ((host == QStringLiteral("clips.twitch.tv") ||
-         host == QStringLiteral("twitch.tv") ||
-         host == QStringLiteral("www.twitch.tv") ||
-         host == QStringLiteral("m.twitch.tv")) &&
-        !segments.isEmpty()) {
+    if (host == QStringLiteral("player.vimeo.com") &&
+        segments.size() >= 2 &&
+        segments.first().compare(QStringLiteral("video"), Qt::CaseInsensitive) == 0 &&
+        reDigits.match(segments.at(1)).hasMatch()) {
+        return makeResult(true, QStringLiteral("vimeo"), QStringLiteral("Vimeo"), QString(), QString(), false, normalizedUrl);
+    }
+    if (host == QStringLiteral("clips.twitch.tv") &&
+        segments.size() == 1 && reSlug.match(segments.first()).hasMatch()) {
         return makeResult(true, QStringLiteral("twitch"), QStringLiteral("Twitch"), QString(), QString(), false, normalizedUrl);
     }
-    if ((host == QStringLiteral("tiktok.com") ||
-         host == QStringLiteral("www.tiktok.com") ||
-         host == QStringLiteral("m.tiktok.com") ||
-         host == QStringLiteral("vm.tiktok.com") ||
-         host == QStringLiteral("vt.tiktok.com")) &&
-        !segments.isEmpty()) {
+    if ((host == QStringLiteral("twitch.tv") ||
+         host == QStringLiteral("www.twitch.tv") ||
+         host == QStringLiteral("m.twitch.tv")) &&
+        segments.size() >= 2 &&
+        segments.first().compare(QStringLiteral("videos"), Qt::CaseInsensitive) == 0 &&
+        reDigits.match(segments.at(1)).hasMatch()) {
+        return makeResult(true, QStringLiteral("twitch"), QStringLiteral("Twitch"), QString(), QString(), false, normalizedUrl);
+    }
+    if (((host == QStringLiteral("tiktok.com") ||
+          host == QStringLiteral("www.tiktok.com") ||
+          host == QStringLiteral("m.tiktok.com")) &&
+         segments.size() >= 3 &&
+         segments.first().startsWith(QLatin1Char('@')) &&
+         segments.at(1).compare(QStringLiteral("video"), Qt::CaseInsensitive) == 0 &&
+         reDigits.match(segments.at(2)).hasMatch()) ||
+        ((host == QStringLiteral("vm.tiktok.com") || host == QStringLiteral("vt.tiktok.com")) &&
+         !segments.isEmpty() && !segments.first().isEmpty())) {
         return makeResult(true, QStringLiteral("tiktok"), QStringLiteral("TikTok"), QString(), QString(), false, normalizedUrl);
     }
     if ((host == QStringLiteral("instagram.com") || host == QStringLiteral("www.instagram.com")) &&
         segments.size() >= 2) {
         const QString kind = segments.first().toLower();
-        if (kind == QStringLiteral("reel") ||
-            kind == QStringLiteral("reels") ||
-            kind == QStringLiteral("p") ||
-            kind == QStringLiteral("tv")) {
+        if ((kind == QStringLiteral("reel") || kind == QStringLiteral("reels")) &&
+            !segments.at(1).isEmpty()) {
             return makeResult(true, QStringLiteral("instagram"), QStringLiteral("Instagram"), QString(), QString(), false, normalizedUrl);
         }
     }
-    if ((host == QStringLiteral("x.com") ||
-         host == QStringLiteral("www.x.com") ||
-         host == QStringLiteral("mobile.x.com")) &&
-        lowerPath.contains(QStringLiteral("/status/"))) {
-        return makeResult(true, QStringLiteral("x"), QStringLiteral("X"), QString(), QString(), false, normalizedUrl);
-    }
-    if ((host == QStringLiteral("twitter.com") ||
-         host == QStringLiteral("www.twitter.com") ||
-         host == QStringLiteral("mobile.twitter.com")) &&
-        lowerPath.contains(QStringLiteral("/status/"))) {
-        return makeResult(true, QStringLiteral("twitter"), QStringLiteral("Twitter"), QString(), QString(), false, normalizedUrl);
-    }
-    if ((host == QStringLiteral("v.redd.it") && !segments.isEmpty()) ||
-        ((host == QStringLiteral("reddit.com") ||
-          host == QStringLiteral("www.reddit.com") ||
-          host == QStringLiteral("old.reddit.com") ||
-          host == QStringLiteral("new.reddit.com")) &&
-         lowerPath.contains(QStringLiteral("/comments/")))) {
+    if (host == QStringLiteral("v.redd.it") && !segments.isEmpty() && !segments.first().isEmpty()) {
         return makeResult(true, QStringLiteral("reddit"), QStringLiteral("Reddit"), QString(), QString(), false, normalizedUrl);
     }
     if ((host == QStringLiteral("streamable.com") || host == QStringLiteral("www.streamable.com")) &&
-        !segments.isEmpty()) {
-        return makeResult(true, QStringLiteral("streamable"), QStringLiteral("Streamable"), QString(), QString(), false, normalizedUrl);
+        segments.size() == 1 && reSlug.match(segments.first()).hasMatch()) {
+        static const QSet<QString> kReservedStreamablePaths = {
+            QStringLiteral("login"), QStringLiteral("signup"), QStringLiteral("register"),
+            QStringLiteral("privacy"), QStringLiteral("terms"), QStringLiteral("pricing"),
+            QStringLiteral("about"), QStringLiteral("contact"), QStringLiteral("faq"),
+            QStringLiteral("help"), QStringLiteral("support"), QStringLiteral("blog"),
+            QStringLiteral("api"), QStringLiteral("docs"), QStringLiteral("dashboard"),
+            QStringLiteral("videos"), QStringLiteral("tools"), QStringLiteral("settings"),
+            QStringLiteral("account"), QStringLiteral("forgot"), QStringLiteral("reset"),
+            QStringLiteral("static"), QStringLiteral("assets")
+        };
+        if (!kReservedStreamablePaths.contains(segments.first().toLower())) {
+            return makeResult(true, QStringLiteral("streamable"), QStringLiteral("Streamable"), QString(), QString(), false, normalizedUrl);
+        }
     }
     if (((host == QStringLiteral("dailymotion.com") || host == QStringLiteral("www.dailymotion.com")) &&
-         lowerPath.startsWith(QStringLiteral("/video/"))) ||
-        (host == QStringLiteral("dai.ly") && !segments.isEmpty())) {
+         segments.size() >= 2 &&
+         segments.first().compare(QStringLiteral("video"), Qt::CaseInsensitive) == 0 &&
+         !segments.at(1).isEmpty()) ||
+        (host == QStringLiteral("dai.ly") && !segments.isEmpty() && !segments.first().isEmpty())) {
         return makeResult(true, QStringLiteral("dailymotion"), QStringLiteral("Dailymotion"), QString(), QString(), false, normalizedUrl);
     }
 
@@ -16001,6 +16018,175 @@ bool Backend::hasYtDlp() const {
     return !effectiveYtDlpPath().isEmpty();
 }
 
+void Backend::cancelMediaStreamResolution(const QString &pageUrl) {
+    const QString trimmed = pageUrl.trimmed();
+    QString targetNormalized;
+    if (!trimmed.isEmpty()) {
+        const QVariantMap classified = classifyMediaUrl(trimmed);
+        if (classified.value(QStringLiteral("isMedia")).toBool()) {
+            targetNormalized = classified.value(QStringLiteral("normalizedUrl")).toString();
+        }
+    }
+
+    QList<std::shared_ptr<InFlightMediaResolve>> toCancel;
+    if (trimmed.isEmpty()) {
+        toCancel = m_inFlightMediaResolves.values();
+        m_inFlightMediaResolves.clear();
+    } else {
+        for (auto it = m_inFlightMediaResolves.begin(); it != m_inFlightMediaResolves.end();) {
+            const auto &entry = it.value();
+            const bool keyMatch = (it.key() == trimmed ||
+                                   (!targetNormalized.isEmpty() && it.key() == targetNormalized));
+            const bool pageMatch = entry && entry->pendingPageUrls.contains(trimmed);
+            if (keyMatch) {
+                toCancel.append(entry);
+                it = m_inFlightMediaResolves.erase(it);
+            } else if (pageMatch) {
+                entry->pendingPageUrls.removeAll(trimmed);
+                if (entry->pendingPageUrls.isEmpty()) {
+                    toCancel.append(entry);
+                    it = m_inFlightMediaResolves.erase(it);
+                } else {
+                    ++it;
+                }
+            } else {
+                ++it;
+            }
+        }
+    }
+
+    for (const auto &entry : toCancel) {
+        if (!entry) continue;
+        entry->cancelled = true;
+        if (entry->killTimer) {
+            entry->killTimer->stop();
+        }
+        if (entry->process) {
+            QProcess *proc = entry->process;
+            proc->disconnect(this);
+            m_mediaResolverProcesses.removeAll(proc);
+            if (proc->state() != QProcess::NotRunning) {
+                proc->kill();
+                proc->waitForFinished(500);
+            }
+            proc->deleteLater();
+            entry->process.clear();
+        }
+    }
+}
+
+void Backend::verifyMediaHostAndComplete(
+    const std::shared_ptr<InFlightMediaResolve> &state,
+    const QString &streamUrl,
+    const QString &title,
+    bool cacheResult) {
+
+    auto completeSuccess = [this, state, streamUrl, title, cacheResult]() {
+        if (!state || state->cancelled) return;
+        if (m_inFlightMediaResolves.value(state->normalizedUrl) == state) {
+            m_inFlightMediaResolves.remove(state->normalizedUrl);
+        }
+        if (cacheResult) {
+            const qint64 resolvedAtMs = QDateTime::currentMSecsSinceEpoch();
+            if (m_resolvedMediaCache.size() >= 128) {
+                for (auto it = m_resolvedMediaCache.begin(); it != m_resolvedMediaCache.end();) {
+                    if (resolvedAtMs >= it->expiresAtMs) {
+                        it = m_resolvedMediaCache.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
+                if (m_resolvedMediaCache.size() >= 128) {
+                    m_resolvedMediaCache.clear();
+                }
+            }
+            m_resolvedMediaCache.insert(
+                state->normalizedUrl,
+                ResolvedMediaCacheEntry{streamUrl, title, resolvedAtMs + 10LL * 60LL * 1000LL});
+        }
+        const QStringList targets = state->pendingPageUrls;
+        for (const QString &targetPageUrl : targets) {
+            emit mediaStreamResolved(targetPageUrl, streamUrl, title, QString());
+        }
+    };
+
+    auto completeFailure = [this, state](const QString &errMsg) {
+        if (!state || state->cancelled) return;
+        if (m_inFlightMediaResolves.value(state->normalizedUrl) == state) {
+            m_inFlightMediaResolves.remove(state->normalizedUrl);
+        }
+        const QStringList targets = state->pendingPageUrls;
+        for (const QString &targetPageUrl : targets) {
+            emit mediaStreamResolved(targetPageUrl, QString(), QString(), errMsg);
+        }
+    };
+
+    const QUrl parsedStream(streamUrl, QUrl::StrictMode);
+    const QString host = cleanUrlHost(parsedStream);
+    if (host.isEmpty()) {
+        QTimer::singleShot(0, this, [completeFailure]() {
+            completeFailure(QStringLiteral("No safe playable video stream found. Try opening in your browser."));
+        });
+        return;
+    }
+
+    QHostAddress ip;
+    if (ip.setAddress(host)) {
+        const bool ok = isPublicLinkPreviewAddress(ip) ||
+                        (m_allowLocalhostMediaResolveForTest &&
+                         (host == QStringLiteral("127.0.0.1") || host == QStringLiteral("::1")));
+        QTimer::singleShot(0, this, [ok, completeSuccess, completeFailure]() {
+            if (ok) {
+                completeSuccess();
+            } else {
+                completeFailure(QStringLiteral("No safe playable video stream found. Try opening in your browser."));
+            }
+        });
+        return;
+    }
+
+    if (m_allowLocalhostMediaResolveForTest && host == QStringLiteral("localhost")) {
+        QTimer::singleShot(0, this, [completeSuccess]() {
+            completeSuccess();
+        });
+        return;
+    }
+
+    if (m_mediaHostLookupHookForTest) {
+        const QList<QHostAddress> addrs = m_mediaHostLookupHookForTest(host);
+        QTimer::singleShot(0, this, [addrs, completeSuccess, completeFailure]() {
+            if (addrs.isEmpty()) {
+                completeFailure(QStringLiteral("Unable to verify media stream host. Try opening in your browser."));
+                return;
+            }
+            for (const QHostAddress &addr : addrs) {
+                if (!isPublicLinkPreviewAddress(addr)) {
+                    completeFailure(QStringLiteral("No safe playable video stream found. Try opening in your browser."));
+                    return;
+                }
+            }
+            completeSuccess();
+        });
+        return;
+    }
+
+    QPointer<Backend> safeThis(this);
+    QHostInfo::lookupHost(host, this, [safeThis, state, completeSuccess, completeFailure](const QHostInfo &info) {
+        if (!safeThis || !state || state->cancelled) return;
+        if (info.error() != QHostInfo::NoError || info.addresses().isEmpty()) {
+            completeFailure(QStringLiteral("Unable to verify media stream host. Try opening in your browser."));
+            return;
+        }
+        for (const QHostAddress &addr : info.addresses()) {
+            if (!isPublicLinkPreviewAddress(addr)) {
+                completeFailure(QStringLiteral("No safe playable video stream found. Try opening in your browser."));
+                return;
+            }
+        }
+        completeSuccess();
+    });
+}
+
 void Backend::resolveMediaStreamUrl(const QString &pageUrl) {
     const QVariantMap classified = classifyMediaUrl(pageUrl);
     if (!classified.value(QStringLiteral("isMedia")).toBool()) {
@@ -16016,13 +16202,22 @@ void Backend::resolveMediaStreamUrl(const QString &pageUrl) {
 
     const QString normalizedUrl = classified.value(QStringLiteral("normalizedUrl")).toString();
     if (classified.value(QStringLiteral("directPlayable")).toBool()) {
+        if (m_inFlightMediaResolves.contains(normalizedUrl)) {
+            const auto existing = m_inFlightMediaResolves.value(normalizedUrl);
+            if (existing && !existing->cancelled && !existing->pendingPageUrls.contains(pageUrl)) {
+                existing->pendingPageUrls.append(pageUrl);
+            }
+            return;
+        }
         QString title = QUrl(normalizedUrl).fileName().trimmed();
         if (title.isEmpty()) {
             title = QStringLiteral("Video");
         }
-        QTimer::singleShot(0, this, [this, pageUrl, normalizedUrl, title]() {
-            emit mediaStreamResolved(pageUrl, normalizedUrl, title, QString());
-        });
+        auto state = std::make_shared<InFlightMediaResolve>();
+        state->normalizedUrl = normalizedUrl;
+        state->pendingPageUrls.append(pageUrl);
+        m_inFlightMediaResolves.insert(normalizedUrl, state);
+        verifyMediaHostAndComplete(state, normalizedUrl, title, false);
         return;
     }
 
@@ -16050,28 +16245,55 @@ void Backend::resolveMediaStreamUrl(const QString &pageUrl) {
         return;
     }
 
+    if (m_inFlightMediaResolves.contains(normalizedUrl)) {
+        const auto existing = m_inFlightMediaResolves.value(normalizedUrl);
+        if (existing && !existing->cancelled && !existing->pendingPageUrls.contains(pageUrl)) {
+            existing->pendingPageUrls.append(pageUrl);
+        }
+        return;
+    }
+
     const QStringList args{
         QStringLiteral("--no-playlist"),
+        QStringLiteral("--playlist-end"),
+        QStringLiteral("1"),
+        QStringLiteral("--no-cookies"),
         QStringLiteral("--no-warnings"),
         QStringLiteral("--no-config"),
         QStringLiteral("--socket-timeout"),
         QStringLiteral("10"),
         QStringLiteral("-f"),
         QStringLiteral("best[ext=mp4][vcodec!=none][acodec!=none]/best[protocol^=http][vcodec!=none][acodec!=none]/best"),
-        QStringLiteral("--print"),
-        QStringLiteral("%(title)s"),
-        QStringLiteral("--print"),
-        QStringLiteral("%(url)s"),
+        QStringLiteral("--dump-single-json"),
         QStringLiteral("--"),
         normalizedUrl
     };
 
+    auto state = std::make_shared<InFlightMediaResolve>();
+    state->normalizedUrl = normalizedUrl;
+    state->pendingPageUrls.append(pageUrl);
+
     auto *proc = new QProcess(this);
+    state->process = proc;
     m_mediaResolverProcesses.append(proc);
     auto *killTimer = new QTimer(proc);
     killTimer->setSingleShot(true);
+    state->killTimer = killTimer;
+    m_inFlightMediaResolves.insert(normalizedUrl, state);
+
     auto completed = std::make_shared<bool>(false);
     auto timedOut = std::make_shared<bool>(false);
+
+    auto finishWithError = [this, state](const QString &errMsg) {
+        if (!state || state->cancelled) return;
+        if (m_inFlightMediaResolves.value(state->normalizedUrl) == state) {
+            m_inFlightMediaResolves.remove(state->normalizedUrl);
+        }
+        const QStringList targets = state->pendingPageUrls;
+        for (const QString &targetPageUrl : targets) {
+            emit mediaStreamResolved(targetPageUrl, QString(), QString(), errMsg);
+        }
+    };
 
     connect(killTimer, &QTimer::timeout, proc, [proc, timedOut]() {
         if (proc->state() != QProcess::NotRunning) {
@@ -16081,35 +16303,33 @@ void Backend::resolveMediaStreamUrl(const QString &pageUrl) {
     });
 
     connect(proc, &QProcess::errorOccurred, this,
-            [this, proc, killTimer, completed, pageUrl](QProcess::ProcessError err) {
+            [this, proc, killTimer, completed, state, finishWithError](QProcess::ProcessError err) {
         if (err != QProcess::FailedToStart || *completed) return;
         *completed = true;
         killTimer->stop();
         m_mediaResolverProcesses.removeAll(proc);
+        if (state->process == proc) {
+            state->process.clear();
+        }
         proc->deleteLater();
-        emit mediaStreamResolved(
-            pageUrl,
-            QString(),
-            QString(),
-            QStringLiteral("Unable to run yt-dlp for native playback. Try opening in your browser."));
+        finishWithError(QStringLiteral("Unable to run yt-dlp for native playback. Try opening in your browser."));
     });
 
     connect(proc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this,
-            [this, proc, killTimer, completed, timedOut, pageUrl, normalizedUrl](int exitCode, QProcess::ExitStatus exitStatus) {
+            [this, proc, killTimer, completed, timedOut, state, finishWithError](int exitCode, QProcess::ExitStatus exitStatus) {
         killTimer->stop();
         m_mediaResolverProcesses.removeAll(proc);
+        if (state->process == proc) {
+            state->process.clear();
+        }
         const QByteArray stdOutBytes = proc->readAllStandardOutput();
         const QByteArray stdErrBytes = proc->readAllStandardError();
         proc->deleteLater();
-        if (*completed) return;
+        if (*completed || state->cancelled) return;
         *completed = true;
 
         if (*timedOut) {
-            emit mediaStreamResolved(
-                pageUrl,
-                QString(),
-                QString(),
-                QStringLiteral("Timed out resolving video stream. Try opening in your browser."));
+            finishWithError(QStringLiteral("Timed out resolving video stream. Try opening in your browser."));
             return;
         }
 
@@ -16125,55 +16345,51 @@ void Backend::resolveMediaStreamUrl(const QString &pageUrl) {
             const QString msg = errDetail.isEmpty()
                 ? QStringLiteral("Could not resolve playable video stream. Try opening in your browser.")
                 : QStringLiteral("Unable to play stream via yt-dlp (%1). Try opening in your browser.").arg(errDetail);
-            emit mediaStreamResolved(pageUrl, QString(), QString(), msg);
+            finishWithError(msg);
             return;
         }
 
-        const QStringList outLines = QString::fromUtf8(stdOutBytes).split(QLatin1Char('\n'), Qt::SkipEmptyParts);
-        QString resolvedStreamUrl;
-        int urlIdx = -1;
-        for (int i = outLines.size() - 1; i >= 0; --i) {
-            const QString candidate = outLines.at(i).trimmed();
-            if (isSafeRemoteMediaUrl(candidate, nullptr, m_allowLocalhostMediaResolveForTest)) {
-                resolvedStreamUrl = candidate;
-                urlIdx = i;
-                break;
+        QJsonParseError jsonErr;
+        const QJsonDocument doc = QJsonDocument::fromJson(stdOutBytes.trimmed(), &jsonErr);
+        if (jsonErr.error != QJsonParseError::NoError || !doc.isObject()) {
+            finishWithError(QStringLiteral("No safe playable video stream found. Try opening in your browser."));
+            return;
+        }
+
+        const QJsonObject obj = doc.object();
+        QJsonObject targetObj = obj;
+        const QJsonValue topUrlVal = targetObj.value(QStringLiteral("url"));
+        const QString topUrlStr = topUrlVal.isString() ? topUrlVal.toString().trimmed() : QString();
+        if ((topUrlStr.isEmpty() || topUrlStr == QStringLiteral("NA")) &&
+            obj.value(QStringLiteral("entries")).isArray()) {
+            const QJsonArray entries = obj.value(QStringLiteral("entries")).toArray();
+            if (!entries.isEmpty() && entries.first().isObject()) {
+                targetObj = entries.first().toObject();
             }
         }
-        if (resolvedStreamUrl.isEmpty()) {
-            emit mediaStreamResolved(
-                pageUrl,
-                QString(),
-                QString(),
-                QStringLiteral("No safe playable video stream found. Try opening in your browser."));
+
+        const QJsonValue urlVal = targetObj.value(QStringLiteral("url"));
+        const QString resolvedStreamUrl = urlVal.isString() ? urlVal.toString().trimmed() : QString();
+        if (resolvedStreamUrl.isEmpty() ||
+            resolvedStreamUrl == QStringLiteral("NA") ||
+            !isSafeRemoteMediaUrl(resolvedStreamUrl, nullptr, m_allowLocalhostMediaResolveForTest)) {
+            finishWithError(QStringLiteral("No safe playable video stream found. Try opening in your browser."));
             return;
         }
 
         QString title;
-        if (urlIdx > 0) {
-            const QString candTitle = outLines.at(urlIdx - 1).trimmed();
-            if (!candTitle.isEmpty() && candTitle != QStringLiteral("NA") && candTitle != resolvedStreamUrl) {
+        QJsonValue titleVal = targetObj.value(QStringLiteral("title"));
+        if (!titleVal.isString()) {
+            titleVal = obj.value(QStringLiteral("title"));
+        }
+        if (titleVal.isString()) {
+            const QString candTitle = titleVal.toString().trimmed();
+            if (!candTitle.isEmpty() && candTitle != QStringLiteral("NA")) {
                 title = candTitle;
             }
         }
 
-        const qint64 resolvedAtMs = QDateTime::currentMSecsSinceEpoch();
-        if (m_resolvedMediaCache.size() >= 128) {
-            for (auto it = m_resolvedMediaCache.begin(); it != m_resolvedMediaCache.end();) {
-                if (resolvedAtMs >= it->expiresAtMs) {
-                    it = m_resolvedMediaCache.erase(it);
-                } else {
-                    ++it;
-                }
-            }
-            if (m_resolvedMediaCache.size() >= 128) {
-                m_resolvedMediaCache.clear();
-            }
-        }
-        m_resolvedMediaCache.insert(
-            normalizedUrl,
-            ResolvedMediaCacheEntry{resolvedStreamUrl, title, resolvedAtMs + 10LL * 60LL * 1000LL});
-        emit mediaStreamResolved(pageUrl, resolvedStreamUrl, title, QString());
+        verifyMediaHostAndComplete(state, resolvedStreamUrl, title, true);
     });
 
     killTimer->start(m_mediaResolveTimeoutMs);

@@ -1130,6 +1130,7 @@ ApplicationWindow {
     }
 
     function closePhotoViewer() {
+        backend.cancelMediaStreamResolution()
         if (videoPlayerLoader.item && typeof videoPlayerLoader.item.stopPlayback === "function") {
             videoPlayerLoader.item.stopPlayback()
         }
@@ -13986,6 +13987,8 @@ ApplicationWindow {
                             Rectangle { Layout.fillWidth: true; height: 1; color: theme.subtleBorder }
 
                             RowLayout {
+                                id: mediaPlaybackSettingsRow
+                                readonly property bool ytDlpReady: backend.hasYtDlp()
                                 Layout.fillWidth: true
                                 spacing: 10
 
@@ -14002,9 +14005,9 @@ ApplicationWindow {
                                     }
                                     Text {
                                         Layout.fillWidth: true
-                                        text: backend.hasYtDlp()
+                                        text: mediaPlaybackSettingsRow.ytDlpReady
                                               ? i18n.tr("Qt6 Multimedia + yt-dlp detected — YouTube, web, and direct video links play in-app")
-                                              : i18n.tr("Direct .mp4/.webm/.m3u8 links play in-app; install yt-dlp for YouTube & web video playback")
+                                              : i18n.tr("Direct .mp4/.webm/.mov/.m4v/.mkv links play in-app; install yt-dlp for YouTube & web video playback")
                                         font.pixelSize: theme.fontSize - 3
                                         color: theme.darkForeground
                                         wrapMode: Text.WordWrap
@@ -14017,18 +14020,18 @@ ApplicationWindow {
                                     implicitHeight: 28
                                     Layout.preferredHeight: 28
                                     radius: 14
-                                    color: (backend.multimediaSupported && backend.hasYtDlp()) ? theme.selection : theme.background
+                                    color: (backend.multimediaSupported && mediaPlaybackSettingsRow.ytDlpReady) ? theme.selection : theme.background
                                     border.width: 1
-                                    border.color: (backend.multimediaSupported && backend.hasYtDlp()) ? theme.accent : theme.muted
+                                    border.color: (backend.multimediaSupported && mediaPlaybackSettingsRow.ytDlpReady) ? theme.accent : theme.muted
                                     Text {
                                         id: ytDlpStatusTxt
                                         anchors.centerIn: parent
                                         text: !backend.multimediaSupported
                                               ? i18n.tr("Browser Fallback")
-                                              : (backend.hasYtDlp() ? ("✓ " + i18n.tr("yt-dlp Ready")) : i18n.tr("Direct Only"))
+                                              : (mediaPlaybackSettingsRow.ytDlpReady ? ("✓ " + i18n.tr("yt-dlp Ready")) : i18n.tr("Direct Only"))
                                         font.pixelSize: theme.fontSize - 3
                                         font.bold: true
-                                        color: (backend.multimediaSupported && backend.hasYtDlp()) ? theme.accent : theme.darkForeground
+                                        color: (backend.multimediaSupported && mediaPlaybackSettingsRow.ytDlpReady) ? theme.accent : theme.darkForeground
                                     }
                                 }
                             }
