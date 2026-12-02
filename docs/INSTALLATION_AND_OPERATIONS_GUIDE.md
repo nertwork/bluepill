@@ -465,7 +465,8 @@ macOS Privacy protections (TCC) protect `~/Library/Messages/chat.db` and Contact
 Under **Privacy & Security** -> **Automation**, ensure Python / `bluepill-server` has permission to control **Messages.app**, **Notes.app**, and **Calendar.app**.
 
 #### Granting Photos Full Access (`BluePillPhotoHelper.app`):
-Homebrew installs the universal **`BluePillPhotoHelper.app`** PhotoKit helper into `/Library/Application Support/BluePill/BluePillPhotoHelper.app` (or `~/Library/Application Support/BluePill/BluePillPhotoHelper.app` when non-root) so `bluepill-server` can delete iCloud Photos via Apple's official PhotoKit API.
+Homebrew installs the universal **`BluePillPhotoHelper.app`** PhotoKit helper into `/Library/Application Support/BluePill/BluePillPhotoHelper.app` (or `~/Library/Application Support/BluePill/BluePillPhotoHelper.app` when non-root) so `bluepill-server` can manage iCloud Photos deletions via Apple's official PhotoKit API.
+- **Zero-Popup Trash Album Mode (Default):** By default (`"photoDeleteMode": "trash_album"` / `BLUEPILL_PHOTO_DELETE_MODE=trash_album`), `bluepill-server` moves deleted photos into the **`BluePill Trash`** album (`"photoTrashAlbumName"` / `BLUEPILL_PHOTO_TRASH_ALBUM`) with **zero macOS confirmation popups** and hides them from BluePill's Photos view; restoring an item from that album in `Photos.app` restores it in BluePill. Set `"photoDeleteMode": "delete"` (`BLUEPILL_PHOTO_DELETE_MODE=delete`) to use direct PhotoKit deletion with a macOS confirmation prompt.
 - Run **`bluepill-server setup-permissions`** in a macOS GUI terminal session to inspect Full Disk Access, trigger the official Photos consent dialog (`open -W -a BluePillPhotoHelper.app --args --authorize`) if `notDetermined`, and trigger the official Notes/Calendar Automation prompts (`AEDeterminePermissionToAutomateTarget`) if needed.
 - For non-interactive scripts or SSH checks, run **`bluepill-server setup-permissions --check-only`** (supports `--json`).
 

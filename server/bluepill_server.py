@@ -783,6 +783,8 @@ class BluePillEngine:
         self.enable_notes: bool = True
         self.enable_calendar: bool = True
         self.enable_photos: bool = True
+        self.photo_delete_mode: str = "trash_album"
+        self.photo_trash_album_name: str = "BluePill Trash"
         self.enable_wav_caf_conversion: bool = True
         self.auto_update: bool = True
         self._auto_update_pref: Optional[bool] = None
@@ -865,6 +867,15 @@ class BluePillEngine:
             return False
         return default
 
+    @staticmethod
+    def _normalize_photo_delete_mode(val: Any, default: str = "trash_album") -> str:
+        s = str(val or "").strip().lower()
+        if s in ("trash_album", "trash-album", "album"):
+            return "trash_album"
+        if s in ("delete", "direct", "photokit_delete"):
+            return "delete"
+        return default
+
     def _load_module_config(self) -> None:
         if self.server_config_path and os.path.exists(self.server_config_path):
             try:
@@ -874,6 +885,12 @@ class BluePillEngine:
                     self.enable_notes = self._parse_bool_flag(data.get("enableNotes"), True)
                     self.enable_calendar = self._parse_bool_flag(data.get("enableCalendar"), True)
                     self.enable_photos = self._parse_bool_flag(data.get("enablePhotos"), True)
+                    raw_pdm = data.get("photoDeleteMode", data.get("photo_delete_mode"))
+                    if raw_pdm is not None:
+                        self.photo_delete_mode = self._normalize_photo_delete_mode(raw_pdm, self.photo_delete_mode)
+                    raw_ptan = data.get("photoTrashAlbumName", data.get("photo_trash_album_name", data.get("photoTrashAlbum")))
+                    if raw_ptan is not None and str(raw_ptan).strip():
+                        self.photo_trash_album_name = str(raw_ptan).strip()
                     if "autoUpdate" in data:
                         self.auto_update = self._parse_bool_flag(data.get("autoUpdate"), True)
                     elif "auto_update" in data:
@@ -896,6 +913,14 @@ class BluePillEngine:
             self.enable_calendar = self._parse_bool_flag(os.environ.get("BLUEPILL_ENABLE_CALENDAR"), self.enable_calendar)
         if "BLUEPILL_ENABLE_PHOTOS" in os.environ:
             self.enable_photos = self._parse_bool_flag(os.environ.get("BLUEPILL_ENABLE_PHOTOS"), self.enable_photos)
+        if "BLUEPILL_PHOTO_DELETE_MODE" in os.environ:
+            self.photo_delete_mode = self._normalize_photo_delete_mode(
+                os.environ.get("BLUEPILL_PHOTO_DELETE_MODE"), self.photo_delete_mode
+            )
+        if "BLUEPILL_PHOTO_TRASH_ALBUM" in os.environ:
+            env_album = str(os.environ.get("BLUEPILL_PHOTO_TRASH_ALBUM") or "").strip()
+            if env_album:
+                self.photo_trash_album_name = env_album
 
     def set_module_config(
         self,
@@ -1286,6 +1311,64 @@ class BluePillEngine:
             "warning": warn_msg,
         }
 
+    def _photos_trash_album_exclusion_sql(
+        self,
+        pconn: sqlite3.Connection,
+        asset_pk_expr: str = "ZASSET.Z_PK",
+    ) -> Tuple[str, Tuple[Any, ...]]:
+        """Return an optional SQL WHERE fragment + params excluding assets in the trash album."""
+        if self._normalize_photo_delete_mode(self.photo_delete_mode) != "trash_album":
+            return ("", ())
+        album_name = (self.photo_trash_album_name or "").strip()
+        if not album_name:
+            return ("", ())
+        try:
+            asset_cols = {c[1] for c in pconn.execute("PRAGMA table_info(ZASSET)").fetchall() if c and c[1]}
+            if "Z_PK" not in asset_cols:
+                return ("", ())
+            album_tbl = pconn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='ZGENERICALBUM' LIMIT 1"
+            ).fetchone()
+            if not album_tbl:
+                return ("", ())
+            album_cols = {c[1] for c in pconn.execute("PRAGMA table_info(ZGENERICALBUM)").fetchall() if c and c[1]}
+            if "Z_PK" not in album_cols or "ZTITLE" not in album_cols:
+                return ("", ())
+            trashed_filter = " AND (ZTRASHEDSTATE IS NULL OR ZTRASHEDSTATE = 0)" if "ZTRASHEDSTATE" in album_cols else ""
+            album_rows = pconn.execute(
+                f"SELECT Z_PK FROM ZGENERICALBUM WHERE ZTITLE = ? COLLATE NOCASE{trashed_filter}",
+                (album_name,),
+            ).fetchall()
+            album_pks = [int(r[0]) for r in album_rows if r and r[0] is not None]
+            if not album_pks:
+                return ("", ())
+            join_tables = [
+                str(r[0])
+                for r in pconn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'Z\\_%ASSETS' ESCAPE '\\'"
+                ).fetchall()
+                if r and r[0] and re.fullmatch(r"Z_\d+ASSETS", str(r[0]))
+            ]
+            clauses: List[str] = []
+            params: List[Any] = []
+            album_ph = ",".join("?" for _ in album_pks)
+            for jtbl in join_tables:
+                jcols = [str(c[1]) for c in pconn.execute(f'PRAGMA table_info("{jtbl}")').fetchall() if c and c[1]]
+                album_col = next((c for c in jcols if re.fullmatch(r"Z_\d+ALBUMS", c)), None)
+                asset_col = next((c for c in jcols if re.fullmatch(r"Z_\d+ASSETS", c)), None)
+                if not album_col or not asset_col:
+                    continue
+                clauses.append(
+                    f'AND {asset_pk_expr} NOT IN (SELECT pa."{asset_col}" FROM "{jtbl}" AS pa '
+                    f'WHERE pa."{album_col}" IN ({album_ph}) AND pa."{asset_col}" IS NOT NULL)'
+                )
+                params.extend(album_pks)
+            if not clauses:
+                return ("", ())
+            return (" " + " ".join(clauses), tuple(params))
+        except sqlite3.Error:
+            return ("", ())
+
     def _get_photos_db_signature(self) -> Optional[Tuple[int, int, float]]:
         photos_lib = os.path.expanduser(self.photos_library_path)
         photos_db = os.path.join(photos_lib, "database", "Photos.sqlite")
@@ -1299,12 +1382,14 @@ class BluePillEngine:
                     max_date_expr = "COALESCE(MAX(ZADDEDDATE), 0)"
                 else:
                     max_date_expr = "COALESCE(MAX(COALESCE(ZDATECREATED, 0)), 0)"
+                excl_sql, excl_params = self._photos_trash_album_exclusion_sql(pconn)
                 row = pconn.execute(
                     f"""
                     SELECT COUNT(*), COALESCE(MAX(ROWID), 0), {max_date_expr}
                     FROM ZASSET
-                    WHERE ZFILENAME IS NOT NULL AND (ZTRASHEDSTATE IS NULL OR ZTRASHEDSTATE = 0);
-                    """
+                    WHERE ZFILENAME IS NOT NULL AND (ZTRASHEDSTATE IS NULL OR ZTRASHEDSTATE = 0){excl_sql};
+                    """,
+                    excl_params,
                 ).fetchone()
                 if not row:
                     return (0, 0, 0.0)
@@ -2517,6 +2602,8 @@ class BluePillEngine:
             "detected_icloud": acct,
             "detected_imessage": acct,
             "macos_time_sync": int(time.time() * 1000),
+            "photo_delete_mode": self._normalize_photo_delete_mode(self.photo_delete_mode),
+            "photo_trash_album_name": self.photo_trash_album_name,
             "capabilities": [
                 "chat-db-wal-direct",
                 "typedstream-attributed-body",
@@ -7783,14 +7870,17 @@ end run
                 zcols = {c[1] for c in pconn.execute("PRAGMA table_info(ZASSET)").fetchall()}
                 zkind_sel = ", ZKIND" if "ZKIND" in zcols else ", NULL AS ZKIND"
                 zuti_sel = ", ZUNIFORMTYPEIDENTIFIER" if "ZUNIFORMTYPEIDENTIFIER" in zcols else ", NULL AS ZUNIFORMTYPEIDENTIFIER"
+                excl_sql, excl_params = self._photos_trash_album_exclusion_sql(pconn)
                 row = pconn.execute(
                     f"""
                     SELECT ZUUID, ZFILENAME, ZDIRECTORY{zkind_sel}{zuti_sel}
                     FROM ZASSET
                     WHERE ZUUID = ? AND ZFILENAME IS NOT NULL
+                      AND (ZTRASHEDSTATE IS NULL OR ZTRASHEDSTATE = 0)
+                      {excl_sql}
                     LIMIT 1
                     """,
-                    (clean_guid,),
+                    (clean_guid, *excl_params),
                 ).fetchone()
                 if not row:
                     return None
@@ -8268,6 +8358,7 @@ end run
                     zdur_select = ", COALESCE(ZDURATION, 0.0) AS _zdur" if "ZDURATION" in zcols else ", 0.0 AS _zdur"
                     asset_count_row = pconn.execute("SELECT count(*) FROM ZASSET;").fetchone()
                     if asset_count_row and asset_count_row[0] > 0:
+                        excl_sql, excl_params = self._photos_trash_album_exclusion_sql(pconn)
                         needed_lib = window_limit - len(lib_photos)
                         lib_batch_fetch = max(min(needed_lib * 2, 600), 200) if (photos_only and not use_cursor) else max(needed_lib, 60)
                         seen_lib_paths: set[str] = set()
@@ -8275,7 +8366,7 @@ end run
                         while len(lib_photos) < window_limit:
                             lib_cur = _cursor_state.get("lib_cursor") if use_cursor else local_lib_cur
                             lib_cursor_sql = ""
-                            lib_params: List[Any] = []
+                            lib_params: List[Any] = list(excl_params)
                             if lib_cur is not None:
                                 last_zdate, last_rowid = lib_cur
                                 lib_cursor_sql = "AND (COALESCE(ZDATECREATED, 0) < ? OR (COALESCE(ZDATECREATED, 0) = ? AND ROWID < ?))"
@@ -8292,6 +8383,7 @@ end run
                                     ZUNIFORMTYPEIDENTIFIER IS NULL
                                     OR LOWER(ZUNIFORMTYPEIDENTIFIER) NOT LIKE '%audio%'
                                   )
+                                  {excl_sql}
                                   {lib_cursor_sql}
                                 ORDER BY COALESCE(ZDATECREATED, 0) DESC, ROWID DESC LIMIT ?
                                 """,
@@ -8513,8 +8605,9 @@ end run
             try:
                 pconn = sqlite3.connect(f"file:{urllib.parse.quote(os.path.abspath(photos_db))}?mode=ro", uri=True)
                 try:
+                    excl_sql, excl_params = self._photos_trash_album_exclusion_sql(pconn)
                     row = pconn.execute(
-                        """
+                        f"""
                         SELECT count(*) FROM ZASSET
                         WHERE ZFILENAME IS NOT NULL
                           AND (ZTRASHEDSTATE IS NULL OR ZTRASHEDSTATE = 0)
@@ -8522,7 +8615,9 @@ end run
                             ZUNIFORMTYPEIDENTIFIER IS NULL
                             OR LOWER(ZUNIFORMTYPEIDENTIFIER) NOT LIKE '%audio%'
                           )
-                        """
+                          {excl_sql}
+                        """,
+                        excl_params,
                     ).fetchone()
                     lib_total = int(row[0]) if (row and row[0]) else 0
                     if deleted_photo_ids and lib_total > 0:
@@ -8540,9 +8635,10 @@ end run
                                     ZUNIFORMTYPEIDENTIFIER IS NULL
                                     OR LOWER(ZUNIFORMTYPEIDENTIFIER) NOT LIKE '%audio%'
                                   )
+                                  {excl_sql}
                                   AND ZUUID IN ({ph})
                                 """,
-                                tuple(chunk),
+                                (*excl_params, *chunk),
                             ).fetchone()
                             if drow and drow[0]:
                                 deleted_in_lib += int(drow[0])
@@ -9982,7 +10078,13 @@ end run
             try:
                 parsed = json.loads(raw)
                 if isinstance(parsed, dict):
-                    parsed = parsed.get("deletedGuids") or parsed.get("guids") or []
+                    parsed = (
+                        parsed.get("deletedGuids")
+                        or parsed.get("trashed")
+                        or parsed.get("deleted")
+                        or parsed.get("guids")
+                        or []
+                    )
                 if isinstance(parsed, list):
                     candidates = [str(item or "").strip() for item in parsed]
             except ValueError:
@@ -10067,6 +10169,14 @@ end run
                 "or set BLUEPILL_PHOTO_HELPER_APP) to enable iCloud Photos deletion."
             )
 
+        mode = self._normalize_photo_delete_mode(self.photo_delete_mode)
+        album_name = (self.photo_trash_album_name or "BluePill Trash").strip() or "BluePill Trash"
+        helper_args = (
+            ["--trash-album", album_name, *found_guids]
+            if mode == "trash_album"
+            else ["--delete", *found_guids]
+        )
+
         confirmed_guids: List[str] = []
         with tempfile.TemporaryDirectory(prefix="bp_photo_del_") as tmp_dir:
             out_json_path = os.path.join(tmp_dir, "result.json")
@@ -10079,8 +10189,7 @@ end run
                 "--args",
                 "--output",
                 out_json_path,
-                "--delete",
-                *found_guids,
+                *helper_args,
             ]
             try:
                 res = subprocess.run(
@@ -10174,16 +10283,17 @@ end run
         if not confirmed_guids:
             raise RuntimeError("BluePillPhotoHelper.app did not confirm deletion of any requested item(s)")
 
-        with self._icloud_store_lock:
-            deleted_path = self._get_deleted_photos_json_path()
-            del_map = self._read_deleted_map_strict(deleted_path)
-            del_revs = self._read_deleted_revs_strict(deleted_path)
-            now_ms = int(time.time() * 1000)
-            max_rev = max(list(del_revs.values()) + [0])
-            for g in confirmed_guids:
-                del_map[g] = max(del_map.get(g) or 0, now_ms)
-                del_revs[g] = max(del_revs.get(g) or 0, max_rev + 1)
-            self._write_deleted_map(deleted_path, del_map, del_revs)
+        if mode == "delete":
+            with self._icloud_store_lock:
+                deleted_path = self._get_deleted_photos_json_path()
+                del_map = self._read_deleted_map_strict(deleted_path)
+                del_revs = self._read_deleted_revs_strict(deleted_path)
+                now_ms = int(time.time() * 1000)
+                max_rev = max(list(del_revs.values()) + [0])
+                for g in confirmed_guids:
+                    del_map[g] = max(del_map.get(g) or 0, now_ms)
+                    del_revs[g] = max(del_revs.get(g) or 0, max_rev + 1)
+                self._write_deleted_map(deleted_path, del_map, del_revs)
 
         cache_root = os.path.realpath(self.icloud_photos_cache_dir)
         paths_to_unlink: set[str] = set()
@@ -10222,11 +10332,19 @@ end run
                 pass
 
         new_total = self.count_icloud_photos(source="photos_library")
-        self.broadcast_socketio(
-            "icloud-photos-updated",
-            {"total": new_total, "deletedGuids": confirmed_guids},
-        )
+        bcast_payload: Dict[str, Any] = {
+            "total": new_total,
+            "deleted": confirmed_guids,
+            "deletedGuids": confirmed_guids,
+            "mode": mode,
+        }
+        if mode == "trash_album":
+            bcast_payload["album"] = album_name
+        self.broadcast_socketio("icloud-photos-updated", bcast_payload)
         return {
+            "mode": mode,
+            "album": album_name if mode == "trash_album" else None,
+            "deleted": confirmed_guids,
             "deletedGuids": confirmed_guids,
             "deletedCount": len(confirmed_guids),
             "total": new_total,
@@ -20153,10 +20271,13 @@ const collectText = (el) => [el.textContent || '', ...(el.children || []).map(co
                     pf.write(b"\xff\xd8\xff\xe0" + b"0" * 64)
             pc = sqlite3.connect(os.path.join(photos_db_dir, "Photos.sqlite"))
             pc.executescript(
-                "CREATE TABLE ZASSET (ZUUID TEXT, ZFILENAME TEXT, ZUNIFORMTYPEIDENTIFIER TEXT, ZDIRECTORY TEXT, ZTRASHEDSTATE INTEGER, ZDATECREATED REAL, ZADDEDDATE REAL, ZKIND INTEGER, ZDURATION REAL, ZWIDTH INTEGER, ZHEIGHT INTEGER);"
-                "INSERT INTO ZASSET VALUES ('PH-DEL-1', 'IMG_1.HEIC', 'public.heic', '0', 0, 5000.0, 5000.0, 0, 0.0, 100, 100);"
-                "INSERT INTO ZASSET VALUES ('PH-DEL-2', 'IMG_2.JPG', 'public.jpeg', '0', 0, 4000.0, 4000.0, 0, 0.0, 100, 100);"
-                "INSERT INTO ZASSET VALUES ('PH-DEL-3', 'IMG_3.JPG', 'public.jpeg', '0', 0, 3000.0, 3000.0, 0, 0.0, 100, 100);"
+                "CREATE TABLE ZASSET (Z_PK INTEGER PRIMARY KEY, ZUUID TEXT, ZFILENAME TEXT, ZUNIFORMTYPEIDENTIFIER TEXT, ZDIRECTORY TEXT, ZTRASHEDSTATE INTEGER, ZDATECREATED REAL, ZADDEDDATE REAL, ZKIND INTEGER, ZDURATION REAL, ZWIDTH INTEGER, ZHEIGHT INTEGER);"
+                "CREATE TABLE ZGENERICALBUM (Z_PK INTEGER PRIMARY KEY, ZTITLE TEXT, ZTRASHEDSTATE INTEGER);"
+                "CREATE TABLE Z_30ASSETS (Z_30ALBUMS INTEGER, Z_3ASSETS INTEGER, PRIMARY KEY (Z_30ALBUMS, Z_3ASSETS));"
+                "CREATE TABLE Z_29KEYASSETS (Z_29ALBUMSBEINGKEYASSETS INTEGER, Z_3KEYASSETS INTEGER, PRIMARY KEY (Z_29ALBUMSBEINGKEYASSETS, Z_3KEYASSETS));"
+                "INSERT INTO ZASSET VALUES (1, 'PH-DEL-1', 'IMG_1.HEIC', 'public.heic', '0', 0, 5000.0, 5000.0, 0, 0.0, 100, 100);"
+                "INSERT INTO ZASSET VALUES (2, 'PH-DEL-2', 'IMG_2.JPG', 'public.jpeg', '0', 0, 4000.0, 4000.0, 0, 0.0, 100, 100);"
+                "INSERT INTO ZASSET VALUES (3, 'PH-DEL-3', 'IMG_3.JPG', 'public.jpeg', '0', 0, 3000.0, 3000.0, 0, 0.0, 100, 100);"
             )
             pc.commit()
             pc.close()
@@ -20207,8 +20328,15 @@ const collectText = (el) => [el.textContent || '', ...(el.children || []).map(co
                     photo_open_cmds.append((list(cmd), float(_kw.get("timeout") or 0.0)))
                     out_idx = cmd.index("--output") + 1
                     out_json = cmd[out_idx]
-                    del_idx = cmd.index("--delete") + 1
-                    req_guids = list(cmd[del_idx:])
+                    is_trash_album = "--trash-album" in cmd
+                    if is_trash_album:
+                        ta_idx = cmd.index("--trash-album")
+                        req_album = cmd[ta_idx + 1]
+                        req_guids = list(cmd[ta_idx + 2 :])
+                    else:
+                        req_album = ""
+                        del_idx = cmd.index("--delete") + 1
+                        req_guids = list(cmd[del_idx:])
                     mode = osa_mode["mode"]
                     if mode == "deny":
                         payload = {
@@ -20223,18 +20351,65 @@ const collectText = (el) => [el.textContent || '', ...(el.children || []).map(co
                     if mode == "fail":
                         payload = {
                             "ok": False,
-                            "code": "delete_failed",
+                            "code": "trash_album_failed" if is_trash_album else "delete_failed",
                             "error": "PhotoKit performChangesAndWait failed",
                         }
                         with open(out_json, "w", encoding="utf-8") as of:
                             json.dump(payload, of)
                         return subprocess.CompletedProcess(cmd, 1, "", "")
                     if mode == "empty_photos":
-                        payload = {"ok": True, "deletedGuids": [], "notFoundGuids": req_guids}
+                        payload = (
+                            {
+                                "ok": True,
+                                "mode": "trash_album",
+                                "album": req_album,
+                                "trashed": [],
+                                "deleted": [],
+                                "notFound": req_guids,
+                            }
+                            if is_trash_album
+                            else {"ok": True, "deletedGuids": [], "notFoundGuids": req_guids}
+                        )
                         with open(out_json, "w", encoding="utf-8") as of:
                             json.dump(payload, of)
                         return subprocess.CompletedProcess(cmd, 0, "", "")
-                    payload = {"ok": True, "deletedGuids": req_guids, "notFoundGuids": []}
+                    if is_trash_album:
+                        pc_upd = sqlite3.connect(os.path.join(photos_db_dir, "Photos.sqlite"))
+                        try:
+                            arow = pc_upd.execute(
+                                "SELECT Z_PK FROM ZGENERICALBUM WHERE ZTITLE = ? AND (ZTRASHEDSTATE IS NULL OR ZTRASHEDSTATE = 0)",
+                                (req_album,),
+                            ).fetchone()
+                            if arow:
+                                alb_pk = int(arow[0])
+                            else:
+                                pc_upd.execute(
+                                    "INSERT INTO ZGENERICALBUM (ZTITLE, ZTRASHEDSTATE) VALUES (?, 0)",
+                                    (req_album,),
+                                )
+                                alb_pk = int(pc_upd.execute("SELECT last_insert_rowid()").fetchone()[0])
+                            for tg in req_guids:
+                                zrow = pc_upd.execute(
+                                    "SELECT Z_PK FROM ZASSET WHERE ZUUID = ?", (tg,)
+                                ).fetchone()
+                                if zrow:
+                                    pc_upd.execute(
+                                        "INSERT OR IGNORE INTO Z_30ASSETS (Z_30ALBUMS, Z_3ASSETS) VALUES (?, ?)",
+                                        (alb_pk, int(zrow[0])),
+                                    )
+                            pc_upd.commit()
+                        finally:
+                            pc_upd.close()
+                        payload = {
+                            "ok": True,
+                            "mode": "trash_album",
+                            "album": req_album,
+                            "trashed": req_guids,
+                            "deleted": req_guids,
+                            "notFound": [],
+                        }
+                    else:
+                        payload = {"ok": True, "deletedGuids": req_guids, "notFoundGuids": []}
                     with open(out_json, "w", encoding="utf-8") as of:
                         json.dump(payload, of)
                     return subprocess.CompletedProcess(cmd, 0, "", "")
@@ -20396,13 +20571,85 @@ const collectText = (el) => [el.textContent || '', ...(el.children || []).map(co
                 assert any("[ERROR]" in ln and "PhotoKit performChangesAndWait failed" in ln for ln in list(LOG_RING))
                 assert v19_eng.count_icloud_photos(source="photos_library") == 3
 
-                # 3d. Photo batch delete success + cache purge + tombstone + SocketIO broadcast
+                # 3d-trash-album. Default zero-popup "BluePill Trash" album mode + dynamic Photos.sqlite exclusion + restore
+                assert v19_eng.photo_delete_mode == "trash_album"
+                assert v19_eng.photo_trash_album_name == "BluePill Trash"
+                # Verify config/env overrides for BLUEPILL_PHOTO_DELETE_MODE and BLUEPILL_PHOTO_TRASH_ALBUM
+                orig_pdm_env = os.environ.get("BLUEPILL_PHOTO_DELETE_MODE")
+                orig_pta_env = os.environ.get("BLUEPILL_PHOTO_TRASH_ALBUM")
+                try:
+                    os.environ["BLUEPILL_PHOTO_DELETE_MODE"] = "delete"
+                    os.environ["BLUEPILL_PHOTO_TRASH_ALBUM"] = "Custom Trash"
+                    cfg_test_eng = BluePillEngine(
+                        db_path="/nonexistent/v19_cfg_chat.db", password="v19-pw", enable_background_daemons=False
+                    )
+                    assert cfg_test_eng.photo_delete_mode == "delete"
+                    assert cfg_test_eng.photo_trash_album_name == "Custom Trash"
+                finally:
+                    if orig_pdm_env is None:
+                        os.environ.pop("BLUEPILL_PHOTO_DELETE_MODE", None)
+                    else:
+                        os.environ["BLUEPILL_PHOTO_DELETE_MODE"] = orig_pdm_env
+                    if orig_pta_env is None:
+                        os.environ.pop("BLUEPILL_PHOTO_TRASH_ALBUM", None)
+                    else:
+                        os.environ["BLUEPILL_PHOTO_TRASH_ALBUM"] = orig_pta_env
+
                 osa_mode["mode"] = "ok"
                 photo_open_cmds.clear()
                 bcast_v19: List[Tuple[str, Any]] = []
                 orig_bcast_v19 = v19_eng.broadcast_socketio
                 v19_eng.broadcast_socketio = lambda ev, pl: bcast_v19.append((ev, pl))  # type: ignore[method-assign]
                 try:
+                    with urllib.request.urlopen(
+                        urllib.request.Request(
+                            f"http://127.0.0.1:{v19_port}/api/v1/icloud/photos/delete?password=v19-pw",
+                            data=json.dumps({"guids": ["PH-DEL-1"]}).encode("utf-8"),
+                            headers={"Content-Type": "application/json"},
+                            method="POST",
+                        ),
+                        timeout=5.0,
+                    ) as pt_resp:
+                        pt_json = json.loads(pt_resp.read().decode("utf-8"))
+                    assert pt_json["status"] == 200
+                    assert pt_json["data"]["mode"] == "trash_album"
+                    assert pt_json["data"]["album"] == "BluePill Trash"
+                    assert pt_json["data"]["deleted"] == ["PH-DEL-1"]
+                    assert pt_json["data"]["deletedGuids"] == ["PH-DEL-1"]
+                    assert pt_json["data"]["total"] == 2
+                    assert len(photo_open_cmds) == 1
+                    ta_cmd, ta_to = photo_open_cmds[0]
+                    assert ta_cmd[:6] == ["/usr/bin/open", "-W", "-n", "-a", fake_helper_app, "--args"], ta_cmd
+                    assert ta_cmd[6] == "--output" and ta_cmd[8:] == ["--trash-album", "BluePill Trash", "PH-DEL-1"], ta_cmd
+                    assert ta_to == 60.0
+                    # Excluded from listing, count, and asset resolution without tombstoning in deleted_photos.json
+                    assert v19_eng.count_icloud_photos(source="photos_library") == 2
+                    assert [x["guid"] for x in v19_eng.query_icloud_photos(limit=10, source="photos_library")] == ["PH-DEL-2", "PH-DEL-3"]
+                    assert v19_eng.resolve_attachment_file("PH-DEL-1", allow_photos_library=True) is None
+                    assert "PH-DEL-1" not in v19_eng._read_deleted_photo_ids()
+                    # Restore PH-DEL-1 from "BluePill Trash" album in Photos.sqlite -> immediately reappears
+                    pc_rest = sqlite3.connect(os.path.join(photos_db_dir, "Photos.sqlite"))
+                    try:
+                        pc_rest.execute("DELETE FROM Z_30ASSETS WHERE Z_3ASSETS = 1")
+                        pc_rest.commit()
+                    finally:
+                        pc_rest.close()
+                    assert v19_eng.count_icloud_photos(source="photos_library") == 3
+                    assert [x["guid"] for x in v19_eng.query_icloud_photos(limit=10, source="photos_library")] == ["PH-DEL-1", "PH-DEL-2", "PH-DEL-3"]
+                    assert v19_eng.resolve_attachment_file("PH-DEL-1", allow_photos_library=True) is not None
+
+                    # Re-seed PH-DEL-1 caches for direct --delete mode test
+                    with open(cached_conv_p1, "wb") as cf:
+                        cf.write(b"converted-jpeg-bytes")
+                    with open(cached_poster_p1, "wb") as pf2:
+                        pf2.write(b"poster-jpeg-bytes")
+                    v19_eng._cache_photos_entry(v19_eng._photos_library_assets, "PH-DEL-1", (p1_file, "image/heic"))
+                    v19_eng._cache_photos_entry(v19_eng._photos_poster_cache, "PH-DEL-1", (cached_poster_p1, "image/jpeg"))
+
+                    # 3d. Direct --delete mode batch delete success + cache purge + tombstone + SocketIO broadcast
+                    v19_eng.photo_delete_mode = "delete"
+                    photo_open_cmds.clear()
+                    bcast_v19.clear()
                     with urllib.request.urlopen(
                         urllib.request.Request(
                             f"http://127.0.0.1:{v19_port}/api/v1/icloud/photos/delete?password=v19-pw",
@@ -20414,6 +20661,8 @@ const collectText = (el) => [el.textContent || '', ...(el.children || []).map(co
                     ) as pd_resp:
                         pd_json = json.loads(pd_resp.read().decode("utf-8"))
                     assert pd_json["status"] == 200
+                    assert pd_json["data"]["mode"] == "delete"
+                    assert pd_json["data"]["deleted"] == ["PH-DEL-1", "PH-DEL-2"]
                     assert pd_json["data"]["deletedGuids"] == ["PH-DEL-1", "PH-DEL-2"]
                     assert pd_json["data"]["total"] == 1
                     assert len(photo_open_cmds) == 1, f"Batch delete must invoke open once: {photo_open_cmds}"
@@ -20466,6 +20715,7 @@ const collectText = (el) => [el.textContent || '', ...(el.children || []).map(co
                     v19_eng._cache_photos_entry(v19_eng._photos_library_assets, "PH-DEL-3", (p3_file, "image/jpeg"))
                     assert v19_eng.resolve_attachment_file("PH-DEL-3", allow_photos_library=True) is None
                 finally:
+                    v19_eng.photo_delete_mode = "trash_album"
                     v19_eng.broadcast_socketio = orig_bcast_v19
             finally:
                 os.path.expanduser = orig_expanduser  # type: ignore[assignment]

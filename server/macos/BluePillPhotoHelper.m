@@ -73,11 +73,93 @@ static NSString *bp_local_identifier_for_guid(NSString *rawGuid) {
     return [NSString stringWithFormat:@"%@/L0/001", trimmed];
 }
 
+static PHAssetCollection *bp_find_user_album(NSString *albumName) {
+    PHFetchResult<PHAssetCollection *> *collections =
+        [PHAssetCollection fetchAssetCollectionsWithType:PHAssetCollectionTypeAlbum
+                                                 subtype:PHAssetCollectionSubtypeAlbumRegular
+                                                 options:nil];
+    PHAssetCollection *caseInsensitiveMatch = nil;
+    for (PHAssetCollection *collection in collections) {
+        NSString *title = collection.localizedTitle;
+        if (title.length == 0) {
+            continue;
+        }
+        if ([title isEqualToString:albumName]) {
+            return collection;
+        }
+        if (!caseInsensitiveMatch && [title caseInsensitiveCompare:albumName] == NSOrderedSame) {
+            caseInsensitiveMatch = collection;
+        }
+    }
+    return caseInsensitiveMatch;
+}
+
+static BOOL bp_resolve_assets(NSArray<NSString *> *rawGuids,
+                              NSArray<PHAsset *> * __autoreleasing *outFoundAssets,
+                              NSArray<NSString *> * __autoreleasing *outMatchedGuids,
+                              NSArray<NSString *> * __autoreleasing *outNotFoundGuids) {
+    NSMutableArray<NSString *> *orderedLocalIds = [NSMutableArray array];
+    NSMutableSet<NSString *> *seenLocalIds = [NSMutableSet set];
+    NSMutableDictionary<NSString *, NSString *> *inputByLocalId = [NSMutableDictionary dictionary];
+
+    for (NSString *raw in rawGuids) {
+        NSString *trimmed = [raw stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (trimmed.length == 0) {
+            continue;
+        }
+        NSString *localId = bp_local_identifier_for_guid(trimmed);
+        if (localId.length == 0 || [seenLocalIds containsObject:localId]) {
+            continue;
+        }
+        [seenLocalIds addObject:localId];
+        [orderedLocalIds addObject:localId];
+        inputByLocalId[localId] = trimmed;
+    }
+
+    if (orderedLocalIds.count == 0) {
+        return NO;
+    }
+
+    PHFetchResult<PHAsset *> *fetchResult = [PHAsset fetchAssetsWithLocalIdentifiers:orderedLocalIds options:nil];
+    NSMutableArray<PHAsset *> *foundAssets = [NSMutableArray arrayWithCapacity:fetchResult.count];
+    NSMutableSet<NSString *> *foundLocalIds = [NSMutableSet setWithCapacity:fetchResult.count];
+    for (PHAsset *asset in fetchResult) {
+        if (asset.localIdentifier.length > 0) {
+            [foundAssets addObject:asset];
+            [foundLocalIds addObject:asset.localIdentifier];
+        }
+    }
+
+    NSMutableArray<NSString *> *matchedGuids = [NSMutableArray array];
+    NSMutableArray<NSString *> *notFoundGuids = [NSMutableArray array];
+    for (NSString *localId in orderedLocalIds) {
+        NSString *origGuid = inputByLocalId[localId] ?: localId;
+        if ([foundLocalIds containsObject:localId]) {
+            [matchedGuids addObject:origGuid];
+        } else {
+            [notFoundGuids addObject:origGuid];
+        }
+    }
+
+    if (outFoundAssets) {
+        *outFoundAssets = foundAssets;
+    }
+    if (outMatchedGuids) {
+        *outMatchedGuids = matchedGuids;
+    }
+    if (outNotFoundGuids) {
+        *outNotFoundGuids = notFoundGuids;
+    }
+    return YES;
+}
+
 int main(int argc, const char * argv[]) {
     @autoreleasepool {
         BOOL modeStatus = NO;
         BOOL modeAuthorize = NO;
         BOOL modeDelete = NO;
+        BOOL modeTrashAlbum = NO;
+        NSString *trashAlbumName = nil;
         NSString *outputPath = nil;
         NSMutableArray<NSString *> *rawGuids = [NSMutableArray array];
 
@@ -92,6 +174,20 @@ int main(int argc, const char * argv[]) {
                 modeAuthorize = YES;
             } else if ([arg isEqualToString:@"--delete"]) {
                 modeDelete = YES;
+            } else if ([arg isEqualToString:@"--trash-album"]) {
+                if (i + 1 >= argc) {
+                    bp_emit_json(@{
+                        @"ok": @NO,
+                        @"code": @"invalid_args",
+                        @"error": @"--trash-album requires an album name"
+                    }, outputPath);
+                    return 1;
+                }
+                modeTrashAlbum = YES;
+                trashAlbumName = [NSString stringWithUTF8String:argv[++i]];
+            } else if ([arg hasPrefix:@"--trash-album="]) {
+                modeTrashAlbum = YES;
+                trashAlbumName = [arg substringFromIndex:[@"--trash-album=" length]];
             } else if ([arg isEqualToString:@"--output"]) {
                 if (i + 1 >= argc) {
                     bp_emit_json(@{
@@ -114,7 +210,7 @@ int main(int argc, const char * argv[]) {
                     @"error": [NSString stringWithFormat:@"Unknown option: %@", arg]
                 }, outputPath);
                 return 1;
-            } else if (modeDelete) {
+            } else if (modeDelete || modeTrashAlbum) {
                 [rawGuids addObject:arg];
             } else {
                 bp_emit_json(@{
@@ -126,11 +222,20 @@ int main(int argc, const char * argv[]) {
             }
         }
 
-        if (!modeStatus && !modeAuthorize && !modeDelete) {
+        int modeCount = (modeStatus ? 1 : 0) + (modeAuthorize ? 1 : 0) + (modeDelete ? 1 : 0) + (modeTrashAlbum ? 1 : 0);
+        if (modeCount == 0) {
             bp_emit_json(@{
                 @"ok": @NO,
                 @"code": @"usage",
-                @"error": @"Usage: BluePillPhotoHelper [--status | --authorize | --delete <ZUUID...>] [--output <json_path>]"
+                @"error": @"Usage: BluePillPhotoHelper [--status | --authorize | --delete <ZUUID...> | --trash-album <AlbumName> <ZUUID...>] [--output <json_path>]"
+            }, outputPath);
+            return 1;
+        }
+        if (modeCount > 1) {
+            bp_emit_json(@{
+                @"ok": @NO,
+                @"code": @"invalid_args",
+                @"error": @"Specify only one of --status, --authorize, --delete, or --trash-album"
             }, outputPath);
             return 1;
         }
@@ -170,12 +275,23 @@ int main(int argc, const char * argv[]) {
             return bp_is_authorized_status(resultingStatus) ? 0 : 2;
         }
 
-        // --delete mode
+        // --delete or --trash-album mode
+        NSString *trimmedAlbum = [trashAlbumName stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] ?: @"";
+        if (modeTrashAlbum && trimmedAlbum.length == 0) {
+            bp_emit_json(@{
+                @"ok": @NO,
+                @"code": @"invalid_args",
+                @"error": @"--trash-album requires a non-empty album name"
+            }, outputPath);
+            return 1;
+        }
         if (rawGuids.count == 0) {
             bp_emit_json(@{
                 @"ok": @NO,
                 @"code": @"invalid_args",
-                @"error": @"--delete requires at least one photo GUID/ZUUID"
+                @"error": modeTrashAlbum
+                    ? @"--trash-album requires at least one photo GUID/ZUUID"
+                    : @"--delete requires at least one photo GUID/ZUUID"
             }, outputPath);
             return 1;
         }
@@ -192,25 +308,10 @@ int main(int argc, const char * argv[]) {
             return 2;
         }
 
-        NSMutableArray<NSString *> *orderedLocalIds = [NSMutableArray array];
-        NSMutableSet<NSString *> *seenLocalIds = [NSMutableSet set];
-        NSMutableDictionary<NSString *, NSString *> *inputByLocalId = [NSMutableDictionary dictionary];
-
-        for (NSString *raw in rawGuids) {
-            NSString *trimmed = [raw stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-            if (trimmed.length == 0) {
-                continue;
-            }
-            NSString *localId = bp_local_identifier_for_guid(trimmed);
-            if (localId.length == 0 || [seenLocalIds containsObject:localId]) {
-                continue;
-            }
-            [seenLocalIds addObject:localId];
-            [orderedLocalIds addObject:localId];
-            inputByLocalId[localId] = trimmed;
-        }
-
-        if (orderedLocalIds.count == 0) {
+        NSArray<PHAsset *> *foundAssets = nil;
+        NSArray<NSString *> *matchedGuids = nil;
+        NSArray<NSString *> *notFoundGuids = nil;
+        if (!bp_resolve_assets(rawGuids, &foundAssets, &matchedGuids, &notFoundGuids)) {
             bp_emit_json(@{
                 @"ok": @NO,
                 @"code": @"invalid_args",
@@ -219,61 +320,84 @@ int main(int argc, const char * argv[]) {
             return 1;
         }
 
-        PHFetchResult<PHAsset *> *fetchResult = [PHAsset fetchAssetsWithLocalIdentifiers:orderedLocalIds options:nil];
-        NSMutableArray<PHAsset *> *foundAssets = [NSMutableArray arrayWithCapacity:fetchResult.count];
-        NSMutableSet<NSString *> *foundLocalIds = [NSMutableSet setWithCapacity:fetchResult.count];
-        for (PHAsset *asset in fetchResult) {
-            if (asset.localIdentifier.length > 0) {
-                [foundAssets addObject:asset];
-                [foundLocalIds addObject:asset.localIdentifier];
-            }
-        }
-
-        NSMutableArray<NSString *> *deletedGuids = [NSMutableArray array];
-        NSMutableArray<NSString *> *notFoundGuids = [NSMutableArray array];
-        for (NSString *localId in orderedLocalIds) {
-            NSString *origGuid = inputByLocalId[localId] ?: localId;
-            if ([foundLocalIds containsObject:localId]) {
-                [deletedGuids addObject:origGuid];
-            } else {
-                [notFoundGuids addObject:origGuid];
-            }
-        }
-
         if (foundAssets.count == 0) {
-            BOOL emitted = bp_emit_json(@{
-                @"ok": @YES,
-                @"deletedGuids": @[],
-                @"notFoundGuids": notFoundGuids
-            }, outputPath);
+            NSDictionary *emptyPayload = modeTrashAlbum
+                ? @{
+                    @"ok": @YES,
+                    @"mode": @"trash_album",
+                    @"album": trimmedAlbum,
+                    @"trashed": @[],
+                    @"deleted": @[],
+                    @"deletedGuids": @[],
+                    @"notFound": notFoundGuids,
+                    @"notFoundGuids": notFoundGuids
+                }
+                : @{
+                    @"ok": @YES,
+                    @"deletedGuids": @[],
+                    @"notFoundGuids": notFoundGuids
+                };
+            BOOL emitted = bp_emit_json(emptyPayload, outputPath);
             return emitted ? 0 : 1;
         }
 
-        NSError *delErr = nil;
-        BOOL ok = [[PHPhotoLibrary sharedPhotoLibrary] performChangesAndWait:^{
-            [PHAssetChangeRequest deleteAssets:foundAssets];
-        } error:&delErr];
+        NSError *changeErr = nil;
+        BOOL ok = NO;
+        if (modeTrashAlbum) {
+            PHAssetCollection *existingAlbum = bp_find_user_album(trimmedAlbum);
+            ok = [[PHPhotoLibrary sharedPhotoLibrary] performChangesAndWait:^{
+                if (existingAlbum) {
+                    PHAssetCollectionChangeRequest *albumReq =
+                        [PHAssetCollectionChangeRequest changeRequestForAssetCollection:existingAlbum];
+                    [albumReq addAssets:foundAssets];
+                } else {
+                    PHAssetCollectionChangeRequest *createReq =
+                        [PHAssetCollectionChangeRequest creationRequestForAssetCollectionWithTitle:trimmedAlbum];
+                    [createReq addAssets:foundAssets];
+                }
+            } error:&changeErr];
+        } else {
+            ok = [[PHPhotoLibrary sharedPhotoLibrary] performChangesAndWait:^{
+                [PHAssetChangeRequest deleteAssets:foundAssets];
+            } error:&changeErr];
+        }
 
         if (!ok) {
-            NSString *errDesc = delErr.localizedDescription ?: @"PhotoKit performChangesAndWait failed or was cancelled";
+            NSString *errDesc = changeErr.localizedDescription ?: @"PhotoKit performChangesAndWait failed or was cancelled";
             NSMutableDictionary *errPayload = [NSMutableDictionary dictionaryWithDictionary:@{
                 @"ok": @NO,
-                @"code": @"delete_failed",
+                @"code": modeTrashAlbum ? @"trash_album_failed" : @"delete_failed",
                 @"error": errDesc
             }];
-            if (delErr) {
-                errPayload[@"errorDomain"] = delErr.domain ?: @"";
-                errPayload[@"errorCode"] = @(delErr.code);
+            if (modeTrashAlbum) {
+                errPayload[@"mode"] = @"trash_album";
+                errPayload[@"album"] = trimmedAlbum;
+            }
+            if (changeErr) {
+                errPayload[@"errorDomain"] = changeErr.domain ?: @"";
+                errPayload[@"errorCode"] = @(changeErr.code);
             }
             bp_emit_json(errPayload, outputPath);
             return 1;
         }
 
-        BOOL emitted = bp_emit_json(@{
-            @"ok": @YES,
-            @"deletedGuids": deletedGuids,
-            @"notFoundGuids": notFoundGuids
-        }, outputPath);
+        NSDictionary *okPayload = modeTrashAlbum
+            ? @{
+                @"ok": @YES,
+                @"mode": @"trash_album",
+                @"album": trimmedAlbum,
+                @"trashed": matchedGuids,
+                @"deleted": matchedGuids,
+                @"deletedGuids": matchedGuids,
+                @"notFound": notFoundGuids,
+                @"notFoundGuids": notFoundGuids
+            }
+            : @{
+                @"ok": @YES,
+                @"deletedGuids": matchedGuids,
+                @"notFoundGuids": notFoundGuids
+            };
+        BOOL emitted = bp_emit_json(okPayload, outputPath);
         return emitted ? 0 : 1;
     }
 }
