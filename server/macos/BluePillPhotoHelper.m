@@ -572,15 +572,12 @@ int main(int argc, const char * argv[]) {
             if (preflightBundleId.length > 0) {
                 __block BOOL aeOk = NO;
                 __block OSStatus aeStatus = noErr;
-                __block OSErr createErr = noErr;
                 BOOL preflightDone = bp_run_with_runloop(10.0, ^(dispatch_block_t signalDone) {
                     OSStatus localStatus = noErr;
-                    OSErr localCreateErr = noErr;
                     BOOL localOk = bp_determine_automation_permission(
-                        preflightBundleId, NO, &localStatus, &localCreateErr);
+                        preflightBundleId, NO, &localStatus, NULL);
                     aeOk = localOk;
                     aeStatus = localStatus;
-                    createErr = localCreateErr;
                     signalDone();
                 });
                 if (!preflightDone) {
