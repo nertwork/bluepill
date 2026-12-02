@@ -78,9 +78,10 @@ if ! timeout 10s sqlite3 "${HOME}/Library/Messages/chat.db" "SELECT count(*) FRO
 fi
 echo "[✓] Full Disk Access verified."
 
-# 2.2 Install via Homebrew
+# 2.2 Install via Homebrew & check macOS TCC/PhotoKit permissions
 timeout 120s brew tap nertwork/tap </dev/null
 timeout 120s brew install nertwork/tap/bluepill </dev/null
+timeout 10s bluepill-server setup-permissions --check-only --json </dev/null
 
 # 2.3 Generate ~/.config/bluepill/server.json
 mkdir -p "${HOME}/.config/bluepill"

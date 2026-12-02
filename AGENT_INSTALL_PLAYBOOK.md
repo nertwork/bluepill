@@ -80,8 +80,9 @@ timeout 10s sqlite3 "${HOME}/Library/Messages/chat.db" "SELECT count(*) FROM cha
 timeout 120s brew tap nertwork/tap </dev/null
 timeout 120s brew install nertwork/tap/bluepill </dev/null
 
-# Verify installed binary
+# Verify installed binary & macOS TCC/PhotoKit permissions (non-interactive)
 timeout 5s bluepill-server --version </dev/null
+timeout 10s bluepill-server setup-permissions --check-only --json </dev/null
 
 # Optional: pair with BluePill Cloud Relay (token from https://bluepill.app/signup)
 # timeout 30s bluepill-server relay-setup --token "${BLUEPILL_RELAY_TOKEN}" </dev/null

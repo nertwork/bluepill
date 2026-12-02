@@ -496,6 +496,7 @@ span.linenos.special { color: #000000; background-color: #ffffc0; padding-left: 
 
 
 
+
             </div>
         </aside>
 
@@ -549,7 +550,8 @@ span.linenos.special { color: #000000; background-color: #ffffc0; padding-left: 
 <h3 id="apple-account-cloud-relay-local-privacy">Apple Account, Cloud Relay &amp; Local Privacy</h3>
 <ul>
 <li><strong>Built-In BluePill Cloud Relay (<code>~/.config/bluepill/relay.json</code>):</strong> Sign in at <a href="https://bluepill.app/portal">https://bluepill.app/portal</a> and run <code>bluepill-server login</code> (or non-interactively <code>bluepill-server relay-setup --token &lt;TOKEN&gt;</code>, saved with <code>0600</code> permissions). <code>bluepill-server serve</code> (and <code>brew services start bluepill</code>) connects automatically to <code>wss://api.bluepill.app/tunnel/connect</code> with zero port forwarding. Pass <code>--no-relay</code> for local-only mode or check <code>bluepill-server relay-status</code>.</li>
-<li><strong>macOS Relay Endpoint:</strong> On your Mac signed into <code>Messages.app</code> with your Apple Account, run <code>bluepill-server preflight</code> and <code>brew services start bluepill</code>. Your relay listens locally on port <code>1235</code> (or custom <code>--port</code>) and stores its configuration in <code>~/.config/bluepill/server.json</code> (<code>0600</code>).</li>
+<li><strong>macOS Relay Endpoint:</strong> On your Mac signed into <code>Messages.app</code> with your Apple Account, run <code>bluepill-server setup-permissions</code>, <code>bluepill-server preflight</code>, and <code>brew services start bluepill</code>. <code>setup-permissions</code> verifies Full Disk Access (<code>chat.db</code>), installs/checks <code>BluePillPhotoHelper.app</code> Photos authorization (<code>/Library/Application Support/BluePill/BluePillPhotoHelper.app</code> or <code>~/Library/Application Support/BluePill/BluePillPhotoHelper.app</code>), and checks/prompts Automation permissions for <code>Notes.app</code> and <code>Calendar.app</code> (supports <code>--check-only</code> and <code>--json</code> for scripts). Your relay listens locally on port <code>1235</code> (or custom <code>--port</code>) and stores its configuration in <code>~/.config/bluepill/server.json</code> (<code>0600</code>).</li>
+<li><strong>iCloud Photos Delete Mode (<code>photoDeleteMode</code> / <code>BLUEPILL_PHOTO_DELETE_MODE</code>):</strong> Defaults to <code>"trash_album"</code>, which adds deleted photos to the <code>"BluePill Trash"</code> album (<code>photoTrashAlbumName</code> / <code>BLUEPILL_PHOTO_TRASH_ALBUM</code>) via <code>BluePillPhotoHelper.app</code> with <strong>zero macOS confirmation popups</strong> and excludes that album's assets from BluePill's Photos view (removing an item from <code>"BluePill Trash"</code> in Photos.app restores it immediately). Set <code>"photoDeleteMode": "delete"</code> (or <code>BLUEPILL_PHOTO_DELETE_MODE=delete</code>) for direct PhotoKit deletion, which displays the macOS Photos confirmation prompt.</li>
 <li><strong>Local Database Privacy:</strong> <code>bluepill-server</code> accesses <code>~/Library/Messages/chat.db</code> and <code>AddressBook</code> strictly in read-only SQLite WAL mode (<code>?mode=ro</code>). On Linux/Windows, your desktop client caches recent threads locally in <code>~/.cache/imsg/</code> and optionally stores your relay password in the Freedesktop Secret Service keyring (<code>libsecret</code> / <code>secret-tool</code>).</li>
 <li><strong>Transport Security:</strong> All HTTPS and WebSocket/Socket.IO connections enforce strict TLS peer verification (<code>QSslSocket::VerifyPeer</code>), and Direct SSH (<code>ssh://user@mac-host</code>) tunnels all traffic over standard OpenSSH with zero open ports. Need help? Contact <code>support@nertwork.com</code>.</li>
 </ul>
@@ -597,6 +599,16 @@ span.linenos.special { color: #000000; background-color: #ffffc0; padding-left: 
 <td style="text-align: left;"><code>BLUEPILL_DISABLE_TAILSCALE_DISCOVERY</code></td>
 <td style="text-align: left;">—</td>
 <td style="text-align: left;">Set to <code>1</code> to stop Settings from running <code>tailscale status</code> and probing tailnet peers</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>BLUEPILL_PHOTO_DELETE_MODE</code></td>
+<td style="text-align: left;">—</td>
+<td style="text-align: left;">Server iCloud Photos deletion mode: <code>trash_album</code> (default, 0 popups via <code>"BluePill Trash"</code> album) or <code>delete</code> (direct PhotoKit delete with macOS confirmation prompt)</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>BLUEPILL_PHOTO_TRASH_ALBUM</code></td>
+<td style="text-align: left;">—</td>
+<td style="text-align: left;">Album title used when <code>photoDeleteMode</code> is <code>trash_album</code> (default: <code>"BluePill Trash"</code>)</td>
 </tr>
 </tbody>
 </table>

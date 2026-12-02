@@ -510,6 +510,7 @@ span.linenos.special { color: #000000; background-color: #ffffc0; padding-left: 
 
 
 
+
             </div>
         </aside>
 
@@ -584,8 +585,9 @@ echo &quot;Package managers: brew=${HAS_BREW}, yay=${HAS_YAY}, apt=${HAS_APT}, d
 timeout 120s brew tap nertwork/tap &lt;/dev/null
 timeout 120s brew install nertwork/tap/bluepill &lt;/dev/null
 
-# Verify installed binary
+# Verify installed binary &amp; macOS TCC/PhotoKit permissions (non-interactive)
 timeout 5s bluepill-server --version &lt;/dev/null
+timeout 10s bluepill-server setup-permissions --check-only --json &lt;/dev/null
 
 # Optional: pair with BluePill Cloud Relay (token from https://bluepill.app/signup)
 # timeout 30s bluepill-server relay-setup --token &quot;${BLUEPILL_RELAY_TOKEN}&quot; &lt;/dev/null

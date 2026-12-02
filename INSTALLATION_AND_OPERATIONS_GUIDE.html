@@ -482,6 +482,7 @@ span.linenos.special { color: #000000; background-color: #ffffc0; padding-left: 
 <li><a href="#full-disk-access-permissions">Full Disk Access &amp; Permissions</a><ul>
 <li><a href="#granting-full-disk-access">Granting Full Disk Access:</a></li>
 <li><a href="#granting-automation-permissions">Granting Automation Permissions:</a></li>
+<li><a href="#granting-photos-full-access-bluepillphotohelperapp">Granting Photos Full Access (BluePillPhotoHelper.app):</a></li>
 <li><a href="#verification-command">Verification Command:</a></li>
 </ul>
 </li>
@@ -532,6 +533,7 @@ span.linenos.special { color: #000000; background-color: #ffffc0; padding-left: 
 </li>
 </ul>
 </div>
+
 
 
 
@@ -953,8 +955,9 @@ brew install nertwork/tap/bluepill
 bluepill-server --version
 # Output: bluepill-server 1.2.19
 
-# Link your Mac to BluePill Cloud (opens https://bluepill.app/portal) &amp; start service
+# Link your Mac to BluePill Cloud (opens https://bluepill.app/portal), verify permissions, &amp; start service
 bluepill-server login
+bluepill-server setup-permissions
 brew services start bluepill
 
 # Verify Cloud Relay status &amp; Cloud Managed Updates at any time
@@ -983,10 +986,16 @@ bluepill-server update --confirm
 <li>The <code>bluepill-server</code> executable (run <code>which bluepill-server</code>).</li>
 </ol>
 <h4 id="granting-automation-permissions">Granting Automation Permissions:</h4>
-<p>Under <strong>Privacy &amp; Security</strong> -&gt; <strong>Automation</strong>, ensure your terminal / service has permission to control <strong>Messages.app</strong>.</p>
+<p>Under <strong>Privacy &amp; Security</strong> -&gt; <strong>Automation</strong>, ensure Python / <code>bluepill-server</code> has permission to control <strong>Messages.app</strong>, <strong>Notes.app</strong>, and <strong>Calendar.app</strong>.</p>
+<h4 id="granting-photos-full-access-bluepillphotohelperapp">Granting Photos Full Access (<code>BluePillPhotoHelper.app</code>):</h4>
+<p>Homebrew installs the universal <strong><code>BluePillPhotoHelper.app</code></strong> PhotoKit helper into <code>/Library/Application Support/BluePill/BluePillPhotoHelper.app</code> (or <code>~/Library/Application Support/BluePill/BluePillPhotoHelper.app</code> when non-root) so <code>bluepill-server</code> can manage iCloud Photos deletions via Apple's official PhotoKit API.
+- <strong>Zero-Popup Trash Album Mode (Default):</strong> By default (<code>"photoDeleteMode": "trash_album"</code> / <code>BLUEPILL_PHOTO_DELETE_MODE=trash_album</code>), <code>bluepill-server</code> moves deleted photos into the <strong><code>BluePill Trash</code></strong> album (<code>"photoTrashAlbumName"</code> / <code>BLUEPILL_PHOTO_TRASH_ALBUM</code>) with <strong>zero macOS confirmation popups</strong> and hides them from BluePill's Photos view; restoring an item from that album in <code>Photos.app</code> restores it in BluePill. Set <code>"photoDeleteMode": "delete"</code> (<code>BLUEPILL_PHOTO_DELETE_MODE=delete</code>) to use direct PhotoKit deletion with a macOS confirmation prompt.
+- Run <strong><code>bluepill-server setup-permissions</code></strong> in a macOS GUI terminal session to inspect Full Disk Access, trigger the official Photos consent dialog (<code>open -W -a BluePillPhotoHelper.app --args --authorize</code>) if <code>notDetermined</code>, and trigger the official Notes/Calendar Automation prompts (<code>AEDeterminePermissionToAutomateTarget</code>) if needed.
+- For non-interactive scripts or SSH checks, run <strong><code>bluepill-server setup-permissions --check-only</code></strong> (supports <code>--json</code>).</p>
 <h4 id="verification-command">Verification Command:</h4>
-<p>Run this non-interactive check in your terminal:</p>
-<pre><code class="language-bash">sqlite3 ~/Library/Messages/chat.db &quot;SELECT count(*) FROM chat;&quot; &lt;/dev/null
+<p>Run these non-interactive checks in your terminal:</p>
+<pre><code class="language-bash">bluepill-server setup-permissions --check-only
+sqlite3 ~/Library/Messages/chat.db &quot;SELECT count(*) FROM chat;&quot; &lt;/dev/null
 </code></pre>
 <p>If this prints an integer (e.g., <code>42</code>), Full Disk Access is working properly. If you receive <code>Error: unable to open database file: unable to open database file</code> or <code>Operation not permitted</code>, re-verify your Full Disk Access entries.</p>
 <hr />

@@ -42,7 +42,8 @@ Example `~/.config/bluepill/config.json`:
 
 ### Apple Account, Cloud Relay & Local Privacy
 - **Built-In BluePill Cloud Relay (`~/.config/bluepill/relay.json`):** Sign in at [https://bluepill.app/portal](https://bluepill.app/portal) and run `bluepill-server login` (or non-interactively `bluepill-server relay-setup --token <TOKEN>`, saved with `0600` permissions). `bluepill-server serve` (and `brew services start bluepill`) connects automatically to `wss://api.bluepill.app/tunnel/connect` with zero port forwarding. Pass `--no-relay` for local-only mode or check `bluepill-server relay-status`.
-- **macOS Relay Endpoint:** On your Mac signed into `Messages.app` with your Apple Account, run `bluepill-server preflight` and `brew services start bluepill`. Your relay listens locally on port `1235` (or custom `--port`) and stores its configuration in `~/.config/bluepill/server.json` (`0600`).
+- **macOS Relay Endpoint:** On your Mac signed into `Messages.app` with your Apple Account, run `bluepill-server setup-permissions`, `bluepill-server preflight`, and `brew services start bluepill`. `setup-permissions` verifies Full Disk Access (`chat.db`), installs/checks `BluePillPhotoHelper.app` Photos authorization (`/Library/Application Support/BluePill/BluePillPhotoHelper.app` or `~/Library/Application Support/BluePill/BluePillPhotoHelper.app`), and checks/prompts Automation permissions for `Notes.app` and `Calendar.app` (supports `--check-only` and `--json` for scripts). Your relay listens locally on port `1235` (or custom `--port`) and stores its configuration in `~/.config/bluepill/server.json` (`0600`).
+  - **iCloud Photos Delete Mode (`photoDeleteMode` / `BLUEPILL_PHOTO_DELETE_MODE`):** Defaults to `"trash_album"`, which adds deleted photos to the `"BluePill Trash"` album (`photoTrashAlbumName` / `BLUEPILL_PHOTO_TRASH_ALBUM`) via `BluePillPhotoHelper.app` with **zero macOS confirmation popups** and excludes that album's assets from BluePill's Photos view (removing an item from `"BluePill Trash"` in Photos.app restores it immediately). Set `"photoDeleteMode": "delete"` (or `BLUEPILL_PHOTO_DELETE_MODE=delete`) for direct PhotoKit deletion, which displays the macOS Photos confirmation prompt.
 - **Local Database Privacy:** `bluepill-server` accesses `~/Library/Messages/chat.db` and `AddressBook` strictly in read-only SQLite WAL mode (`?mode=ro`). On Linux/Windows, your desktop client caches recent threads locally in `~/.cache/imsg/` and optionally stores your relay password in the Freedesktop Secret Service keyring (`libsecret` / `secret-tool`).
 - **Transport Security:** All HTTPS and WebSocket/Socket.IO connections enforce strict TLS peer verification (`QSslSocket::VerifyPeer`), and Direct SSH (`ssh://user@mac-host`) tunnels all traffic over standard OpenSSH with zero open ports. Need help? Contact `support@nertwork.com`.
 
@@ -56,6 +57,8 @@ Example `~/.config/bluepill/config.json`:
 | `BLUEPILL_RELAY_URL` | `BLUEPILL_TUNNEL_URL` | Cloud Relay WebSocket endpoint override (`wss://api.bluepill.app/tunnel/connect`) |
 | `BLUEPILL_CONFIG_PATH` | `IMSG_CONFIG_PATH` | Override path to `config.json` |
 | `BLUEPILL_DISABLE_TAILSCALE_DISCOVERY` | — | Set to `1` to stop Settings from running `tailscale status` and probing tailnet peers |
+| `BLUEPILL_PHOTO_DELETE_MODE` | — | Server iCloud Photos deletion mode: `trash_album` (default, 0 popups via `"BluePill Trash"` album) or `delete` (direct PhotoKit delete with macOS confirmation prompt) |
+| `BLUEPILL_PHOTO_TRASH_ALBUM` | — | Album title used when `photoDeleteMode` is `trash_album` (default: `"BluePill Trash"`) |
 
 ---
 

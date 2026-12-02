@@ -491,6 +491,7 @@ span.linenos.special { color: #000000; background-color: #ffffc0; padding-left: 
 
 
 
+
             </div>
         </aside>
 
@@ -574,9 +575,10 @@ if ! timeout 10s sqlite3 &quot;${HOME}/Library/Messages/chat.db&quot; &quot;SELE
 fi
 echo &quot;[✓] Full Disk Access verified.&quot;
 
-# 2.2 Install via Homebrew
+# 2.2 Install via Homebrew &amp; check macOS TCC/PhotoKit permissions
 timeout 120s brew tap nertwork/tap &lt;/dev/null
 timeout 120s brew install nertwork/tap/bluepill &lt;/dev/null
+timeout 10s bluepill-server setup-permissions --check-only --json &lt;/dev/null
 
 # 2.3 Generate ~/.config/bluepill/server.json
 mkdir -p &quot;${HOME}/.config/bluepill&quot;

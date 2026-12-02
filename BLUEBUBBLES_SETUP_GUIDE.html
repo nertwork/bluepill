@@ -491,6 +491,7 @@ span.linenos.special { color: #000000; background-color: #ffffc0; padding-left: 
 
 
 
+
             </div>
         </aside>
 
@@ -516,6 +517,8 @@ span.linenos.special { color: #000000; background-color: #ffffc0; padding-left: 
 <li>macOS Ventura (<code>13.x</code>), Sonoma (<code>14.x</code>), Sequoia (<code>15.x</code>), or newer (<code>arm64</code> Apple Silicon or <code>x86_64</code> Intel / KVM VM).</li>
 <li>Signed into <code>Messages.app</code> with your Apple Account (and <strong>Text Message Forwarding</strong> enabled on your iPhone under <strong>Settings -&gt; Apps -&gt; Messages -&gt; Text Message Forwarding</strong> for SMS/RCS).</li>
 <li><strong>Full Disk Access</strong> granted to your terminal / Python / <code>sshd-keygen-wrapper</code> under <strong>System Settings -&gt; Privacy &amp; Security -&gt; Full Disk Access</strong> so <code>bluepill-server</code> can read <code>~/Library/Messages/chat.db</code>.</li>
+<li><strong>Photos (Full Access)</strong> granted to <strong><code>BluePillPhotoHelper.app</code></strong> (automatically installed by Homebrew to <code>/Library/Application Support/BluePill/BluePillPhotoHelper.app</code> or <code>~/Library/Application Support/BluePill/BluePillPhotoHelper.app</code>) under <strong>System Settings -&gt; Privacy &amp; Security -&gt; Photos</strong> for iCloud Photos deletion.</li>
+<li><strong>Automation</strong> granted to Python / <code>bluepill-server</code> for <strong>Messages.app</strong>, <strong>Notes.app</strong>, and <strong>Calendar.app</strong> under <strong>System Settings -&gt; Privacy &amp; Security -&gt; Automation</strong>.</li>
 </ul>
 <h3 id="2-install-via-homebrew-link-bluepill-cloud-default">2. Install via Homebrew &amp; Link BluePill Cloud (Default)</h3>
 <pre><code class="language-bash">brew install nertwork/tap/bluepill
@@ -523,11 +526,15 @@ span.linenos.special { color: #000000; background-color: #ffffc0; padding-left: 
 # Link your Mac to BluePill Cloud (opens https://bluepill.app/portal)
 bluepill-server login
 
+# Guided macOS permissions check &amp; prompts (FDA, BluePillPhotoHelper.app Photos, Notes/Calendar Automation)
+bluepill-server setup-permissions
+
 # Start the relay daemon (auto-connects Cloud Relay when configured)
 brew services start bluepill
 </code></pre>
 <h3 id="3-verify-the-relay-cloud-relay-built-in-web-ui">3. Verify the Relay, Cloud Relay &amp; Built-In Web UI</h3>
 <pre><code class="language-bash">bluepill-server status
+bluepill-server setup-permissions --check-only
 bluepill-server relay-status
 curl -s &quot;http://127.0.0.1:1235/api/v1/server/info&quot;
 </code></pre>
