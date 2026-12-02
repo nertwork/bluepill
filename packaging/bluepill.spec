@@ -21,6 +21,7 @@ Requires:       qt6-qtbase
 Requires:       qt6-qtbase-gui
 Requires:       qt6-qtdeclarative
 Requires:       qt6-qtsvg
+Requires:       qt6-qtmultimedia
 Requires:       libnotify
 Recommends:     libheif-tools
 Recommends:     ImageMagick

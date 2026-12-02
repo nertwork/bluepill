@@ -77,8 +77,10 @@ struct AttachmentInfo {
     QString transferName;
     QString mimeType;
     QString localUrl;
+    QString posterUrl;
     bool isImage = false;
     bool isAudio = false;
+    bool isVideo = false;
     int durationSeconds = 0;
     QVariantList waveformBars;
 };
@@ -222,15 +224,20 @@ public:
         ReactionsRole,
         AttachmentsRole,
         ImageAttachmentsRole,
+        VideoAttachmentsRole,
         FileAttachmentsRole,
         HasImageAttachmentRole,
+        HasVideoAttachmentRole,
         HasFileAttachmentRole,
         ImageAttachmentCountRole,
+        VideoAttachmentCountRole,
         AttachmentGuidRole,
         AttachmentNameRole,
         AttachmentLocalUrlRole,
         IsAudioRole,
         IsImageRole,
+        IsVideoRole,
+        PosterUrlRole,
         DurationSecondsRole,
         WaveformBarsRole,
         MimeTypeRole,
@@ -374,6 +381,7 @@ class Backend : public QObject {
     Q_PROPERTY(bool icloudCalendarEnabled READ icloudCalendarEnabled WRITE setIcloudCalendarEnabled NOTIFY icloudHubModulesChanged)
     Q_PROPERTY(bool icloudPhotosEnabled READ icloudPhotosEnabled WRITE setIcloudPhotosEnabled NOTIFY icloudHubModulesChanged)
     Q_PROPERTY(bool sendingMessage READ sendingMessage NOTIFY sendingMessageChanged)
+    Q_PROPERTY(bool multimediaSupported READ multimediaSupported CONSTANT)
 
 
 public:
@@ -381,6 +389,13 @@ public:
     ~Backend() override;
 
     bool connected() const { return m_connected; }
+    bool multimediaSupported() const {
+#ifdef BLUEPILL_HAS_MULTIMEDIA
+        return true;
+#else
+        return false;
+#endif
+    }
     bool macNeedsFullDiskAccess() const { return m_macNeedsFullDiskAccess; }
     bool loading() const { return m_loading; }
     QString serverStatus() const { return m_serverStatus; }
@@ -607,6 +622,9 @@ public:
     Q_INVOKABLE void createNewChat(const QString &address, const QString &text = QString()) { startNewChat(address, text); }
     Q_INVOKABLE void createGroupChat(const QStringList &addresses, const QString &message = QString(), const QString &service = QString());
     Q_INVOKABLE void openAttachment(const QString &guid, const QString &transferName);
+    Q_INVOKABLE void openAttachmentExternally(const QString &guid, const QString &transferName = QString());
+    Q_INVOKABLE QString attachmentStreamUrl(const QString &guid, const QString &transferName = QString());
+    Q_INVOKABLE QString attachmentPosterUrl(const QString &guid) const;
     Q_INVOKABLE void openUrl(const QString &url);
     bool cloudLoggedIn() const;
     bool cloudSignInPending() const { return m_cloudSignInPending; }
@@ -718,6 +736,8 @@ public:
     Q_INVOKABLE bool sendAttachments(const QString &chatGuid, const QStringList &filePaths, const QString &caption = QString());
     // Audio, Voice, Effects & Scheduling
     Q_INVOKABLE static bool isAudioAttachment(const QString &mimeType, const QString &fileName);
+    Q_INVOKABLE static bool isVideoAttachment(const QString &mimeType, const QString &fileName);
+    static bool isHeifContainerHeader(const QByteArray &hdr, const QString &path = QString());
     // GIF / WebP attachments play inline with AnimatedImage.
     Q_INVOKABLE static bool isAnimatedImageAttachment(const QString &mimeType, const QString &fileName);
     // 1-3 when the text is only emoji (shown large without a bubble), else 0.
@@ -760,6 +780,8 @@ public:
     Q_INVOKABLE void loadMoreIcloudPhotos();
     Q_INVOKABLE void downloadCloudAttachment(const QString &attachmentGuid);
     Q_INVOKABLE void syncIcloudPhotos();
+    Q_INVOKABLE void deleteIcloudPhoto(const QString &guid);
+    Q_INVOKABLE void deleteIcloudPhotos(const QStringList &guids);
     Q_INVOKABLE void shareIcloudPhotoToChat(const QString &chatGuid, const QString &attachmentGuid, const QString &fileName = QString());
     Q_INVOKABLE void stageIcloudPhotoForChat(const QString &chatGuid, const QString &attachmentGuid, const QString &fileName = QString());
     Q_INVOKABLE QString attachmentDownloadUrl(const QString &guid) const;
@@ -815,6 +837,8 @@ public:
     void fetchContactAvatarsForChatsForTest() { fetchContactAvatarsForChats(); }
     void applyContactAvatarForTest(const QString &apiPath, const QString &file) { applyContactAvatar(apiPath, file); }
     void downloadAttachmentForTest(const QString &guid, const QString &transferName) { downloadAttachment(guid, transferName, false); }
+    void indexCachedAttachmentsOnDiskForTest() { indexCachedAttachmentsOnDisk(); }
+    QString pendingOpenAttachmentGuidForTest() const { return m_pendingOpenGuid; }
     bool tailnetCheckPendingForTest() const { return tailnetCheckPending(); }
 
     // Pure testable helpers
@@ -989,6 +1013,7 @@ signals:
     void requestRaiseWindow();
     void attachmentSendRejected(const QString &chatGuid, const QStringList &rejectedPaths, const QString &unsentCaption);
     void attachmentReady(const QString &attachmentGuid, const QString &localUrl);
+    void videoPosterReady(const QString &attachmentGuid, const QString &posterUrl);
     void linkPreviewUpdated(const QString &messageGuid, const QVariantMap &previewData);
     void pendingDeliveryCheckFinishedForTest();
 
@@ -1056,6 +1081,7 @@ private:
     void prefetchRecentChatAttachments();
     void rebuildSelectedChatMessages();
     void downloadAttachment(const QString &attachmentGuid, const QString &transferName, bool highPriority = false);
+    void ensureVideoPoster(const QString &attachmentGuid, const QString &videoLocalPath);
     void pumpAttachmentDownloadQueue();
     bool sendAttachmentInternal(const QString &chatGuid, const QString &filePath, const QString &caption, bool ownedVoiceRecording);
     QString resolveMergedOutgoingReceiptAndPending(const QString &canonicalGuid, const QString &realGuid, const QJsonObject &fallbackObj, int *outErrCode = nullptr);
@@ -1453,6 +1479,9 @@ private:
     qint64 m_lastCopiedImageTimeMs = 0;
     std::shared_ptr<std::atomic<uint64_t>> m_clipboardCopySeq = std::make_shared<std::atomic<uint64_t>>(0);
     QString m_pendingClipboardCopyGuid;
+    QString m_pendingOpenGuid;
+    QString m_pendingOpenName;
+    QSet<QString> m_generatingPosters;
     QString m_lastOpenedUrl;
     qint64 m_lastOpenedUrlTimeMs = 0;
     QPointer<QSystemTrayIcon> m_trayIcon;

@@ -64,7 +64,7 @@ DEFAULT_UPDATES_FEED_URL = "https://api.bluepill.app/api/v1/updates/latest"
 UPDATE_CHECK_INTERVAL_SECONDS = 6 * 3600
 APPLE_EPOCH_OFFSET_SEC = 978307200
 APPLE_EPOCH_OFFSET_MS = 978307200000
-_VIDEO_EXTS = (".mov", ".mp4", ".m4v", ".avi", ".mkv", ".3gp")
+_VIDEO_EXTS = (".mov", ".mp4", ".m4v", ".webm", ".avi", ".mkv", ".3gp")
 
 LOG_RING: Deque[str] = collections.deque(maxlen=500)
 _LOG_LOCK = threading.Lock()
@@ -363,6 +363,14 @@ def is_audio_attachment(mime_type: str, file_name: str) -> bool:
     return any(fn.endswith(ext) for ext in AUDIO_EXTENSIONS)
 
 
+def is_video_attachment(mime_type: str, file_name: str) -> bool:
+    m = (mime_type or "").strip().lower()
+    fn = (file_name or "").strip().lower()
+    if m.startswith("video/"):
+        return True
+    return any(fn.endswith(ext) for ext in _VIDEO_EXTS)
+
+
 def compute_audio_waveform(
     file_path: Optional[str], seed_key: str = "", bars: int = 28
 ) -> Tuple[List[float], float]:
@@ -620,6 +628,7 @@ class BluePillEngine:
         self._photo_sync_jobs: Dict[str, Dict[str, Any]] = {}
         self._active_photo_sync_job_id: Optional[str] = None
         self._photos_poster_cache: Dict[str, Tuple[str, str]] = {}
+        self._photos_converted_cache_paths: Dict[str, set[str]] = {}
         self._image_dims_cache: Dict[Tuple[str, int, int], Tuple[int, int, bool]] = {}
         self.photos_sync_stale_seconds: int = max(
             60, int(os.environ.get("BLUEPILL_PHOTOS_STALE_SECONDS", "600") or "600")
@@ -3901,6 +3910,7 @@ end run
             mime = ar["mime_type"] or mimetypes.guess_type(tname)[0] or "application/octet-stream"
             att_guid_val = ar["guid"] or ""
             is_aud = is_audio_attachment(mime, tname or fname)
+            is_vid = is_video_attachment(mime, tname or fname)
             att_obj: Dict[str, Any] = {
                 "originalROWID": int(ar["att_rowid"]),
                 "guid": att_guid_val,
@@ -3915,6 +3925,7 @@ end run
                 "isSticker": bool(ar["is_sticker"]),
                 "hasLivePhoto": False,
                 "isAudio": is_aud,
+                "isVideo": bool(is_vid),
             }
             if is_aud:
                 exp_path = os.path.expanduser(fname) if fname else None
@@ -4455,8 +4466,138 @@ end run
     def _cached_converted_jpeg_path(self, real_path: str, resize: Optional[int] = None) -> str:
         os.makedirs(self.icloud_photos_cache_dir, mode=0o700, exist_ok=True)
         os.chmod(self.icloud_photos_cache_dir, 0o700)
-        digest = hashlib.sha256(f"{os.path.realpath(real_path)}:{int(resize or 0)}".encode("utf-8")).hexdigest()[:24]
-        return os.path.join(self.icloud_photos_cache_dir, f"{digest}.jpg")
+        resolved = os.path.realpath(real_path)
+        digest = hashlib.sha256(f"{resolved}:{int(resize or 0)}".encode("utf-8")).hexdigest()[:24]
+        out_jpg = os.path.join(self.icloud_photos_cache_dir, f"{digest}.jpg")
+        with self._photos_cache_lock:
+            if len(self._photos_converted_cache_paths) > 4096:
+                self._photos_converted_cache_paths.clear()
+            self._photos_converted_cache_paths.setdefault(resolved, set()).add(out_jpg)
+        return out_jpg
+
+    def _extract_video_poster_jpeg(
+        self, real_path: str, resize: Optional[int] = None
+    ) -> Optional[Tuple[str, str]]:
+        os.makedirs(self.icloud_photos_cache_dir, mode=0o700, exist_ok=True)
+        os.chmod(self.icloud_photos_cache_dir, 0o700)
+        resolved_src = os.path.realpath(real_path)
+        if not resolved_src or not os.path.exists(resolved_src):
+            return None
+        eff_resize: Optional[int] = None
+        if resize is not None and resize > 0:
+            eff_resize = max(16, min(int(resize), 4096))
+        try:
+            st = os.stat(resolved_src)
+            sig = f"poster:{resolved_src}:{int(st.st_mtime_ns)}:{int(st.st_size)}:{int(eff_resize or 0)}"
+        except OSError:
+            sig = f"poster:{resolved_src}:0:0:{int(eff_resize or 0)}"
+        digest = hashlib.sha256(sig.encode("utf-8")).hexdigest()[:24]
+        cached_poster = os.path.join(self.icloud_photos_cache_dir, f"{digest}.poster.jpg")
+        if os.path.exists(cached_poster) and os.path.getsize(cached_poster) >= 64:
+            return cached_poster, "image/jpeg"
+        tmp_jpg = ""
+        try:
+            with tempfile.NamedTemporaryFile(
+                dir=self.icloud_photos_cache_dir,
+                prefix=f".{digest}.",
+                suffix=".poster.jpg",
+                delete=False,
+            ) as tf:
+                tmp_jpg = tf.name
+            if sys.platform == "darwin" and os.path.exists("/usr/bin/qlmanage"):
+                try:
+                    with tempfile.TemporaryDirectory(
+                        dir=self.icloud_photos_cache_dir, prefix=".ql_"
+                    ) as ql_dir:
+                        ql_size = str(int(eff_resize or 720))
+                        qres = subprocess.run(
+                            ["/usr/bin/qlmanage", "-t", "-s", ql_size, "-o", ql_dir, resolved_src],
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            timeout=10.0,
+                            check=False,
+                        )
+                        if qres.returncode == 0:
+                            ql_png = os.path.join(ql_dir, os.path.basename(resolved_src) + ".png")
+                            if not os.path.exists(ql_png):
+                                cands = [
+                                    os.path.join(ql_dir, fn)
+                                    for fn in os.listdir(ql_dir)
+                                    if fn.lower().endswith((".png", ".jpg", ".jpeg"))
+                                ]
+                                ql_png = cands[0] if cands else ""
+                            if ql_png and os.path.exists(ql_png) and os.path.getsize(ql_png) >= 64:
+                                if os.path.exists("/usr/bin/sips"):
+                                    subprocess.run(
+                                        ["/usr/bin/sips", "-s", "format", "jpeg", ql_png, "--out", tmp_jpg],
+                                        stdout=subprocess.DEVNULL,
+                                        stderr=subprocess.DEVNULL,
+                                        timeout=10.0,
+                                        check=False,
+                                    )
+                except (OSError, subprocess.SubprocessError):
+                    pass
+            if not os.path.exists(tmp_jpg) or os.path.getsize(tmp_jpg) < 64:
+                ffmpeg_exe = shutil.which("ffmpeg") or "ffmpeg"
+                vf_args = ["-vf", f"scale='min(iw,{int(eff_resize)})':-2"] if eff_resize else []
+                for seek_args in (["-ss", "0.1"], []):
+                    try:
+                        fres = subprocess.run(
+                            [
+                                ffmpeg_exe,
+                                "-y",
+                                "-v",
+                                "error",
+                                *seek_args,
+                                "-i",
+                                resolved_src,
+                                *vf_args,
+                                "-vframes",
+                                "1",
+                                "-f",
+                                "image2",
+                                tmp_jpg,
+                            ],
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            timeout=10.0,
+                            check=False,
+                        )
+                    except (OSError, subprocess.SubprocessError):
+                        break
+                    if fres.returncode == 0 and os.path.exists(tmp_jpg) and os.path.getsize(tmp_jpg) >= 64:
+                        break
+            if os.path.exists(tmp_jpg) and os.path.getsize(tmp_jpg) >= 64:
+                os.chmod(tmp_jpg, 0o600)
+                os.replace(tmp_jpg, cached_poster)
+                tmp_jpg = ""
+                return cached_poster, "image/jpeg"
+        finally:
+            if tmp_jpg and os.path.exists(tmp_jpg):
+                try:
+                    os.unlink(tmp_jpg)
+                except OSError:
+                    pass
+        return None
+
+    def _finalize_resolved_attachment(
+        self,
+        real_path: str,
+        mime: str,
+        convert_heic: bool = False,
+        resize: Optional[int] = None,
+        transcode_audio: bool = False,
+        preview_only: bool = False,
+    ) -> Optional[Tuple[str, str]]:
+        if preview_only and is_video_attachment(mime, real_path):
+            return self._extract_video_poster_jpeg(real_path, resize=resize)
+        return self._postprocess_resolved_attachment(
+            real_path,
+            mime,
+            convert_heic=convert_heic,
+            resize=resize,
+            transcode_audio=transcode_audio,
+        )
 
     def _postprocess_resolved_attachment(
         self,
@@ -4555,35 +4696,38 @@ end run
         if outbound_hit:
             cached_path, cached_mime = outbound_hit
             if os.path.exists(cached_path):
-                return self._postprocess_resolved_attachment(
+                return self._finalize_resolved_attachment(
                     cached_path,
                     cached_mime,
                     convert_heic=convert_heic,
                     resize=resize,
                     transcode_audio=transcode_audio,
+                    preview_only=preview_only,
                 )
         eff_photos = bool(allow_photos_library and self.enable_photos)
         if eff_photos and preview_only:
             with self._photos_cache_lock:
                 poster_cached = self._photos_poster_cache.get(clean_guid)
             if poster_cached and os.path.exists(poster_cached[0]):
-                return self._postprocess_resolved_attachment(
+                return self._finalize_resolved_attachment(
                     poster_cached[0],
                     poster_cached[1],
                     convert_heic=convert_heic,
                     resize=resize,
                     transcode_audio=transcode_audio,
+                    preview_only=preview_only,
                 )
         if eff_photos and not preview_only:
             with self._photos_cache_lock:
                 lib_hit = self._photos_library_assets.get(clean_guid)
             if lib_hit and os.path.exists(lib_hit[0]):
-                return self._postprocess_resolved_attachment(
+                return self._finalize_resolved_attachment(
                     lib_hit[0],
                     lib_hit[1],
                     convert_heic=convert_heic,
                     resize=resize,
                     transcode_audio=transcode_audio,
+                    preview_only=preview_only,
                 )
         if not os.path.exists(self.db_path):
             if not eff_photos:
@@ -4591,12 +4735,13 @@ end run
             photos_resolved = self._resolve_photos_library_asset(clean_guid, preview_only=preview_only)
             if not photos_resolved:
                 return None
-            return self._postprocess_resolved_attachment(
+            return self._finalize_resolved_attachment(
                 photos_resolved[0],
                 photos_resolved[1],
                 convert_heic=convert_heic,
                 resize=resize,
                 transcode_audio=transcode_audio,
+                preview_only=preview_only,
             )
         conn = self._open_chat_db()
         try:
@@ -4641,12 +4786,13 @@ end run
                 photos_resolved = self._resolve_photos_library_asset(clean_guid, preview_only=preview_only)
                 if not photos_resolved:
                     return None
-                return self._postprocess_resolved_attachment(
+                return self._finalize_resolved_attachment(
                     photos_resolved[0],
                     photos_resolved[1],
                     convert_heic=convert_heic,
                     resize=resize,
                     transcode_audio=transcode_audio,
+                    preview_only=preview_only,
                 )
             raw_path = os.path.expanduser(str(row["filename"] or ""))
             real_path = os.path.realpath(raw_path) if raw_path else ""
@@ -4670,17 +4816,20 @@ end run
                     ".mov": "video/quicktime",
                     ".mp4": "video/mp4",
                     ".m4v": "video/x-m4v",
+                    ".webm": "video/webm",
+                    ".mkv": "video/x-matroska",
                     ".caf": "audio/x-caf",
                     ".m4a": "audio/mp4",
                     ".wav": "audio/wav",
                     ".mp3": "audio/mpeg",
                 }.get(ext_low, mime or "application/octet-stream")
-            return self._postprocess_resolved_attachment(
+            return self._finalize_resolved_attachment(
                 real_path,
                 mime,
                 convert_heic=convert_heic,
                 resize=resize,
                 transcode_audio=transcode_audio,
+                preview_only=preview_only,
             )
         finally:
             conn.close()
@@ -6382,11 +6531,12 @@ end run
                         )
                 self._prune_expired_upload_metas_locked()
 
+        is_vid_att = is_video_attachment(mime_type, served_transfer_name)
         synth_att_obj: Dict[str, Any] = {
             "originalROWID": 1,
             "guid": synth_att_guid,
             "originalGuid": synth_att_guid,
-            "uti": "public.png" if mime_type == "image/png" else ("public.audio" if is_aud_att else "public.data"),
+            "uti": "public.png" if mime_type == "image/png" else ("public.audio" if is_aud_att else ("public.movie" if is_vid_att else "public.data")),
             "mimeType": mime_type,
             "transferName": served_transfer_name,
             "totalBytes": served_total_bytes,
@@ -6396,6 +6546,7 @@ end run
             "isSticker": False,
             "hasLivePhoto": False,
             "isAudio": is_aud_att,
+            "isVideo": is_vid_att,
         }
         if is_aud_att:
             synth_att_obj["waveform"] = measured_bars
@@ -7480,6 +7631,8 @@ end run
         clean_guid = urllib.parse.unquote(guid).strip()
         if not clean_guid:
             return None
+        if clean_guid in self._read_deleted_photo_ids():
+            return None
         with self._photos_cache_lock:
             if preview_only:
                 cached_poster = self._photos_poster_cache.get(clean_guid)
@@ -7830,6 +7983,7 @@ end run
         has_photos_db = os.path.exists(photos_db)
         source_mode = str(source or "all").strip().lower()
         photos_only = source_mode in ("photos_library", "photos_only", "library")
+        deleted_photo_ids = self._read_deleted_photo_ids()
         if use_cursor:
             seen_chat_guids: set[str] = _cursor_state.setdefault("seen_chat_guids", set())
             seen_lib_guids: set[str] = _cursor_state.setdefault("seen_lib_guids", set())
@@ -7913,7 +8067,7 @@ end run
                             if use_cursor:
                                 _cursor_state["chat_cursor"] = local_chat_cur
                             g = str(r["guid"] or "").strip()
-                            if not g or g in seen_chat_guids:
+                            if not g or g in seen_chat_guids or g in deleted_photo_ids:
                                 continue
                             fn = str(r["filename"] or "").strip()
                             raw_path = os.path.expanduser(fn) if fn else ""
@@ -8023,7 +8177,7 @@ end run
                                 if use_cursor:
                                     _cursor_state["lib_cursor"] = local_lib_cur
                                 zuuid = str(ar["ZUUID"] or "").strip()
-                                if not zuuid or zuuid in seen_lib_guids:
+                                if not zuuid or zuuid in seen_lib_guids or zuuid in deleted_photo_ids:
                                     continue
                                 zfn = str(ar["ZFILENAME"] or f"asset_{zuuid[:8]}").strip()
                                 zdir = str(ar["ZDIRECTORY"] or "").strip()
@@ -8205,6 +8359,17 @@ end run
                 item["isPortrait"] = is_p
         return page_photos
 
+    def _get_deleted_photos_json_path(self) -> str:
+        os.makedirs(self._config_dir, exist_ok=True)
+        return os.path.join(self._config_dir, "deleted_photos.json")
+
+    def _read_deleted_photo_ids(self) -> set[str]:
+        deleted_path = os.path.join(self._config_dir, "deleted_photos.json")
+        if not os.path.exists(deleted_path):
+            return set()
+        with self._icloud_store_lock:
+            return set(self._read_deleted_map_strict(deleted_path).keys())
+
     def count_icloud_photos(self, source: str = "photos_library") -> int:
         if not self.enable_photos:
             return 0
@@ -8212,24 +8377,44 @@ end run
         photos_db = os.path.join(photos_lib, "database", "Photos.sqlite")
         source_mode = str(source or "all").strip().lower()
         photos_only = source_mode in ("photos_library", "photos_only", "library")
+        deleted_photo_ids = self._read_deleted_photo_ids()
         total = 0
         if os.path.exists(photos_db):
             try:
                 pconn = sqlite3.connect(f"file:{urllib.parse.quote(os.path.abspath(photos_db))}?mode=ro", uri=True)
                 try:
-                    row = pconn.execute(
-                        """
-                        SELECT count(*) FROM ZASSET
-                        WHERE ZFILENAME IS NOT NULL
-                          AND (ZTRASHEDSTATE IS NULL OR ZTRASHEDSTATE = 0)
-                          AND (
-                            ZUNIFORMTYPEIDENTIFIER IS NULL
-                            OR LOWER(ZUNIFORMTYPEIDENTIFIER) NOT LIKE '%audio%'
-                          )
-                        """
-                    ).fetchone()
-                    if row and row[0]:
-                        total += int(row[0])
+                    if not deleted_photo_ids:
+                        row = pconn.execute(
+                            """
+                            SELECT count(*) FROM ZASSET
+                            WHERE ZFILENAME IS NOT NULL
+                              AND (ZTRASHEDSTATE IS NULL OR ZTRASHEDSTATE = 0)
+                              AND (
+                                ZUNIFORMTYPEIDENTIFIER IS NULL
+                                OR LOWER(ZUNIFORMTYPEIDENTIFIER) NOT LIKE '%audio%'
+                              )
+                            """
+                        ).fetchone()
+                        if row and row[0]:
+                            total += int(row[0])
+                    else:
+                        rows = pconn.execute(
+                            """
+                            SELECT ZUUID FROM ZASSET
+                            WHERE ZFILENAME IS NOT NULL
+                              AND (ZTRASHEDSTATE IS NULL OR ZTRASHEDSTATE = 0)
+                              AND (
+                                ZUNIFORMTYPEIDENTIFIER IS NULL
+                                OR LOWER(ZUNIFORMTYPEIDENTIFIER) NOT LIKE '%audio%'
+                              )
+                            """
+                        ).fetchall()
+                        total += sum(
+                            1
+                            for r in rows
+                            if str(r[0] or "").strip()
+                            and str(r[0] or "").strip() not in deleted_photo_ids
+                        )
                 finally:
                     pconn.close()
             except sqlite3.Error:
@@ -8238,11 +8423,21 @@ end run
             try:
                 conn = self._open_chat_db()
                 try:
-                    row = conn.execute(
-                        "SELECT count(*) FROM attachment WHERE COALESCE(mime_type, '') IN ('image/heic', 'image/heif', 'image/jpeg', 'image/png')"
-                    ).fetchone()
-                    if row and row[0]:
-                        total += int(row[0])
+                    if not deleted_photo_ids:
+                        row = conn.execute(
+                            "SELECT count(*) FROM attachment WHERE COALESCE(mime_type, '') IN ('image/heic', 'image/heif', 'image/jpeg', 'image/png')"
+                        ).fetchone()
+                        if row and row[0]:
+                            total += int(row[0])
+                    else:
+                        rows = conn.execute(
+                            "SELECT guid FROM attachment WHERE COALESCE(mime_type, '') IN ('image/heic', 'image/heif', 'image/jpeg', 'image/png')"
+                        ).fetchall()
+                        total += sum(
+                            1
+                            for r in rows
+                            if str(r[0] or "").strip() not in deleted_photo_ids
+                        )
                 finally:
                     conn.close()
             except sqlite3.Error:
@@ -8955,6 +9150,138 @@ end run
                 self._write_deleted_map(deleted_path, del_map, del_revs)
             return self.query_icloud_notes()
 
+    _DELETE_NOTE_APPLESCRIPT = "\n".join([
+        "on run argv",
+        "  set targetCoreDataId to item 1 of argv",
+        "  set targetSuffix to item 2 of argv",
+        "  set targetTitle to item 3 of argv",
+        '  tell application "Notes"',
+        '    if targetCoreDataId is not "" then',
+        "      try",
+        "        delete (first note whose id is targetCoreDataId)",
+        '        return "deleted"',
+        "      end try",
+        "    end if",
+        '    if targetSuffix is not "" then',
+        "      try",
+        "        delete (first note whose id ends with targetSuffix)",
+        '        return "deleted"',
+        "      end try",
+        "    end if",
+        '    if targetTitle is not "" then',
+        "      set matchingNotes to (every note whose name is targetTitle)",
+        "      if (count of matchingNotes) is 1 then",
+        "        delete (item 1 of matchingNotes)",
+        '        return "deleted"',
+        "      end if",
+        "    end if",
+        '    error "Note not found in Notes.app"',
+        "  end tell",
+        "end run",
+    ])
+
+    _DELETE_EVENT_APPLESCRIPT = "\n".join([
+        "on run argv",
+        "  set targetUid to item 1 of argv",
+        "  set targetCal to item 2 of argv",
+        '  tell application "Calendar"',
+        '    if targetCal is not "" then',
+        "      try",
+        "        tell calendar targetCal",
+        "          set matches to (every event whose uid is targetUid)",
+        "          if (count of matches) > 0 then",
+        "            delete matches",
+        '            return "deleted"',
+        "          end if",
+        "        end tell",
+        "      end try",
+        "    end if",
+        "    repeat with c in calendars",
+        "      try",
+        "        tell c",
+        "          set matches to (every event whose uid is targetUid)",
+        "          if (count of matches) > 0 then",
+        "            delete matches",
+        '            return "deleted"',
+        "          end if",
+        "        end tell",
+        "      end try",
+        "    end repeat",
+        '    error "Event not found in Calendar.app"',
+        "  end tell",
+        "end run",
+    ])
+
+    _DELETE_PHOTOS_JXA = "\n".join([
+        'ObjC.import("Foundation");',
+        'ObjC.import("Photos");',
+        "function run(argv) {",
+        "  if (!argv || argv.length === 0) {",
+        '    throw new Error("No asset identifiers provided");',
+        "  }",
+        "  var ids = $.NSMutableArray.alloc.init;",
+        "  for (var i = 0; i < argv.length; i++) {",
+        "    ids.addObject($(argv[i]));",
+        "  }",
+        "  var assets = $.PHAsset.fetchAssetsWithLocalIdentifiersOptions(ids, null);",
+        "  if (!assets || Number(assets.count) === 0) {",
+        '    throw new Error("No matching assets found in Photos library");',
+        "  }",
+        "  var errRef = Ref();",
+        "  var ok = $.PHPhotoLibrary.sharedPhotoLibrary.performChangesAndWaitError(",
+        "    function() { $.PHAssetChangeRequest.deleteAssets(assets); },",
+        "    errRef",
+        "  );",
+        "  if (!ok) {",
+        '    var errMsg = "PhotoKit deletion failed or was denied by user";',
+        "    try {",
+        "      if (errRef[0] && errRef[0].localizedDescription) {",
+        "        errMsg = ObjC.unwrap(errRef[0].localizedDescription);",
+        "      }",
+        "    } catch (e) {}",
+        "    throw new Error(errMsg);",
+        "  }",
+        "  return JSON.stringify({ deletedCount: Number(assets.count) });",
+        "}",
+    ])
+
+    @staticmethod
+    def _raise_osascript_error(
+        app_label: str,
+        action_label: str,
+        proc: Optional[subprocess.CompletedProcess[str]] = None,
+        timed_out: bool = False,
+    ) -> None:
+        if timed_out:
+            raise RuntimeError(
+                f"Timed out waiting for macOS {app_label} to {action_label} "
+                "(approve any Automation or privacy prompt on the Mac host)"
+            )
+        stderr = (proc.stderr or "").strip() if proc is not None else ""
+        stdout = (proc.stdout or "").strip() if proc is not None else ""
+        rc = proc.returncode if proc is not None else -1
+        detail = stderr or stdout or f"osascript exited {rc}"
+        low = detail.lower()
+        denial_tokens = (
+            "not authorized",
+            "not permitted",
+            "1743",
+            "erraeeventnotpermitted",
+            "user canceled",
+            "-128",
+            "authorization",
+            "permission",
+            "denied",
+            "tcc",
+            "3311",
+            "not allowed",
+        )
+        if any(tok in low for tok in denial_tokens):
+            raise PermissionError(
+                f"macOS {app_label} denied permission to {action_label}: {detail}"
+            )
+        raise RuntimeError(f"macOS {app_label} failed to {action_label}: {detail}")
+
     def delete_icloud_note(self, note_id: str, raise_on_missing: bool = False) -> List[Dict[str, Any]]:
         clean_id = str(note_id).strip()
         with self._icloud_store_lock:
@@ -8974,26 +9301,75 @@ end run
                         found_local = True
                         max_existing_ts = max(max_existing_ts, int(n.get("updatedAtMs") or 0))
 
-            found_in_notestore = False
+            notestore_info: Optional[Tuple[int, str, str, int]] = None
             macos_notes_db = os.path.expanduser("~/Library/Group Containers/group.com.apple.notes/NoteStore.sqlite")
-            if not found_local and clean_id not in del_map and os.path.exists(macos_notes_db):
+            if clean_id not in del_map and os.path.exists(macos_notes_db):
                 try:
                     conn = sqlite3.connect(f"file:{urllib.parse.quote(os.path.abspath(macos_notes_db))}?mode=ro", uri=True)
                     try:
+                        conn.row_factory = sqlite3.Row
+                        zcols = {c[1] for c in conn.execute("PRAGMA table_info(ZICCLOUDSYNCINGOBJECT)").fetchall()}
+                        pk_col = "Z_PK" if "Z_PK" in zcols else "ROWID"
+                        del_col = (
+                            "COALESCE(ZMARKEDFORDELETION, 0) AS _zdel"
+                            if "ZMARKEDFORDELETION" in zcols
+                            else "0 AS _zdel"
+                        )
                         row = conn.execute(
-                            "SELECT 1 FROM ZICCLOUDSYNCINGOBJECT WHERE ZIDENTIFIER = ? LIMIT 1",
+                            f"SELECT {pk_col} AS _zpk, ZTITLE1, {del_col} FROM ZICCLOUDSYNCINGOBJECT WHERE ZIDENTIFIER = ? LIMIT 1",
                             (clean_id,),
                         ).fetchone()
-                        found_in_notestore = row is not None
+                        if row is not None:
+                            store_uuid = ""
+                            try:
+                                mrow = conn.execute("SELECT Z_UUID FROM Z_METADATA LIMIT 1").fetchone()
+                                if mrow and mrow["Z_UUID"]:
+                                    store_uuid = str(mrow["Z_UUID"]).strip()
+                            except sqlite3.Error:
+                                store_uuid = ""
+                            notestore_info = (
+                                int(row["_zpk"] or 0),
+                                store_uuid,
+                                str(row["ZTITLE1"] or "").strip(),
+                                int(row["_zdel"] or 0),
+                            )
                     finally:
                         conn.close()
                 except sqlite3.Error:
-                    found_in_notestore = False
+                    notestore_info = None
 
+            found_in_notestore = notestore_info is not None
             if not found_local and not found_in_notestore and clean_id not in del_map:
                 if raise_on_missing:
                     raise PermissionError(f"Cannot delete read-only or non-local note: {clean_id}")
                 return self.query_icloud_notes()
+
+            if notestore_info is not None and notestore_info[3] != 1 and clean_id not in del_map:
+                if sys.platform == "darwin":
+                    z_pk, store_uuid, note_title, _ = notestore_info
+                    coredata_id = f"x-coredata://{store_uuid}/ICNote/p{z_pk}" if (store_uuid and z_pk > 0) else ""
+                    coredata_suffix = f"/ICNote/p{z_pk}" if z_pk > 0 else ""
+                    cmd = [
+                        "/usr/bin/osascript",
+                        "-e",
+                        self._DELETE_NOTE_APPLESCRIPT,
+                        "--",
+                        coredata_id,
+                        coredata_suffix,
+                        note_title,
+                    ]
+                    try:
+                        res = subprocess.run(
+                            cmd,
+                            capture_output=True,
+                            text=True,
+                            timeout=15.0,
+                            check=False,
+                        )
+                    except subprocess.TimeoutExpired:
+                        self._raise_osascript_error("Notes", "delete note", timed_out=True)
+                    if res.returncode != 0:
+                        self._raise_osascript_error("Notes", "delete note", proc=res)
 
             deleted_at = max(int(time.time() * 1000), max_existing_ts + 1)
             prev_del_at = del_map.get(clean_id)
@@ -9339,10 +9715,64 @@ end run
                         found_local = True
                         max_existing_ts = max(max_existing_ts, int(e.get("updatedAtMs") or 0))
 
-            if not found_local and clean_id not in del_map:
+            caldb_info: Optional[Tuple[str, str]] = None
+            cal_db = os.path.expanduser("~/Library/Group Containers/group.com.apple.calendar/Calendar.sqlitedb")
+            if not os.path.exists(cal_db):
+                cal_db = os.path.expanduser("~/Library/Calendars/Calendar.sqlitedb")
+            if clean_id not in del_map and os.path.exists(cal_db):
+                try:
+                    conn = sqlite3.connect(f"file:{urllib.parse.quote(os.path.abspath(cal_db))}?mode=ro", uri=True)
+                    try:
+                        conn.row_factory = sqlite3.Row
+                        row = conn.execute(
+                            """
+                            SELECT ci.unique_identifier, ci.ROWID, c.title AS calendar_title
+                            FROM CalendarItem ci
+                            LEFT JOIN Calendar c ON ci.calendar_id = c.ROWID
+                            WHERE ci.unique_identifier = ? OR CAST(ci.ROWID AS TEXT) = ?
+                            LIMIT 1
+                            """,
+                            (clean_id, clean_id),
+                        ).fetchone()
+                        if row is not None:
+                            caldb_info = (
+                                str(row["unique_identifier"] or clean_id).strip(),
+                                str(row["calendar_title"] or "").strip(),
+                            )
+                    finally:
+                        conn.close()
+                except sqlite3.Error:
+                    caldb_info = None
+
+            found_in_caldb = caldb_info is not None
+            if not found_local and not found_in_caldb and clean_id not in del_map:
                 if raise_on_missing:
                     raise PermissionError(f"Cannot delete read-only or non-local event: {clean_id}")
                 return self.query_icloud_events()
+
+            if caldb_info is not None and clean_id not in del_map:
+                if sys.platform == "darwin":
+                    cal_uid, cal_title = caldb_info
+                    cmd = [
+                        "/usr/bin/osascript",
+                        "-e",
+                        self._DELETE_EVENT_APPLESCRIPT,
+                        "--",
+                        cal_uid,
+                        cal_title,
+                    ]
+                    try:
+                        res = subprocess.run(
+                            cmd,
+                            capture_output=True,
+                            text=True,
+                            timeout=15.0,
+                            check=False,
+                        )
+                    except subprocess.TimeoutExpired:
+                        self._raise_osascript_error("Calendar", "delete event", timed_out=True)
+                    if res.returncode != 0:
+                        self._raise_osascript_error("Calendar", "delete event", proc=res)
 
             deleted_at = max(int(time.time() * 1000), max_existing_ts + 1)
             prev_del_at = del_map.get(clean_id)
@@ -9371,6 +9801,147 @@ end run
                     raise
 
             return self.query_icloud_events()
+
+    def delete_icloud_photos(self, guids: List[str]) -> Dict[str, Any]:
+        if not self.enable_photos:
+            raise PermissionError("iCloud Photos module is disabled")
+        clean_guids: List[str] = []
+        seen_g: set[str] = set()
+        for raw_g in guids or []:
+            cg = urllib.parse.unquote(str(raw_g or "")).strip()
+            if cg and cg not in seen_g:
+                seen_g.add(cg)
+                clean_guids.append(cg)
+        if not clean_guids:
+            raise ValueError("No photo GUIDs provided")
+
+        photos_lib = os.path.expanduser(self.photos_library_path)
+        photos_db = os.path.join(photos_lib, "database", "Photos.sqlite")
+        if not os.path.exists(photos_db):
+            raise PermissionError("Photos library database not found")
+
+        found_records: Dict[str, Tuple[str, str, bool]] = {}
+        pconn = sqlite3.connect(f"file:{urllib.parse.quote(os.path.abspath(photos_db))}?mode=ro", uri=True)
+        try:
+            pconn.row_factory = sqlite3.Row
+            zcols = {c[1] for c in pconn.execute("PRAGMA table_info(ZASSET)").fetchall()}
+            zkind_sel = ", ZKIND" if "ZKIND" in zcols else ", NULL AS ZKIND"
+            zuti_sel = ", ZUNIFORMTYPEIDENTIFIER" if "ZUNIFORMTYPEIDENTIFIER" in zcols else ", NULL AS ZUNIFORMTYPEIDENTIFIER"
+            for i in range(0, len(clean_guids), 500):
+                chunk = clean_guids[i : i + 500]
+                placeholders = ",".join("?" for _ in chunk)
+                rows = pconn.execute(
+                    f"""
+                    SELECT ZUUID, ZFILENAME, ZDIRECTORY{zkind_sel}{zuti_sel}
+                    FROM ZASSET
+                    WHERE ZUUID IN ({placeholders})
+                      AND (ZTRASHEDSTATE IS NULL OR ZTRASHEDSTATE = 0)
+                    """,
+                    tuple(chunk),
+                ).fetchall()
+                for row in rows:
+                    zuuid = str(row["ZUUID"] or "").strip()
+                    if not zuuid:
+                        continue
+                    zfn = str(row["ZFILENAME"] or "").strip()
+                    zdir = str(row["ZDIRECTORY"] or "").strip()
+                    zuti = str(row["ZUNIFORMTYPEIDENTIFIER"] or "").strip()
+                    raw_zkind = row["ZKIND"]
+                    zkind = int(raw_zkind) if raw_zkind is not None else None
+                    is_vid = self._is_video_asset(zuti, zfn, zkind)
+                    found_records[zuuid] = (zfn, zdir, is_vid)
+        finally:
+            pconn.close()
+
+        found_guids = [g for g in clean_guids if g in found_records]
+        if not found_guids:
+            raise PermissionError(
+                f"Photo not found in iCloud Photos library: {', '.join(clean_guids)}"
+            )
+
+        if sys.platform != "darwin":
+            raise PermissionError("iCloud Photos deletion requires macOS PhotoKit")
+
+        local_identifiers = [f"{g}/L0/001" for g in found_guids]
+        cmd = [
+            "/usr/bin/osascript",
+            "-l",
+            "JavaScript",
+            "-e",
+            self._DELETE_PHOTOS_JXA,
+            "--",
+            *local_identifiers,
+        ]
+        try:
+            res = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=30.0,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            self._raise_osascript_error("Photos", "delete photo(s)", timed_out=True)
+        if res.returncode != 0:
+            self._raise_osascript_error("Photos", "delete photo(s)", proc=res)
+
+        with self._icloud_store_lock:
+            deleted_path = self._get_deleted_photos_json_path()
+            del_map = self._read_deleted_map_strict(deleted_path)
+            del_revs = self._read_deleted_revs_strict(deleted_path)
+            now_ms = int(time.time() * 1000)
+            max_rev = max(list(del_revs.values()) + [0])
+            for g in found_guids:
+                del_map[g] = max(del_map.get(g) or 0, now_ms)
+                del_revs[g] = max(del_revs.get(g) or 0, max_rev + 1)
+            self._write_deleted_map(deleted_path, del_map, del_revs)
+
+        cache_root = os.path.realpath(self.icloud_photos_cache_dir)
+        paths_to_unlink: set[str] = set()
+        for g in found_guids:
+            zfn, zdir, is_vid = found_records[g]
+            asset_cand = self._find_photos_library_asset_file(
+                photos_lib, g, zfn, zdir, is_video=is_vid, preview_only=False
+            )
+            src_paths: set[str] = set()
+            if asset_cand:
+                src_paths.add(os.path.realpath(asset_cand))
+            with self._photos_cache_lock:
+                popped_asset = self._photos_library_assets.pop(g, None)
+                popped_poster = self._photos_poster_cache.pop(g, None)
+                if popped_asset and popped_asset[0]:
+                    src_paths.add(os.path.realpath(popped_asset[0]))
+                if popped_poster and popped_poster[0]:
+                    paths_to_unlink.add(os.path.realpath(popped_poster[0]))
+                for sp in src_paths:
+                    paths_to_unlink.update(self._photos_converted_cache_paths.pop(sp, set()))
+            for sp in src_paths:
+                paths_to_unlink.add(self._cached_converted_jpeg_path(sp, None))
+                with self._photos_cache_lock:
+                    self._photos_converted_cache_paths.pop(sp, None)
+
+        for cp in paths_to_unlink:
+            try:
+                real_cp = os.path.realpath(cp)
+                if (
+                    cache_root
+                    and real_cp.startswith(cache_root + os.sep)
+                    and os.path.exists(real_cp)
+                ):
+                    os.unlink(real_cp)
+            except OSError:
+                pass
+
+        new_total = self.count_icloud_photos(source="photos_library")
+        self.broadcast_socketio(
+            "icloud-photos-updated",
+            {"total": new_total, "deletedGuids": found_guids},
+        )
+        return {
+            "deletedGuids": found_guids,
+            "deletedCount": len(found_guids),
+            "total": new_total,
+        }
 
     def generate_calendar_ics(self) -> str:
         events = self.query_icloud_events(limit=500, max_limit=500)
@@ -9527,6 +10098,19 @@ end run
                 str(params.get("id") or params.get("eventId") or ""),
                 raise_on_missing=True,
             )
+        if method in (
+            "icloud.photo.delete",
+            "api.icloud.photo.delete",
+            "icloud.photos.delete",
+            "api.icloud.photos.delete",
+        ):
+            raw_guids = params.get("guids")
+            if isinstance(raw_guids, list):
+                guids_list = [str(x) for x in raw_guids]
+            else:
+                single = str(params.get("guid") or params.get("id") or "").strip()
+                guids_list = [single] if single else []
+            return self.delete_icloud_photos(guids_list)
         if method in ("attachment.download", "api.attachment.download"):
             return self.download_cloud_attachment(str(params.get("guid") or params.get("attachmentGuid") or ""))
         raise ValueError(f"Unknown RPC method: {method}")
@@ -13426,6 +14010,7 @@ class BluePillHTTPHandler(BaseHTTPRequestHandler):
         data: Any,
         message: str = "Success",
         extra: Optional[Dict[str, Any]] = None,
+        head_only: bool = False,
     ) -> None:
         self._log_http(status)
         payload: Dict[str, Any] = {"status": status, "message": message, "data": data}
@@ -13440,7 +14025,8 @@ class BluePillHTTPHandler(BaseHTTPRequestHandler):
         self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-BlueBubbles-Auth, X-Password")
         self.end_headers()
-        self.wfile.write(body)
+        if not head_only:
+            self.wfile.write(body)
 
     def _send_html(self, html_str: str, head_only: bool = False) -> None:
         self._log_http(200)
@@ -13539,12 +14125,24 @@ class BluePillHTTPHandler(BaseHTTPRequestHandler):
         except ValueError:
             return False
 
-    def _check_icloud_auth_and_transport(self, parsed_url: urllib.parse.ParseResult) -> bool:
+    def _check_icloud_auth_and_transport(
+        self, parsed_url: urllib.parse.ParseResult, head_only: bool = False
+    ) -> bool:
         if not self.engine.password or not self._check_auth(parsed_url):
-            self._send_json(401, None, "Unauthorized: iCloud Hub requires a configured server password")
+            self._send_json(
+                401,
+                None,
+                "Unauthorized: iCloud Hub requires a configured server password",
+                head_only=head_only,
+            )
             return False
         if not self._is_secure_or_loopback():
-            self._send_json(403, None, "Forbidden: iCloud Hub requires HTTPS/TLS or a local SSH/loopback tunnel")
+            self._send_json(
+                403,
+                None,
+                "Forbidden: iCloud Hub requires HTTPS/TLS or a local SSH/loopback tunnel",
+                head_only=head_only,
+            )
             return False
         return True
 
@@ -13629,14 +14227,156 @@ class BluePillHTTPHandler(BaseHTTPRequestHandler):
         self._send_json(200, None)
 
     def do_HEAD(self) -> None:
+        self._run_guarded(self._handle_head)
+
+    def _handle_head(self) -> None:
         self._req_t0 = time.time()
         parsed = urllib.parse.urlsplit(self.path)
         path = parsed.path.rstrip("/") or "/"
         if path in ("/", "/web", "/ui"):
             self._send_html(WEB_UI_HTML, head_only=True)
             return
+        m_att = re.match(r"^/api/v1/attachment/([^/]+)(?:/download|/live)?$", path)
+        if m_att:
+            if not self._check_auth(parsed):
+                self._send_json(401, None, "Unauthorized", head_only=True)
+                return
+            self._serve_attachment_request(
+                parsed, urllib.parse.unquote(m_att.group(1)), head_only=True
+            )
+            return
         self.send_response(200)
         self.end_headers()
+
+    def _serve_attachment_request(
+        self,
+        parsed: urllib.parse.ParseResult,
+        att_guid: str,
+        head_only: bool = False,
+    ) -> None:
+        qs = urllib.parse.parse_qs(parsed.query)
+        original_flag = str((qs.get("raw_heic") or ["false"])[0]).lower() == "true"
+        preview_flag = str((qs.get("preview") or ["0"])[0] or "0").strip().lower() in ("1", "true", "yes")
+        transcode_flag = str((qs.get("transcode") or ["0"])[0] or "0").strip().lower() in ("1", "true", "yes")
+        parsed_resize = self._parse_int((qs.get("height") or qs.get("width") or [None])[0], 0, lo=0)
+        resize_val = max(16, min(parsed_resize, 4096)) if parsed_resize > 0 else None
+        try:
+            resolved = self.engine.resolve_attachment_file(
+                att_guid,
+                convert_heic=not original_flag,
+                resize=resize_val,
+                transcode_audio=transcode_flag,
+                allow_photos_library=False,
+                preview_only=preview_flag,
+            )
+        except FileNotFoundError:
+            resolved = None
+        if not resolved:
+            photos_db_cand = os.path.join(
+                os.path.expanduser(self.engine.photos_library_path), "database", "Photos.sqlite"
+            )
+            if not self.engine.enable_photos or not os.path.exists(photos_db_cand):
+                self._send_json(404, None, "Attachment not found", head_only=head_only)
+                return
+            # Photos-library assets require iCloud Hub authentication & transport security
+            if not self._check_icloud_auth_and_transport(parsed, head_only=head_only):
+                return
+            try:
+                resolved = self.engine.resolve_attachment_file(
+                    att_guid,
+                    convert_heic=not original_flag,
+                    resize=resize_val,
+                    transcode_audio=transcode_flag,
+                    allow_photos_library=True,
+                    preview_only=preview_flag,
+                )
+            except FileNotFoundError:
+                resolved = None
+            if (
+                not resolved
+                and not head_only
+                and sys.platform == "darwin"
+                and (resize_val is not None or preview_flag)
+                and self.engine.is_recent_photos_library_asset(att_guid, max_age_seconds=120.0)
+            ):
+                for _ in range(5):
+                    time.sleep(0.4)
+                    try:
+                        resolved = self.engine.resolve_attachment_file(
+                            att_guid,
+                            convert_heic=not original_flag,
+                            resize=resize_val,
+                            transcode_audio=transcode_flag,
+                            allow_photos_library=True,
+                            preview_only=preview_flag,
+                        )
+                    except FileNotFoundError:
+                        resolved = None
+                    if resolved:
+                        break
+        if not resolved:
+            self._send_json(404, None, "Attachment not found", head_only=head_only)
+            return
+        file_path, mime = resolved
+        if_range_hdr = str(self.headers.get("If-Range") or "").strip()
+        range_hdr = "" if if_range_hdr else str(self.headers.get("Range") or "").strip()
+        range_match = re.match(r"^bytes=(\d*)-(\d*)$", range_hdr) if range_hdr else None
+        try:
+            f = open(file_path, "rb")
+        except FileNotFoundError:
+            self._send_json(404, None, "Attachment not found", head_only=head_only)
+            return
+        with f:
+            file_size = int(os.fstat(f.fileno()).st_size)
+            if range_match and file_size > 0:
+                start_s, end_s = range_match.groups()
+                start_b = int(start_s) if start_s else 0
+                end_b = int(end_s) if end_s else (file_size - 1)
+                if not start_s and end_s:
+                    # suffix-byte-range-spec
+                    suffix_len = int(end_s)
+                    start_b = max(0, file_size - suffix_len)
+                    end_b = file_size - 1
+                end_b = min(end_b, file_size - 1)
+                if start_b < 0 or start_b >= file_size or end_b < start_b:
+                    self._log_http(416)
+                    self.send_response(416)
+                    self.send_header("Content-Range", f"bytes */{file_size}")
+                    self._send_cors_headers()
+                    self.end_headers()
+                    return
+                remaining = (end_b - start_b) + 1
+                self._log_http(206)
+                self.send_response(206)
+                self.send_header("Content-Range", f"bytes {start_b}-{end_b}/{file_size}")
+                self._send_attachment_common_headers(mime, file_path, remaining)
+                self.end_headers()
+                if not head_only:
+                    f.seek(start_b)
+                    try:
+                        while remaining > 0:
+                            buf = f.read(min(65536, remaining))
+                            if not buf:
+                                break
+                            self.wfile.write(buf)
+                            remaining -= len(buf)
+                    except (BrokenPipeError, ConnectionResetError):
+                        pass
+                return
+            self._log_http(200)
+            self.send_response(200)
+            self._send_attachment_common_headers(mime, file_path, file_size)
+            self.end_headers()
+            if not head_only:
+                try:
+                    while True:
+                        buf = f.read(65536)
+                        if not buf:
+                            break
+                        self.wfile.write(buf)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+            return
 
     def send_response(self, code: int, message: Optional[str] = None) -> None:
         self._response_started = True
@@ -13829,127 +14569,10 @@ class BluePillHTTPHandler(BaseHTTPRequestHandler):
 
         m_att = re.match(r"^/api/v1/attachment/([^/]+)(?:/download|/live)?$", path)
         if m_att:
-            att_guid = urllib.parse.unquote(m_att.group(1))
-            qs = urllib.parse.parse_qs(parsed.query)
-            original_flag = str((qs.get("raw_heic") or ["false"])[0]).lower() == "true"
-            preview_flag = str((qs.get("preview") or ["0"])[0] or "0").strip().lower() in ("1", "true", "yes")
-            transcode_flag = str((qs.get("transcode") or ["0"])[0] or "0").strip().lower() in ("1", "true", "yes")
-            parsed_resize = self._parse_int((qs.get("height") or qs.get("width") or [None])[0], 0, lo=0)
-            resize_val = max(16, min(parsed_resize, 4096)) if parsed_resize > 0 else None
-            try:
-                resolved = self.engine.resolve_attachment_file(
-                    att_guid,
-                    convert_heic=not original_flag,
-                    resize=resize_val,
-                    transcode_audio=transcode_flag,
-                    allow_photos_library=False,
-                    preview_only=preview_flag,
-                )
-            except FileNotFoundError:
-                resolved = None
-            if not resolved:
-                photos_db_cand = os.path.join(
-                    os.path.expanduser(self.engine.photos_library_path), "database", "Photos.sqlite"
-                )
-                if not self.engine.enable_photos or not os.path.exists(photos_db_cand):
-                    self._send_json(404, None, "Attachment not found")
-                    return
-                # Photos-library assets require iCloud Hub authentication & transport security
-                if not self._check_icloud_auth_and_transport(parsed):
-                    return
-                try:
-                    resolved = self.engine.resolve_attachment_file(
-                        att_guid,
-                        convert_heic=not original_flag,
-                        resize=resize_val,
-                        transcode_audio=transcode_flag,
-                        allow_photos_library=True,
-                        preview_only=preview_flag,
-                    )
-                except FileNotFoundError:
-                    resolved = None
-                if (
-                    not resolved
-                    and sys.platform == "darwin"
-                    and (resize_val is not None or preview_flag)
-                    and self.engine.is_recent_photos_library_asset(att_guid, max_age_seconds=120.0)
-                ):
-                    for _ in range(5):
-                        time.sleep(0.4)
-                        try:
-                            resolved = self.engine.resolve_attachment_file(
-                                att_guid,
-                                convert_heic=not original_flag,
-                                resize=resize_val,
-                                transcode_audio=transcode_flag,
-                                allow_photos_library=True,
-                                preview_only=preview_flag,
-                            )
-                        except FileNotFoundError:
-                            resolved = None
-                        if resolved:
-                            break
-            if not resolved:
-                self._send_json(404, None, "Attachment not found")
-                return
-            file_path, mime = resolved
-            if_range_hdr = str(self.headers.get("If-Range") or "").strip()
-            range_hdr = "" if if_range_hdr else str(self.headers.get("Range") or "").strip()
-            range_match = re.match(r"^bytes=(\d*)-(\d*)$", range_hdr) if range_hdr else None
-            try:
-                f = open(file_path, "rb")
-            except FileNotFoundError:
-                self._send_json(404, None, "Attachment not found")
-                return
-            with f:
-                file_size = int(os.fstat(f.fileno()).st_size)
-                if range_match and file_size > 0:
-                    start_s, end_s = range_match.groups()
-                    start_b = int(start_s) if start_s else 0
-                    end_b = int(end_s) if end_s else (file_size - 1)
-                    if not start_s and end_s:
-                        # suffix-byte-range-spec
-                        suffix_len = int(end_s)
-                        start_b = max(0, file_size - suffix_len)
-                        end_b = file_size - 1
-                    end_b = min(end_b, file_size - 1)
-                    if start_b < 0 or start_b >= file_size or end_b < start_b:
-                        self._log_http(416)
-                        self.send_response(416)
-                        self.send_header("Content-Range", f"bytes */{file_size}")
-                        self._send_cors_headers()
-                        self.end_headers()
-                        return
-                    remaining = (end_b - start_b) + 1
-                    f.seek(start_b)
-                    self._log_http(206)
-                    self.send_response(206)
-                    self.send_header("Content-Range", f"bytes {start_b}-{end_b}/{file_size}")
-                    self._send_attachment_common_headers(mime, file_path, remaining)
-                    self.end_headers()
-                    try:
-                        while remaining > 0:
-                            buf = f.read(min(65536, remaining))
-                            if not buf:
-                                break
-                            self.wfile.write(buf)
-                            remaining -= len(buf)
-                    except (BrokenPipeError, ConnectionResetError):
-                        pass
-                    return
-                self._log_http(200)
-                self.send_response(200)
-                self._send_attachment_common_headers(mime, file_path, file_size)
-                self.end_headers()
-                try:
-                    while True:
-                        buf = f.read(65536)
-                        if not buf:
-                            break
-                        self.wfile.write(buf)
-                except (BrokenPipeError, ConnectionResetError):
-                    pass
-                return
+            self._serve_attachment_request(
+                parsed, urllib.parse.unquote(m_att.group(1)), head_only=False
+            )
+            return
 
         m_wave = re.match(r"^/api/v1/attachment/([^/]+)/waveform$", path)
         if m_wave:
@@ -14336,6 +14959,25 @@ class BluePillHTTPHandler(BaseHTTPRequestHandler):
             self._send_json(202, job, "Photo sync started")
             return
 
+        if path == "/api/v1/icloud/photos/delete":
+            if not self._check_icloud_auth_and_transport(parsed):
+                return
+            raw_guids = body.get("guids")
+            if isinstance(raw_guids, list):
+                guids_list = [str(x) for x in raw_guids]
+            else:
+                single = str(body.get("guid") or body.get("id") or "").strip()
+                guids_list = [single] if single else []
+            try:
+                self._send_json(200, self.engine.delete_icloud_photos(guids_list))
+            except ValueError as exc:
+                self._send_json(400, None, str(exc))
+            except PermissionError as exc:
+                self._send_json(403, None, str(exc))
+            except (RuntimeError, OSError, sqlite3.Error) as exc:
+                self._send_json(500, None, str(exc))
+            return
+
         m_att_dl = re.match(r"^/api/v1/attachment/([^/]+)/download$", path)
         if m_att_dl:
             if not self._check_icloud_auth_and_transport(parsed):
@@ -14440,6 +15082,8 @@ class BluePillHTTPHandler(BaseHTTPRequestHandler):
                 self._send_json(200, self.engine.delete_icloud_note(note_id, raise_on_missing=True))
             except PermissionError as exc:
                 self._send_json(403, self.engine.query_icloud_notes(), str(exc))
+            except (RuntimeError, OSError, sqlite3.Error) as exc:
+                self._send_json(500, self.engine.query_icloud_notes(), str(exc))
             return
 
         m_evt = re.match(r"^/api/v1/icloud/events/([^/]+)$", path)
@@ -14451,6 +15095,23 @@ class BluePillHTTPHandler(BaseHTTPRequestHandler):
                 self._send_json(200, self.engine.delete_icloud_event(evt_id, raise_on_missing=True))
             except PermissionError as exc:
                 self._send_json(403, self.engine.query_icloud_events(), str(exc))
+            except (RuntimeError, OSError, sqlite3.Error) as exc:
+                self._send_json(500, self.engine.query_icloud_events(), str(exc))
+            return
+
+        m_photo = re.match(r"^/api/v1/icloud/photos/([^/]+)$", path)
+        if m_photo:
+            if not self._check_icloud_auth_and_transport(parsed):
+                return
+            photo_guid = urllib.parse.unquote(m_photo.group(1))
+            try:
+                self._send_json(200, self.engine.delete_icloud_photos([photo_guid]))
+            except ValueError as exc:
+                self._send_json(400, None, str(exc))
+            except PermissionError as exc:
+                self._send_json(403, None, str(exc))
+            except (RuntimeError, OSError, sqlite3.Error) as exc:
+                self._send_json(500, None, str(exc))
             return
 
         self._send_json(200, {"deleted": True})
@@ -18975,6 +19636,330 @@ const collectText = (el) => [el.textContent || '', ...(el.children || []).map(co
         del_eng._poll_wal_once()
         false_dels = [pl for ev, pl in del_bcast if ev == "message-deleted"]
         assert not false_dels, f"Sliding top-500 window emitted false deletions: {false_dels}"
+
+    # --- Selftest v1.2.19: HEAD attachment headers, ?preview=1 chat video poster, isVideo JSON, and mocked osascript Note/Calendar/Photo delete + rollback ---
+    with tempfile.TemporaryDirectory(prefix="bp_v1219_selftest_") as v19_dir:
+        v19_db = os.path.join(v19_dir, "chat.db")
+        v19_vid = os.path.join(v19_dir, "clip.mov")
+        v19_img = os.path.join(v19_dir, "pic.jpg")
+        with open(v19_vid, "wb") as vf:
+            vf.write(b"ftypqt  0123456789ABCDEF")
+        with open(v19_img, "wb") as imf:
+            imf.write(b"\xff\xd8\xff\xe0" + b"\x00" * 128)
+        v19_conn = sqlite3.connect(v19_db)
+        v19_conn.executescript(
+            """
+            CREATE TABLE chat (ROWID INTEGER PRIMARY KEY, guid TEXT, chat_identifier TEXT, display_name TEXT, style INTEGER, is_archived INTEGER DEFAULT 0, last_read_message_timestamp INTEGER DEFAULT 0);
+            CREATE TABLE message (ROWID INTEGER PRIMARY KEY, guid TEXT, text TEXT, attributedBody BLOB, subject TEXT, handle_id INTEGER, error INTEGER, date INTEGER, date_read INTEGER, date_delivered INTEGER, is_from_me INTEGER, is_read INTEGER, is_delivered INTEGER, is_sent INTEGER, item_type INTEGER, service TEXT);
+            CREATE TABLE handle (ROWID INTEGER PRIMARY KEY, id TEXT, service TEXT, country TEXT);
+            CREATE TABLE chat_message_join (chat_id INTEGER, message_id INTEGER, message_date INTEGER);
+            CREATE TABLE attachment (ROWID INTEGER PRIMARY KEY, guid TEXT, original_guid TEXT, created_date INTEGER DEFAULT 0, filename TEXT, uti TEXT, mime_type TEXT, total_bytes INTEGER, transfer_state INTEGER, transfer_name TEXT, is_outgoing INTEGER DEFAULT 0, is_sticker INTEGER DEFAULT 0, hide_attachment INTEGER DEFAULT 0);
+            CREATE TABLE message_attachment_join (message_id INTEGER, attachment_id INTEGER);
+            INSERT INTO chat VALUES (1, 'iMessage;-;+15555550199', '+15555550199', '', 45, 0, 0);
+            INSERT INTO message VALUES (1, 'm-vid-1', '', NULL, '', 0, 0, 700000000000000000, 0, 0, 1, 1, 1, 1, 0, 'iMessage');
+            INSERT INTO chat_message_join VALUES (1, 1, 700000000000000000);
+            """
+        )
+        v19_conn.execute(
+            "INSERT INTO attachment VALUES (1, 'att-vid-1', 'att-vid-1', 0, ?, 'com.apple.quicktime-movie', 'video/quicktime', 24, 5, 'clip.mov', 1, 0, 0)",
+            (v19_vid,),
+        )
+        v19_conn.execute(
+            "INSERT INTO attachment VALUES (2, 'att-img-1', 'att-img-1', 0, ?, 'public.jpeg', 'image/jpeg', 132, 5, 'pic.jpg', 1, 0, 0)",
+            (v19_img,),
+        )
+        v19_conn.execute("INSERT INTO message_attachment_join VALUES (1, 1);")
+        v19_conn.execute("INSERT INTO message_attachment_join VALUES (1, 2);")
+        v19_conn.commit()
+        v19_conn.close()
+
+        v19_eng = BluePillEngine(db_path=v19_db, password="v19-pw", enable_background_daemons=False)
+        v19_eng._is_ephemeral = True
+        v19_eng._config_dir = v19_dir
+        v19_eng.icloud_photos_cache_dir = os.path.join(v19_dir, "icloud-photos-cache")
+        v19_eng.photos_library_path = os.path.join(v19_dir, "Photos Library.photoslibrary")
+
+        # 1. query_messages includes isVideo boolean
+        v19_msgs = v19_eng.query_messages({"chatGuid": "iMessage;-;+15555550199", "limit": 10})
+        assert len(v19_msgs) == 1
+        atts_by_guid = {a["guid"]: a for a in v19_msgs[0]["attachments"]}
+        assert atts_by_guid["att-vid-1"]["isVideo"] is True, atts_by_guid["att-vid-1"]
+        assert atts_by_guid["att-img-1"]["isVideo"] is False, atts_by_guid["att-img-1"]
+
+        # 2. HTTP HEAD + ?preview=1 chat video poster extraction & caching
+        BluePillHTTPHandler.engine = v19_eng
+        v19_srv = FastThreadingHTTPServer(("127.0.0.1", 0), BluePillHTTPHandler)
+        v19_port = v19_srv.server_address[1]
+        threading.Thread(target=v19_srv.serve_forever, daemon=True).start()
+        ffmpeg_calls: List[List[str]] = []
+        orig_run_v19 = subprocess.run
+        orig_plat_v19 = sys.platform
+        try:
+            def _mock_poster_run(cmd: List[str], **_kw: Any) -> Any:
+                if cmd and os.path.basename(cmd[0]) == "ffmpeg":
+                    ffmpeg_calls.append(list(cmd))
+                    out_p = cmd[-1]
+                    with open(out_p, "wb") as jf:
+                        jf.write(b"\xff\xd8\xff\xe0POSTER_DATA_" + b"x" * 96)
+                    return subprocess.CompletedProcess(cmd, 0, "", "")
+                return orig_run_v19(cmd, **_kw)
+
+            subprocess.run = _mock_poster_run  # type: ignore[assignment]
+            sys.platform = "linux"  # type: ignore[misc]
+
+            head_req = urllib.request.Request(
+                f"http://127.0.0.1:{v19_port}/api/v1/attachment/att-vid-1/live?password=v19-pw",
+                method="HEAD",
+            )
+            with urllib.request.urlopen(head_req, timeout=5.0) as hresp:
+                assert hresp.status == 200
+                assert hresp.headers.get("Content-Type") == "video/quicktime", dict(hresp.headers)
+                assert hresp.headers.get("Content-Length") == "24", dict(hresp.headers)
+                assert hresp.headers.get("Accept-Ranges") == "bytes", dict(hresp.headers)
+                assert hresp.read() == b""
+
+            with urllib.request.urlopen(
+                f"http://127.0.0.1:{v19_port}/api/v1/attachment/att-vid-1/live?preview=1&password=v19-pw",
+                timeout=5.0,
+            ) as presp1:
+                assert presp1.status == 200 and presp1.headers.get("Content-Type") == "image/jpeg"
+                poster_bytes = presp1.read()
+                assert poster_bytes.startswith(b"\xff\xd8\xff\xe0POSTER_DATA_")
+            assert len(ffmpeg_calls) == 1, ffmpeg_calls
+            poster_files = [
+                fn for fn in os.listdir(v19_eng.icloud_photos_cache_dir) if fn.endswith(".poster.jpg")
+            ]
+            assert len(poster_files) == 1, poster_files
+            assert (os.stat(os.path.join(v19_eng.icloud_photos_cache_dir, poster_files[0])).st_mode & 0o777) == 0o600
+
+            # Second ?preview=1 request hits cache without calling ffmpeg again
+            with urllib.request.urlopen(
+                f"http://127.0.0.1:{v19_port}/api/v1/attachment/att-vid-1/live?preview=1&password=v19-pw",
+                timeout=5.0,
+            ) as presp2:
+                assert presp2.status == 200 and presp2.read() == poster_bytes
+            assert len(ffmpeg_calls) == 1, "Expected poster cache hit on second request"
+
+            # 3. Mocked osascript -- Note, Calendar, and Photos deletion + error/rollback paths
+            notes_db_dir = os.path.join(v19_dir, "notes_db")
+            os.makedirs(notes_db_dir, exist_ok=True)
+            notes_db_path = os.path.join(notes_db_dir, "NoteStore.sqlite")
+            nc = sqlite3.connect(notes_db_path)
+            nc.executescript(
+                "CREATE TABLE Z_METADATA (Z_UUID TEXT);"
+                "CREATE TABLE ZICCLOUDSYNCINGOBJECT (Z_PK INTEGER PRIMARY KEY, ZIDENTIFIER TEXT, ZTITLE1 TEXT, ZSNIPPET TEXT, ZMODIFICATIONDATE1 REAL, ZNOTEDATA INTEGER, ZMARKEDFORDELETION INTEGER DEFAULT 0);"
+                "CREATE TABLE ZICNOTEDATA (Z_PK INTEGER PRIMARY KEY, ZDATA BLOB);"
+                "INSERT INTO Z_METADATA VALUES ('STORE-UUID-1');"
+                "INSERT INTO ZICCLOUDSYNCINGOBJECT VALUES (42, 'NOTE-ICLOUD-1', 'iCloud Note', 'Snippet', 700000000.0, NULL, 0);"
+                "INSERT INTO ZICCLOUDSYNCINGOBJECT VALUES (43, 'NOTE-ICLOUD-DENY', 'Denied Note', 'Snippet', 700000000.0, NULL, 0);"
+            )
+            nc.commit()
+            nc.close()
+
+            cal_db_path = os.path.join(v19_dir, "Calendar.sqlitedb")
+            cc = sqlite3.connect(cal_db_path)
+            cc.executescript(
+                "CREATE TABLE Calendar (ROWID INTEGER PRIMARY KEY, title TEXT, color TEXT);"
+                "CREATE TABLE CalendarItem (ROWID INTEGER PRIMARY KEY, summary TEXT, description TEXT, start_date REAL, end_date REAL, all_day INTEGER, calendar_id INTEGER, unique_identifier TEXT);"
+                "INSERT INTO Calendar VALUES (1, 'Home', '#0A84FF');"
+                "INSERT INTO CalendarItem VALUES (10, 'iCloud Event', '', 700000000.0, 700003600.0, 0, 1, 'EVT-ICLOUD-1');"
+                "INSERT INTO CalendarItem VALUES (11, 'Denied Event', '', 700000000.0, 700003600.0, 0, 1, 'EVT-ICLOUD-DENY');"
+            )
+            cc.commit()
+            cc.close()
+
+            photos_db_dir = os.path.join(v19_eng.photos_library_path, "database")
+            photos_orig_dir = os.path.join(v19_eng.photos_library_path, "originals", "0")
+            photos_deriv_dir = os.path.join(v19_eng.photos_library_path, "resources", "derivatives", "0")
+            os.makedirs(photos_db_dir, exist_ok=True)
+            os.makedirs(photos_orig_dir, exist_ok=True)
+            os.makedirs(photos_deriv_dir, exist_ok=True)
+            p1_file = os.path.join(photos_orig_dir, "IMG_1.HEIC")
+            p2_file = os.path.join(photos_orig_dir, "IMG_2.JPG")
+            p3_file = os.path.join(photos_orig_dir, "IMG_3.JPG")
+            for fp in (p1_file, p2_file, p3_file):
+                with open(fp, "wb") as pf:
+                    pf.write(b"\xff\xd8\xff\xe0" + b"0" * 64)
+            pc = sqlite3.connect(os.path.join(photos_db_dir, "Photos.sqlite"))
+            pc.executescript(
+                "CREATE TABLE ZASSET (ZUUID TEXT, ZFILENAME TEXT, ZUNIFORMTYPEIDENTIFIER TEXT, ZDIRECTORY TEXT, ZTRASHEDSTATE INTEGER, ZDATECREATED REAL, ZADDEDDATE REAL, ZKIND INTEGER, ZDURATION REAL, ZWIDTH INTEGER, ZHEIGHT INTEGER);"
+                "INSERT INTO ZASSET VALUES ('PH-DEL-1', 'IMG_1.HEIC', 'public.heic', '0', 0, 5000.0, 5000.0, 0, 0.0, 100, 100);"
+                "INSERT INTO ZASSET VALUES ('PH-DEL-2', 'IMG_2.JPG', 'public.jpeg', '0', 0, 4000.0, 4000.0, 0, 0.0, 100, 100);"
+                "INSERT INTO ZASSET VALUES ('PH-DEL-3', 'IMG_3.JPG', 'public.jpeg', '0', 0, 3000.0, 3000.0, 0, 0.0, 100, 100);"
+            )
+            pc.commit()
+            pc.close()
+
+            # Pre-populate caches + converted JPEG to verify cleanup on Photo delete
+            cached_conv_p1 = v19_eng._cached_converted_jpeg_path(p1_file, None)
+            with open(cached_conv_p1, "wb") as cf:
+                cf.write(b"converted-jpeg-bytes")
+            cached_poster_p1 = os.path.join(v19_eng.icloud_photos_cache_dir, "ph-del-1.poster.jpg")
+            with open(cached_poster_p1, "wb") as pf2:
+                pf2.write(b"poster-jpeg-bytes")
+            v19_eng._cache_photos_entry(v19_eng._photos_library_assets, "PH-DEL-1", (p1_file, "image/heic"))
+            v19_eng._cache_photos_entry(v19_eng._photos_poster_cache, "PH-DEL-1", (cached_poster_p1, "image/jpeg"))
+
+            osa_del_cmds: List[List[str]] = []
+            osa_mode = {"mode": "ok"}
+
+            def _mock_osa_delete(cmd: List[str], **_kw: Any) -> Any:
+                if cmd and cmd[0] == "/usr/bin/osascript":
+                    osa_del_cmds.append(list(cmd))
+                    if osa_mode["mode"] == "deny":
+                        return subprocess.CompletedProcess(
+                            cmd, 1, "", "execution error: Not authorized to send Apple events (-1743)"
+                        )
+                    if osa_mode["mode"] == "fail":
+                        return subprocess.CompletedProcess(cmd, 1, "", "PhotoKit unexpected error")
+                    return subprocess.CompletedProcess(cmd, 0, "deleted", "")
+                return orig_run_v19(cmd, **_kw)
+
+            subprocess.run = _mock_osa_delete  # type: ignore[assignment]
+            sys.platform = "darwin"  # type: ignore[misc]
+            orig_expanduser = os.path.expanduser
+
+            def _mock_expanduser(raw: str) -> str:
+                if raw == "~/Library/Group Containers/group.com.apple.notes/NoteStore.sqlite":
+                    return notes_db_path
+                if raw == "~/Library/Group Containers/group.com.apple.calendar/Calendar.sqlitedb":
+                    return cal_db_path
+                return orig_expanduser(raw)
+
+            os.path.expanduser = _mock_expanduser  # type: ignore[assignment]
+            try:
+                # 3a. Note delete (success + denial without tombstoning)
+                osa_mode["mode"] = "ok"
+                v19_eng.delete_icloud_note("NOTE-ICLOUD-1", raise_on_missing=True)
+                assert len(osa_del_cmds) == 1 and "--" in osa_del_cmds[0]
+                assert osa_del_cmds[0][osa_del_cmds[0].index("--") + 1] == "x-coredata://STORE-UUID-1/ICNote/p42"
+                assert "NOTE-ICLOUD-1" in v19_eng._read_deleted_map_strict(v19_eng._get_deleted_notes_json_path())
+
+                osa_mode["mode"] = "deny"
+                try:
+                    urllib.request.urlopen(
+                        urllib.request.Request(
+                            f"http://127.0.0.1:{v19_port}/api/v1/icloud/notes/NOTE-ICLOUD-DENY?password=v19-pw",
+                            method="DELETE",
+                        ),
+                        timeout=5.0,
+                    )
+                    raise AssertionError("Expected 403 on Notes Automation denial")
+                except urllib.error.HTTPError as herr:
+                    assert herr.code == 403, herr.code
+                assert "NOTE-ICLOUD-DENY" not in v19_eng._read_deleted_map_strict(v19_eng._get_deleted_notes_json_path())
+
+                # 3b. Calendar delete (success + denial without tombstoning)
+                osa_mode["mode"] = "ok"
+                v19_eng.delete_icloud_event("EVT-ICLOUD-1", raise_on_missing=True)
+                assert "--" in osa_del_cmds[-1]
+                assert osa_del_cmds[-1][osa_del_cmds[-1].index("--") + 1 :] == ["EVT-ICLOUD-1", "Home"]
+                assert "EVT-ICLOUD-1" in v19_eng._read_deleted_map_strict(v19_eng._get_deleted_events_json_path())
+
+                osa_mode["mode"] = "deny"
+                try:
+                    urllib.request.urlopen(
+                        urllib.request.Request(
+                            f"http://127.0.0.1:{v19_port}/api/v1/icloud/events/EVT-ICLOUD-DENY?password=v19-pw",
+                            method="DELETE",
+                        ),
+                        timeout=5.0,
+                    )
+                    raise AssertionError("Expected 403 on Calendar Automation denial")
+                except urllib.error.HTTPError as herr:
+                    assert herr.code == 403, herr.code
+                assert "EVT-ICLOUD-DENY" not in v19_eng._read_deleted_map_strict(v19_eng._get_deleted_events_json_path())
+
+                # 3c. Photo batch delete denial (403) and failure (500) must NOT tombstone or purge caches
+                osa_mode["mode"] = "deny"
+                try:
+                    urllib.request.urlopen(
+                        urllib.request.Request(
+                            f"http://127.0.0.1:{v19_port}/api/v1/icloud/photos/delete?password=v19-pw",
+                            data=json.dumps({"guids": ["PH-DEL-1", "PH-DEL-2"]}).encode("utf-8"),
+                            headers={"Content-Type": "application/json"},
+                            method="POST",
+                        ),
+                        timeout=5.0,
+                    )
+                    raise AssertionError("Expected 403 on PhotoKit denial")
+                except urllib.error.HTTPError as herr:
+                    assert herr.code == 403, herr.code
+                assert "PH-DEL-1" in v19_eng._photos_library_assets
+                assert os.path.exists(cached_conv_p1)
+                assert v19_eng.count_icloud_photos(source="photos_library") == 3
+
+                osa_mode["mode"] = "fail"
+                try:
+                    urllib.request.urlopen(
+                        urllib.request.Request(
+                            f"http://127.0.0.1:{v19_port}/api/v1/icloud/photos/PH-DEL-1?password=v19-pw",
+                            method="DELETE",
+                        ),
+                        timeout=5.0,
+                    )
+                    raise AssertionError("Expected 500 on PhotoKit error")
+                except urllib.error.HTTPError as herr:
+                    assert herr.code == 500, herr.code
+                assert v19_eng.count_icloud_photos(source="photos_library") == 3
+
+                # 3d. Photo batch delete success + cache purge + tombstone + SocketIO broadcast
+                osa_mode["mode"] = "ok"
+                osa_del_cmds.clear()
+                bcast_v19: List[Tuple[str, Any]] = []
+                orig_bcast_v19 = v19_eng.broadcast_socketio
+                v19_eng.broadcast_socketio = lambda ev, pl: bcast_v19.append((ev, pl))  # type: ignore[method-assign]
+                try:
+                    with urllib.request.urlopen(
+                        urllib.request.Request(
+                            f"http://127.0.0.1:{v19_port}/api/v1/icloud/photos/delete?password=v19-pw",
+                            data=json.dumps({"guids": ["PH-DEL-1", "PH-DEL-2"]}).encode("utf-8"),
+                            headers={"Content-Type": "application/json"},
+                            method="POST",
+                        ),
+                        timeout=5.0,
+                    ) as pd_resp:
+                        pd_json = json.loads(pd_resp.read().decode("utf-8"))
+                    assert pd_json["status"] == 200
+                    assert pd_json["data"]["deletedGuids"] == ["PH-DEL-1", "PH-DEL-2"]
+                    assert pd_json["data"]["total"] == 1
+                    assert len(osa_del_cmds) == 1, f"Batch delete must invoke osascript once: {osa_del_cmds}"
+                    assert osa_del_cmds[0][osa_del_cmds[0].index("--") + 1 :] == ["PH-DEL-1/L0/001", "PH-DEL-2/L0/001"]
+                    assert "PH-DEL-1" not in v19_eng._photos_library_assets
+                    assert "PH-DEL-1" not in v19_eng._photos_poster_cache
+                    assert not os.path.exists(cached_conv_p1), "Converted JPEG cache was not unlinked"
+                    assert not os.path.exists(cached_poster_p1), "Poster JPEG cache was not unlinked"
+                    assert os.path.exists(p1_file), "Original Photos Library file must NEVER be unlinked"
+                    assert v19_eng.count_icloud_photos(source="photos_library") == 1
+                    rem_photos = v19_eng.query_icloud_photos(limit=10, source="photos_library")
+                    assert [x["guid"] for x in rem_photos] == ["PH-DEL-3"], rem_photos
+                    assert any(
+                        ev == "icloud-photos-updated"
+                        and pl.get("total") == 1
+                        and pl.get("deletedGuids") == ["PH-DEL-1", "PH-DEL-2"]
+                        for ev, pl in bcast_v19
+                    ), bcast_v19
+
+                    # Single DELETE /api/v1/icloud/photos/<guid>
+                    with urllib.request.urlopen(
+                        urllib.request.Request(
+                            f"http://127.0.0.1:{v19_port}/api/v1/icloud/photos/PH-DEL-3?password=v19-pw",
+                            method="DELETE",
+                        ),
+                        timeout=5.0,
+                    ) as pd_single:
+                        pd_s_json = json.loads(pd_single.read().decode("utf-8"))
+                    assert pd_s_json["status"] == 200 and pd_s_json["data"]["total"] == 0
+                    assert v19_eng.count_icloud_photos(source="photos_library") == 0
+                finally:
+                    v19_eng.broadcast_socketio = orig_bcast_v19
+            finally:
+                os.path.expanduser = orig_expanduser  # type: ignore[assignment]
+        finally:
+            sys.platform = orig_plat_v19  # type: ignore[misc]
+            subprocess.run = orig_run_v19  # type: ignore[assignment]
+            v19_srv.shutdown()
+            v19_srv.server_close()
 
     info = engine.get_server_info()
     print(

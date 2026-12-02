@@ -1024,6 +1024,13 @@ ApplicationWindow {
         var c = Qt.createComponent("qrc:/RoundedCornerMask.qml")
         return c.status === Component.Ready ? c : null
     }
+    // Optional QtMultimedia video player loaded dynamically so Main.qml starts
+    // cleanly even when qml6-module-qtmultimedia is not installed.
+    readonly property Component videoPlayerComponent: {
+        if (!backend.multimediaSupported) return null
+        var c = Qt.createComponent("qrc:/VideoPlayerView.qml")
+        return c.status === Component.Ready ? c : null
+    }
     property bool photoViewerFullScreen: false
     property var photoViewerItems: []
     property int photoViewerIndex: 0
@@ -1052,19 +1059,39 @@ ApplicationWindow {
         return b
     }
 
+    function requestViewerAttachmentIfNeeded(cur) {
+        if (!cur || !cur.guid || cur.guid.length === 0 || !cur.canRequestAttachment) return
+        if (cur.localUrl && cur.localUrl.length > 0) return
+        if (cur.isCloudEvicted) {
+            backend.downloadCloudAttachment(cur.guid)
+            return
+        }
+        if (cur.isVideo) {
+            var streamUrl = backend.attachmentStreamUrl(cur.guid, cur.name || "")
+            if (streamUrl && streamUrl.length > 0) return
+        }
+        backend.openAttachment(cur.guid, cur.name || "")
+    }
+
     function openPhotoViewer(items, startIndex) {
         var list = []
         if (items && items.length !== undefined) {
             for (var i = 0; i < items.length; ++i) {
                 var it = items[i]
                 if (!it) continue
+                var itemMime = it.mimeType || it.mime || ""
+                var itemName = it.name || ("Photo " + (i + 1))
+                var itemIsVideo = Boolean(it.isVideo || it.mediaType === "video" || backend.isVideoAttachment(itemMime, itemName))
                 list.push({
                     guid: it.guid || "",
-                    name: it.name || ("Photo " + (i + 1)),
-                    mimeType: it.mimeType || "",
+                    name: itemName,
+                    mimeType: itemMime,
                     localUrl: it.localUrl || "",
-                    previewUrl: it.previewUrl || "",
+                    previewUrl: it.previewUrl || it.posterUrl || "",
+                    posterUrl: it.posterUrl || it.previewUrl || "",
                     sourceUrl: it.sourceUrl || "",
+                    isVideo: itemIsVideo,
+                    isIcloudPhoto: Boolean(it.isIcloudPhoto || it.source === "photos_library"),
                     isCloudEvicted: !!it.isCloudEvicted,
                     canUnpurge: it.canUnpurge !== false,
                     canRequestAttachment: !it.isCloudEvicted || it.canUnpurge !== false
@@ -1085,17 +1112,13 @@ ApplicationWindow {
                 photoViewerModal.forceActiveFocus()
             }
         })
-        var cur = list[idx]
-        if (cur && (!cur.localUrl || cur.localUrl.length === 0) && cur.guid && cur.guid.length > 0 && cur.canRequestAttachment) {
-            if (cur.isCloudEvicted) {
-                backend.downloadCloudAttachment(cur.guid)
-            } else {
-                backend.openAttachment(cur.guid, cur.name || "")
-            }
-        }
+        root.requestViewerAttachmentIfNeeded(list[idx])
     }
 
     function closePhotoViewer() {
+        if (videoPlayerLoader.item && typeof videoPlayerLoader.item.stopPlayback === "function") {
+            videoPlayerLoader.item.stopPlayback()
+        }
         root.showPhotoViewer = false
         root.photoViewerItems = []
         root.photoViewerIndex = 0
@@ -1110,34 +1133,46 @@ ApplicationWindow {
         if (!root.showPhotoViewer) return false
         var k = event.key
         var t = event.text || ""
+        var isCurVideo = Boolean(photoViewerModal.currentPhoto && photoViewerModal.currentPhoto.isVideo)
+        if (k === Qt.Key_Space) {
+            if (isCurVideo) {
+                if (videoPlayerLoader.item && typeof videoPlayerLoader.item.togglePlayPause === "function") {
+                    videoPlayerLoader.item.togglePlayPause()
+                }
+            } else {
+                root.nextPhotoInViewer()
+            }
+            event.accepted = true
+            return true
+        }
         if (k === Qt.Key_Left || k === Qt.Key_Up || k === Qt.Key_Backtab) {
             root.prevPhotoInViewer()
             event.accepted = true
             return true
         }
-        if (k === Qt.Key_Right || k === Qt.Key_Down || k === Qt.Key_Tab || k === Qt.Key_Space) {
+        if (k === Qt.Key_Right || k === Qt.Key_Down || k === Qt.Key_Tab) {
             root.nextPhotoInViewer()
             event.accepted = true
             return true
         }
-        if (k === Qt.Key_Plus || k === Qt.Key_Equal || t === "+" || t === "=") {
+        if (!isCurVideo && (k === Qt.Key_Plus || k === Qt.Key_Equal || t === "+" || t === "=")) {
             root.zoomPhotoViewer(0.25)
             event.accepted = true
             return true
         }
-        if (k === Qt.Key_Minus || k === Qt.Key_Underscore || t === "-" || t === "_") {
+        if (!isCurVideo && (k === Qt.Key_Minus || k === Qt.Key_Underscore || t === "-" || t === "_")) {
             root.zoomPhotoViewer(-0.25)
             event.accepted = true
             return true
         }
-        if (k === Qt.Key_0 || t === "0") {
+        if (!isCurVideo && (k === Qt.Key_0 || t === "0")) {
             root.photoViewerZoom = 1.0
             root.photoViewerPanX = 0
             root.photoViewerPanY = 0
             event.accepted = true
             return true
         }
-        if ((event.modifiers & Qt.ControlModifier) && k === Qt.Key_C) {
+        if (!isCurVideo && (event.modifiers & Qt.ControlModifier) && k === Qt.Key_C) {
             var cp = photoViewerModal.currentPhoto
             if (cp) {
                 backend.copyImageToClipboard(cp.localUrl || "", cp.guid || "")
@@ -1155,34 +1190,26 @@ ApplicationWindow {
 
     function prevPhotoInViewer() {
         if (!root.photoViewerItems || root.photoViewerItems.length <= 1) return
+        if (videoPlayerLoader.item && typeof videoPlayerLoader.item.stopPlayback === "function") {
+            videoPlayerLoader.item.stopPlayback()
+        }
         root.photoViewerIndex = (root.photoViewerIndex - 1 + root.photoViewerItems.length) % root.photoViewerItems.length
         root.photoViewerZoom = 1.0
         root.photoViewerPanX = 0
         root.photoViewerPanY = 0
-        var cur = root.photoViewerItems[root.photoViewerIndex]
-        if (cur && (!cur.localUrl || cur.localUrl.length === 0) && cur.guid && cur.guid.length > 0 && cur.canRequestAttachment) {
-            if (cur.isCloudEvicted) {
-                backend.downloadCloudAttachment(cur.guid)
-            } else {
-                backend.openAttachment(cur.guid, cur.name || "")
-            }
-        }
+        root.requestViewerAttachmentIfNeeded(root.photoViewerItems[root.photoViewerIndex])
     }
 
     function nextPhotoInViewer() {
         if (!root.photoViewerItems || root.photoViewerItems.length <= 1) return
+        if (videoPlayerLoader.item && typeof videoPlayerLoader.item.stopPlayback === "function") {
+            videoPlayerLoader.item.stopPlayback()
+        }
         root.photoViewerIndex = (root.photoViewerIndex + 1) % root.photoViewerItems.length
         root.photoViewerZoom = 1.0
         root.photoViewerPanX = 0
         root.photoViewerPanY = 0
-        var cur = root.photoViewerItems[root.photoViewerIndex]
-        if (cur && (!cur.localUrl || cur.localUrl.length === 0) && cur.guid && cur.guid.length > 0 && cur.canRequestAttachment) {
-            if (cur.isCloudEvicted) {
-                backend.downloadCloudAttachment(cur.guid)
-            } else {
-                backend.openAttachment(cur.guid, cur.name || "")
-            }
-        }
+        root.requestViewerAttachmentIfNeeded(root.photoViewerItems[root.photoViewerIndex])
     }
 
     function zoomPhotoViewer(delta) {
@@ -4703,7 +4730,7 @@ ApplicationWindow {
                                 return prefix.length === 16 && candidate.length >= 16 && candidate.substring(0, 16) === prefix
                             }
                             if (matchesGuid(modelData.attachmentGuid || "")) return true
-                            var lists = [modelData.imageAttachments, modelData.fileAttachments, modelData.attachments]
+                            var lists = [modelData.imageAttachments, modelData.videoAttachments, modelData.fileAttachments, modelData.attachments]
                             for (var li = 0; li < lists.length; ++li) {
                                 var arr = lists[li]
                                 if (!arr || !arr.length) continue
@@ -4720,16 +4747,19 @@ ApplicationWindow {
 
                         // Like iOS Messages: photos and up to three emoji sent without
                         // text are shown on their own, without a bubble.
+                        readonly property bool hasVideoAttachment: Boolean(modelData.videoAttachments && modelData.videoAttachments.length > 0)
                         readonly property bool hasCaptionText: {
                             var t = modelData.text || ""
                             if (t.length === 0) return false
-                            return !(modelData.hasImageAttachment && (t === "📷 Photo" || /^📷 \d+ Photos$/.test(t)))
+                            if (modelData.hasImageAttachment && (t === "📷 Photo" || /^📷 \d+ Photos$/.test(t))) return false
+                            if (hasVideoAttachment && (t === "🎬 Video" || t === "🎥 Video" || /^🎬 \d+ Videos$/.test(t))) return false
+                            return true
                         }
                         readonly property bool hasNonImageContent: Boolean(modelData.hasFileAttachment || liveHasPreview || isInvisibleInkMsg
                                                                          || (modelData.verificationCode || "").length > 0
                                                                          || (modelData.attachments || []).some(function(a) { return a.isAudio === true }))
-                        readonly property bool isBubblelessMedia: Boolean(modelData.hasImageAttachment) && !hasCaptionText && !hasNonImageContent
-                        readonly property int jumboEmojiCount: (!modelData.hasImageAttachment && !hasNonImageContent)
+                        readonly property bool isBubblelessMedia: Boolean(modelData.hasImageAttachment || hasVideoAttachment) && !hasCaptionText && !hasNonImageContent
+                        readonly property int jumboEmojiCount: (!modelData.hasImageAttachment && !hasVideoAttachment && !hasNonImageContent)
                                                                ? backend.jumboEmojiCount(modelData.text || "") : 0
                         readonly property bool isBubbleless: isBubblelessMedia || jumboEmojiCount > 0
 
@@ -5651,6 +5681,137 @@ ApplicationWindow {
                                             }
                                         }
 
+
+                                        // Inline Video Attachment Cards (supports 1..N videos per message)
+                                        Repeater {
+                                            id: videoAttachmentRepeater
+                                            model: (msgDelegate.modelData.videoAttachments && msgDelegate.modelData.videoAttachments.length > 0)
+                                                   ? msgDelegate.modelData.videoAttachments
+                                                   : []
+                                            delegate: Rectangle {
+                                                id: inlineVideoCard
+                                                objectName: "inlineVideoAttachmentCard"
+                                                required property var modelData
+                                                required property int index
+                                                readonly property string resolvedVidUrl: msgDelegate.resolveAttachmentUrl(modelData.guid || "", modelData.localUrl || "")
+                                                readonly property string resolvedPosterUrl: modelData.posterUrl || ""
+                                                width: Math.min(msgDelegate.isBubblelessMedia ? 320 : 280, bubbleContent.maxTextW + (msgDelegate.isBubblelessMedia ? 0 : 28))
+                                                height: 190
+                                                radius: msgDelegate.isBubblelessMedia ? 16 : 10
+                                                color: theme.darkerBackground
+                                                border.width: 1
+                                                border.color: theme.subtleBorder
+                                                clip: true
+
+                                                Image {
+                                                    id: inlineVideoPoster
+                                                    anchors.fill: parent
+                                                    source: parent.resolvedPosterUrl
+                                                    fillMode: Image.PreserveAspectCrop
+                                                    asynchronous: true
+                                                    cache: true
+                                                    autoTransform: true
+                                                    visible: parent.resolvedPosterUrl.length > 0 && status === Image.Ready
+                                                }
+
+                                                // Subtle dark scrim for contrast over poster
+                                                Rectangle {
+                                                    anchors.fill: parent
+                                                    color: inlineVideoPoster.visible ? Qt.rgba(0, 0, 0, 0.25) : "transparent"
+                                                }
+
+                                                // Centered play badge
+                                                Rectangle {
+                                                    anchors.centerIn: parent
+                                                    width: 52
+                                                    height: 52
+                                                    radius: 26
+                                                    color: theme.overlayBackground
+                                                    border.width: 2
+                                                    border.color: theme.accent
+                                                    Text {
+                                                        anchors.centerIn: parent
+                                                        anchors.horizontalCenterOffset: 2
+                                                        text: "▶"
+                                                        font.pixelSize: 20
+                                                        color: theme.brightForeground
+                                                    }
+                                                }
+
+                                                // Bottom filename pill
+                                                Rectangle {
+                                                    anchors.left: parent.left
+                                                    anchors.right: parent.right
+                                                    anchors.bottom: parent.bottom
+                                                    anchors.margins: 8
+                                                    height: 26
+                                                    radius: 8
+                                                    color: theme.overlayBackground
+                                                    border.width: 1
+                                                    border.color: theme.subtleBorder
+
+                                                    Text {
+                                                        anchors.fill: parent
+                                                        anchors.leftMargin: 10
+                                                        anchors.rightMargin: 10
+                                                        text: "🎬 " + (modelData.name || i18n.tr("Video"))
+                                                        textFormat: Text.PlainText
+                                                        font.pixelSize: theme.fontSize - 3
+                                                        font.bold: true
+                                                        color: theme.brightForeground
+                                                        verticalAlignment: Text.AlignVCenter
+                                                        elide: Text.ElideMiddle
+                                                    }
+                                                }
+
+                                                MouseArea {
+                                                    anchors.fill: parent
+                                                    acceptedButtons: Qt.LeftButton | Qt.RightButton
+                                                    cursorShape: Qt.PointingHandCursor
+                                                    onClicked: function(mouse) {
+                                                        if (mouse.button === Qt.RightButton) {
+                                                            var mg = msgDelegate.modelData.guid
+                                                            var reopen = root.pinnedActionMessageGuid !== mg || root.pinnedActionAttachmentGuid !== (modelData.guid || "")
+                                                            root.pinnedActionMessageGuid = reopen ? mg : ""
+                                                            root.pinnedActionAttachmentGuid = reopen ? (modelData.guid || "") : ""
+                                                            return
+                                                        }
+                                                        if (mouse.modifiers & Qt.ShiftModifier) {
+                                                            root.clearActionMenu()
+                                                            root.selectMessageRangeTo(msgDelegate.index)
+                                                            return
+                                                        }
+                                                        if (mouse.modifiers & Qt.ControlModifier) {
+                                                            root.clearActionMenu()
+                                                            root.toggleMessageSelected(msgDelegate.modelData.guid)
+                                                            return
+                                                        }
+                                                        var rawList = videoAttachmentRepeater.model || []
+                                                        var resolvedList = []
+                                                        for (var k = 0; k < rawList.length; ++k) {
+                                                            var entry = rawList[k]
+                                                            var eg = entry.guid || ""
+                                                            resolvedList.push({
+                                                                guid: eg,
+                                                                name: entry.name || ("Video " + (k + 1)),
+                                                                mimeType: entry.mime || entry.mimeType || "",
+                                                                localUrl: msgDelegate.resolveAttachmentUrl(eg, entry.localUrl || ""),
+                                                                posterUrl: entry.posterUrl || "",
+                                                                previewUrl: entry.posterUrl || "",
+                                                                isVideo: true
+                                                            })
+                                                        }
+                                                        root.openPhotoViewer(resolvedList, index)
+                                                    }
+                                                    onDoubleClicked: {
+                                                        var cGuid = backend.selectedChatGuid
+                                                        var mGuid = msgDelegate.modelData.guid
+                                                        root.clearActionMenu()
+                                                        backend.sendReaction(cGuid, mGuid, "❤️")
+                                                    }
+                                                }
+                                            }
+                                        }
 
                                         // Inline Voice Memo Waveform Player
                                         Repeater {
@@ -7855,6 +8016,11 @@ ApplicationWindow {
             onActivated: noteDetailWindow.close()
         }
 
+        ThemedConfirmPopup {
+            id: noteDetailConfirmPopup
+            objectName: "noteDetailConfirmPopup"
+        }
+
         Connections {
             target: backend
             function onSendingMessageChanged() {
@@ -8010,12 +8176,13 @@ ApplicationWindow {
                     }
                 }
 
-                Button {
+                ThemedButton {
                     id: noteDetailFullScreenBtn
                     objectName: "noteDetailFullScreenBtn"
                     Layout.preferredWidth: implicitWidth
                     Layout.minimumWidth: implicitWidth
                     Layout.alignment: Qt.AlignVCenter
+                    active: noteDetailWindow.isFullScreen
                     text: noteDetailWindow.isFullScreen ? ("🗗 " + i18n.tr("Compact")) : ("⛶ " + i18n.tr("Full Screen"))
                     onClicked: noteDetailWindow.isFullScreen = !noteDetailWindow.isFullScreen
                 }
@@ -8101,7 +8268,8 @@ ApplicationWindow {
                     elide: Text.ElideRight
                 }
 
-                Button {
+                ThemedButton {
+                    compact: true
                     text: i18n.tr("Reload Latest")
                     onClicked: {
                         if (noteDetailWindow.noteHasServerConflict || noteDetailWindow.noteConflictServerRevision > noteDetailWindow.noteRevision) {
@@ -8156,7 +8324,8 @@ ApplicationWindow {
                     }
                 }
 
-                Button {
+                ThemedButton {
+                    compact: true
                     text: i18n.tr("Save as Copy")
                     onClicked: {
                         var prevId = noteDetailWindow.noteId
@@ -8194,7 +8363,9 @@ ApplicationWindow {
                     }
                 }
 
-                Button {
+                ThemedButton {
+                    compact: true
+                    variant: "danger"
                     text: i18n.tr("Overwrite")
                     onClicked: {
                         var deletedOnServer = (noteDetailWindow.noteHasServerConflict && noteDetailWindow.noteConflictServerRevision <= 0)
@@ -8252,7 +8423,8 @@ ApplicationWindow {
                 Layout.fillWidth: true
                 spacing: 8
 
-                Button {
+                ThemedButton {
+                    variant: "primary"
                     text: "💾 " + i18n.tr("Save Note")
                     onClicked: {
                         var isCopy = false
@@ -8339,7 +8511,7 @@ ApplicationWindow {
                     }
                 }
 
-                Button {
+                ThemedButton {
                     Layout.maximumWidth: 220
                     text: {
                         var recipient = noteDetailWindow.targetChatTitle.trim()
@@ -8365,7 +8537,7 @@ ApplicationWindow {
                     }
                 }
 
-                Button {
+                ThemedButton {
                     text: "📋 " + i18n.tr("Copy Text")
                     onClicked: {
                         var textToCopy = noteDetailTitleInput.text.trim()
@@ -8378,46 +8550,61 @@ ApplicationWindow {
 
                 Item { Layout.fillWidth: true }
 
-                Button {
+                ThemedButton {
+                    id: noteDetailDeleteBtn
+                    objectName: "noteDetailDeleteBtn"
+                    variant: "danger"
                     text: "🗑 " + i18n.tr("Delete")
                     enabled: noteDetailWindow.noteId !== ""
                     onClicked: {
                         if (noteDetailWindow.noteId === "") return
                         var deletedId = noteDetailWindow.noteId
-                        backend.deleteIcloudNote(deletedId)
-                        noteDetailWindow.noteId = ""
-                        noteDetailWindow.noteSyncSource = "local_hub"
-                        noteDetailWindow.noteRevision = 0
-                        noteDetailWindow.noteMutationSeq = 0
-                        noteDetailWindow.noteConflictServerRevision = 0
-                        noteDetailWindow.noteHasServerConflict = false
-                        noteDetailWindow.pendingHubConflictPrompt = false
-                        noteDetailTitleInput.text = ""
-                        noteDetailFolderInput.text = "Notes"
-                        noteDetailBodyInput.text = ""
-                        noteDetailWindow.loadedTitle = ""
-                        noteDetailWindow.loadedFolder = "Notes"
-                        noteDetailWindow.loadedBody = ""
-                        if (icloudNotesPopup.selectedNoteId === deletedId) {
-                            icloudNotesPopup.selectedNoteId = ""
-                            icloudNotesPopup.selectedNoteSyncSource = "local_hub"
-                            icloudNotesPopup.selectedNoteRevision = 0
-                            icloudNotesPopup.selectedNoteMutationSeq = 0
-                            icloudNotesPopup.selectedNoteConflictServerRevision = 0
-                            icloudNotesPopup.selectedNoteHasServerConflict = false
-                            icloudNotesPopup.pendingDetailConflictPrompt = false
-                            noteTitleInput.text = ""
-                            noteFolderInput.text = "Notes"
-                            noteBodyInput.text = ""
-                            icloudNotesPopup.loadedTitle = ""
-                            icloudNotesPopup.loadedFolder = "Notes"
-                            icloudNotesPopup.loadedBody = ""
-                        }
-                        noteDetailWindow.close()
+                        var noteTitle = noteDetailTitleInput.text.trim() || i18n.tr("Untitled Note")
+                        var isIcloud = noteDetailWindow.noteSyncSource === "apple_notes_ro"
+                        var bodyMsg = isIcloud
+                                      ? i18n.tr("Delete "%1"? This moves the iCloud Note to Recently Deleted across your Apple devices.").arg(noteTitle)
+                                      : i18n.tr("Delete "%1" from Local Hub Notes?").arg(noteTitle)
+                        noteDetailConfirmPopup.ask(
+                            "🗑 " + i18n.tr("Delete Note?"),
+                            bodyMsg,
+                            "🗑 " + i18n.tr("Delete Note"),
+                            function() {
+                                backend.deleteIcloudNote(deletedId)
+                                noteDetailWindow.noteId = ""
+                                noteDetailWindow.noteSyncSource = "local_hub"
+                                noteDetailWindow.noteRevision = 0
+                                noteDetailWindow.noteMutationSeq = 0
+                                noteDetailWindow.noteConflictServerRevision = 0
+                                noteDetailWindow.noteHasServerConflict = false
+                                noteDetailWindow.pendingHubConflictPrompt = false
+                                noteDetailTitleInput.text = ""
+                                noteDetailFolderInput.text = "Notes"
+                                noteDetailBodyInput.text = ""
+                                noteDetailWindow.loadedTitle = ""
+                                noteDetailWindow.loadedFolder = "Notes"
+                                noteDetailWindow.loadedBody = ""
+                                if (icloudNotesPopup.selectedNoteId === deletedId) {
+                                    icloudNotesPopup.selectedNoteId = ""
+                                    icloudNotesPopup.selectedNoteSyncSource = "local_hub"
+                                    icloudNotesPopup.selectedNoteRevision = 0
+                                    icloudNotesPopup.selectedNoteMutationSeq = 0
+                                    icloudNotesPopup.selectedNoteConflictServerRevision = 0
+                                    icloudNotesPopup.selectedNoteHasServerConflict = false
+                                    icloudNotesPopup.pendingDetailConflictPrompt = false
+                                    noteTitleInput.text = ""
+                                    noteFolderInput.text = "Notes"
+                                    noteBodyInput.text = ""
+                                    icloudNotesPopup.loadedTitle = ""
+                                    icloudNotesPopup.loadedFolder = "Notes"
+                                    icloudNotesPopup.loadedBody = ""
+                                }
+                                noteDetailWindow.close()
+                            }
+                        )
                     }
                 }
 
-                Button {
+                ThemedButton {
                     text: i18n.tr("Close")
                     onClicked: noteDetailWindow.close()
                 }
@@ -8622,10 +8809,11 @@ ApplicationWindow {
                         notesListView.positionViewAtBeginning()
                     }
                 }
-                Button {
+                ThemedButton {
+                    variant: "primary"
                     text: icloudNotesPopup.width < 660 ? "+" : ("+ " + i18n.tr("New Note"))
-                    leftPadding: 8
-                    rightPadding: 8
+                    leftPadding: 10
+                    rightPadding: 10
                     onClicked: {
                         icloudNotesPopup.selectedNoteId = ""
                         icloudNotesPopup.selectedNoteSyncSource = "local_hub"
@@ -8646,20 +8834,22 @@ ApplicationWindow {
                         noteTitleInput.forceActiveFocus()
                     }
                 }
-                Button {
+                ThemedButton {
                     id: notesFullScreenBtn
                     objectName: "notesFullScreenBtn"
-                    leftPadding: 8
-                    rightPadding: 8
+                    active: icloudNotesPopup.isFullScreen
+                    leftPadding: 10
+                    rightPadding: 10
                     text: icloudNotesPopup.width < 660
                           ? (icloudNotesPopup.isFullScreen ? "🗗" : "⛶")
                           : (icloudNotesPopup.isFullScreen ? ("🗗 " + i18n.tr("Compact")) : ("⛶ " + i18n.tr("Full Screen")))
                     onClicked: icloudNotesPopup.isFullScreen = !icloudNotesPopup.isFullScreen
                 }
-                Button {
+                ThemedButton {
+                    variant: "close"
                     text: "✕"
-                    leftPadding: 8
-                    rightPadding: 8
+                    leftPadding: 10
+                    rightPadding: 10
                     onClicked: icloudNotesPopup.close()
                 }
             }
@@ -8860,16 +9050,11 @@ ApplicationWindow {
                                 }
                             }
 
-                            Button {
+                            ThemedButton {
                                 id: notePopOutBtn
                                 objectName: "notePopOutBtn"
                                 Layout.alignment: Qt.AlignVCenter
-                                implicitHeight: 30
-                                topPadding: 4
-                                bottomPadding: 4
-                                leftPadding: 10
-                                rightPadding: 10
-                                font.pixelSize: theme.fontSize - 2
+                                compact: true
                                 text: "⤢ " + i18n.tr("Pop Out")
                                 enabled: icloudNotesPopup.selectedNoteId !== "" || noteTitleInput.text.trim().length > 0 || noteBodyInput.text.trim().length > 0
                                 onClicked: icloudNotesPopup.popOutCurrentNote()
@@ -8970,7 +9155,8 @@ ApplicationWindow {
                                 elide: Text.ElideRight
                             }
 
-                            Button {
+                            ThemedButton {
+                                compact: true
                                 text: i18n.tr("Reload Server")
                                 onClicked: {
                                     if (icloudNotesPopup.selectedNoteHasServerConflict ||
@@ -9026,7 +9212,8 @@ ApplicationWindow {
                                 }
                             }
 
-                            Button {
+                            ThemedButton {
+                                compact: true
                                 text: i18n.tr("Save as Copy")
                                 onClicked: {
                                     var prevId = icloudNotesPopup.selectedNoteId
@@ -9066,7 +9253,9 @@ ApplicationWindow {
                                 }
                             }
 
-                            Button {
+                            ThemedButton {
+                                compact: true
+                                variant: "danger"
                                 text: i18n.tr("Overwrite Server")
                                 onClicked: {
                                     var deletedOnServer = (icloudNotesPopup.selectedNoteHasServerConflict && icloudNotesPopup.selectedNoteConflictServerRevision <= 0)
@@ -9125,13 +9314,9 @@ ApplicationWindow {
                             Layout.fillWidth: true
                             spacing: 6
 
-                            Button {
-                                implicitHeight: 30
-                                topPadding: 4
-                                bottomPadding: 4
-                                leftPadding: 8
-                                rightPadding: 8
-                                font.pixelSize: theme.fontSize - 2
+                            ThemedButton {
+                                compact: true
+                                variant: "primary"
                                 text: "💾 " + i18n.tr("Save")
                                 onClicked: {
                                     var isCopy = false
@@ -9220,13 +9405,8 @@ ApplicationWindow {
                                 }
                             }
 
-                            Button {
-                                implicitHeight: 30
-                                topPadding: 4
-                                bottomPadding: 4
-                                leftPadding: 8
-                                rightPadding: 8
-                                font.pixelSize: theme.fontSize - 2
+                            ThemedButton {
+                                compact: true
                                 text: noteSideDetailPane.width < 460 ? ("📤 " + i18n.tr("Send")) : ("📤 " + i18n.tr("Send to Chat"))
                                 enabled: backend.selectedChatGuid !== "" && (noteTitleInput.text.trim().length > 0 || noteBodyInput.text.trim().length > 0)
                                 onClicked: {
@@ -9239,13 +9419,8 @@ ApplicationWindow {
                                 }
                             }
 
-                            Button {
-                                implicitHeight: 30
-                                topPadding: 4
-                                bottomPadding: 4
-                                leftPadding: 8
-                                rightPadding: 8
-                                font.pixelSize: theme.fontSize - 2
+                            ThemedButton {
+                                compact: true
                                 text: "📋 " + i18n.tr("Copy")
                                 enabled: noteTitleInput.text.trim().length > 0 || noteBodyInput.text.trim().length > 0
                                 onClicked: {
@@ -9259,50 +9434,58 @@ ApplicationWindow {
 
                             Item { Layout.fillWidth: true }
 
-                            Button {
+                            ThemedButton {
                                 id: noteDeleteBtn
                                 objectName: "noteDeleteBtn"
-                                implicitHeight: 30
-                                topPadding: 4
-                                bottomPadding: 4
-                                leftPadding: 8
-                                rightPadding: 8
-                                font.pixelSize: theme.fontSize - 2
+                                compact: true
+                                variant: "danger"
                                 text: "🗑 " + i18n.tr("Delete")
                                 enabled: icloudNotesPopup.selectedNoteId !== ""
                                 onClicked: {
                                     if (icloudNotesPopup.selectedNoteId === "") return
                                     var deletedPopupId = icloudNotesPopup.selectedNoteId
-                                    backend.deleteIcloudNote(deletedPopupId)
-                                    icloudNotesPopup.selectedNoteId = ""
-                                    icloudNotesPopup.selectedNoteSyncSource = "local_hub"
-                                    icloudNotesPopup.selectedNoteRevision = 0
-                                    icloudNotesPopup.selectedNoteMutationSeq = 0
-                                    icloudNotesPopup.selectedNoteConflictServerRevision = 0
-                                    icloudNotesPopup.selectedNoteHasServerConflict = false
-                                    icloudNotesPopup.pendingDetailConflictPrompt = false
-                                    noteTitleInput.text = ""
-                                    noteFolderInput.text = "Notes"
-                                    noteBodyInput.text = ""
-                                    icloudNotesPopup.loadedTitle = ""
-                                    icloudNotesPopup.loadedFolder = "Notes"
-                                    icloudNotesPopup.loadedBody = ""
-                                    if (noteDetailWindow.noteId === deletedPopupId) {
-                                        noteDetailWindow.noteId = ""
-                                        noteDetailWindow.noteSyncSource = "local_hub"
-                                        noteDetailWindow.noteRevision = 0
-                                        noteDetailWindow.noteMutationSeq = 0
-                                        noteDetailWindow.noteConflictServerRevision = 0
-                                        noteDetailWindow.noteHasServerConflict = false
-                                        noteDetailWindow.pendingHubConflictPrompt = false
-                                        noteDetailTitleInput.text = ""
-                                        noteDetailFolderInput.text = "Notes"
-                                        noteDetailBodyInput.text = ""
-                                        noteDetailWindow.loadedTitle = ""
-                                        noteDetailWindow.loadedFolder = "Notes"
-                                        noteDetailWindow.loadedBody = ""
-                                        noteDetailWindow.close()
-                                    }
+                                    var noteTitle = noteTitleInput.text.trim() || i18n.tr("Untitled Note")
+                                    var isIcloud = icloudNotesPopup.selectedNoteSyncSource === "apple_notes_ro"
+                                    var bodyMsg = isIcloud
+                                                  ? i18n.tr("Delete "%1"? This moves the iCloud Note to Recently Deleted across your Apple devices.").arg(noteTitle)
+                                                  : i18n.tr("Delete "%1" from Local Hub Notes?").arg(noteTitle)
+                                    rootConfirmPopup.ask(
+                                        "🗑 " + i18n.tr("Delete Note?"),
+                                        bodyMsg,
+                                        "🗑 " + i18n.tr("Delete Note"),
+                                        function() {
+                                            backend.deleteIcloudNote(deletedPopupId)
+                                            icloudNotesPopup.selectedNoteId = ""
+                                            icloudNotesPopup.selectedNoteSyncSource = "local_hub"
+                                            icloudNotesPopup.selectedNoteRevision = 0
+                                            icloudNotesPopup.selectedNoteMutationSeq = 0
+                                            icloudNotesPopup.selectedNoteConflictServerRevision = 0
+                                            icloudNotesPopup.selectedNoteHasServerConflict = false
+                                            icloudNotesPopup.pendingDetailConflictPrompt = false
+                                            noteTitleInput.text = ""
+                                            noteFolderInput.text = "Notes"
+                                            noteBodyInput.text = ""
+                                            icloudNotesPopup.loadedTitle = ""
+                                            icloudNotesPopup.loadedFolder = "Notes"
+                                            icloudNotesPopup.loadedBody = ""
+                                            if (noteDetailWindow.noteId === deletedPopupId) {
+                                                noteDetailWindow.noteId = ""
+                                                noteDetailWindow.noteSyncSource = "local_hub"
+                                                noteDetailWindow.noteRevision = 0
+                                                noteDetailWindow.noteMutationSeq = 0
+                                                noteDetailWindow.noteConflictServerRevision = 0
+                                                noteDetailWindow.noteHasServerConflict = false
+                                                noteDetailWindow.pendingHubConflictPrompt = false
+                                                noteDetailTitleInput.text = ""
+                                                noteDetailFolderInput.text = "Notes"
+                                                noteDetailBodyInput.text = ""
+                                                noteDetailWindow.loadedTitle = ""
+                                                noteDetailWindow.loadedFolder = "Notes"
+                                                noteDetailWindow.loadedBody = ""
+                                                noteDetailWindow.close()
+                                            }
+                                        }
+                                    )
                                 }
                             }
                         }
@@ -9316,7 +9499,8 @@ ApplicationWindow {
                 objectName: "notesPaginationBar"
                 Layout.fillWidth: true
                 spacing: 8
-                Button {
+                ThemedButton {
+                    compact: true
                     text: "‹ Prev"
                     enabled: icloudNotesPopup.notesPage > 0
                     onClicked: {
@@ -9341,7 +9525,8 @@ ApplicationWindow {
                     color: theme.darkForeground
                     elide: Text.ElideRight
                 }
-                Button {
+                ThemedButton {
+                    compact: true
                     text: "Next ›"
                     enabled: (icloudNotesPopup.notesPage + 1) < icloudNotesPopup.notesPageCount
                     onClicked: {
@@ -9411,50 +9596,18 @@ ApplicationWindow {
                         eventsListView.positionViewAtBeginning()
                     }
                 }
-                Button {
+                ThemedButton {
                     id: calendarFullScreenBtn
                     objectName: "calendarFullScreenBtn"
-                    leftPadding: 12
-                    rightPadding: 12
-                    implicitHeight: 32
+                    active: icloudCalendarPopup.isFullScreen
                     text: icloudCalendarPopup.width < 640
                           ? (icloudCalendarPopup.isFullScreen ? "🗗" : "⛶")
                           : (icloudCalendarPopup.isFullScreen ? ("🗗 " + i18n.tr("Compact")) : ("⛶ " + i18n.tr("Full Screen")))
-                    contentItem: Text {
-                        text: parent.text
-                        font.pixelSize: theme.fontSize - 2
-                        font.bold: true
-                        color: theme.brightForeground
-                        horizontalAlignment: Text.AlignHCenter
-                        verticalAlignment: Text.AlignVCenter
-                    }
-                    background: Rectangle {
-                        radius: 16
-                        color: parent.hovered ? theme.selection : theme.lighterBackground
-                        border.width: 1
-                        border.color: icloudCalendarPopup.isFullScreen ? theme.accent : theme.subtleBorder
-                    }
                     onClicked: icloudCalendarPopup.isFullScreen = !icloudCalendarPopup.isFullScreen
                 }
-                Button {
-                    leftPadding: 12
-                    rightPadding: 12
-                    implicitHeight: 32
+                ThemedButton {
+                    variant: "close"
                     text: "✕"
-                    contentItem: Text {
-                        text: parent.text
-                        font.pixelSize: theme.fontSize - 1
-                        font.bold: true
-                        color: parent.hovered ? "#ffffff" : theme.brightForeground
-                        horizontalAlignment: Text.AlignHCenter
-                        verticalAlignment: Text.AlignVCenter
-                    }
-                    background: Rectangle {
-                        radius: 16
-                        color: parent.hovered ? "#c53b53" : theme.lighterBackground
-                        border.width: 1
-                        border.color: parent.hovered ? "#f7768e" : theme.subtleBorder
-                    }
                     onClicked: icloudCalendarPopup.close()
                 }
             }
@@ -9505,25 +9658,8 @@ ApplicationWindow {
                         }
                     }
 
-                    Button {
-                        implicitHeight: 34
-                        leftPadding: 12
-                        rightPadding: 12
+                    ThemedButton {
                         text: "+1h"
-                        contentItem: Text {
-                            text: parent.text
-                            font.pixelSize: theme.fontSize - 2
-                            font.bold: true
-                            color: theme.brightForeground
-                            horizontalAlignment: Text.AlignHCenter
-                            verticalAlignment: Text.AlignVCenter
-                        }
-                        background: Rectangle {
-                            radius: 17
-                            color: parent.hovered ? theme.selection : theme.lighterBackground
-                            border.width: 1
-                            border.color: theme.subtleBorder
-                        }
                         onClicked: {
                             if (eventTitleInput.text.trim().length === 0) return
                             var now = Date.now()
@@ -9532,23 +9668,9 @@ ApplicationWindow {
                         }
                     }
 
-                    Button {
-                        implicitHeight: 34
-                        leftPadding: 14
-                        rightPadding: 14
+                    ThemedButton {
+                        variant: "primary"
                         text: "+ " + i18n.tr("Add Event")
-                        contentItem: Text {
-                            text: parent.text
-                            font.pixelSize: theme.fontSize - 2
-                            font.bold: true
-                            color: theme.onAccent
-                            horizontalAlignment: Text.AlignHCenter
-                            verticalAlignment: Text.AlignVCenter
-                        }
-                        background: Rectangle {
-                            radius: 17
-                            color: parent.hovered ? Qt.lighter(theme.accent, 1.1) : theme.accent
-                        }
                         onClicked: {
                             if (eventTitleInput.text.trim().length === 0) return
                             var now = Date.now()
@@ -9624,7 +9746,8 @@ ApplicationWindow {
                             }
                         }
 
-                        Button {
+                        ThemedButton {
+                            compact: true
                             text: "📤 " + i18n.tr("Share")
                             enabled: backend.selectedChatGuid !== ""
                             onClicked: {
@@ -9635,11 +9758,30 @@ ApplicationWindow {
                             }
                         }
 
-                        Button {
+                        ThemedButton {
+                            objectName: "calendarEventDeleteBtn"
+                            compact: true
+                            variant: "danger"
                             text: "🗑"
-                            enabled: !!modelData.id && modelData.syncSource !== "apple_calendar_ro"
+                            enabled: !!modelData.id
+                            ToolTip.visible: hovered
+                            ToolTip.text: i18n.tr("Delete Event")
                             onClicked: {
-                                if (modelData.id && modelData.syncSource !== "apple_calendar_ro") backend.deleteIcloudEvent(modelData.id)
+                                if (!modelData.id) return
+                                var eventId = modelData.id
+                                var eventTitle = modelData.title || i18n.tr("Untitled Event")
+                                var isIcloud = modelData.syncSource === "apple_calendar_ro"
+                                var bodyMsg = isIcloud
+                                              ? i18n.tr("Delete "%1" from iCloud Calendar? This removes the event across your Apple devices.").arg(eventTitle)
+                                              : i18n.tr("Delete "%1" from Calendar?").arg(eventTitle)
+                                rootConfirmPopup.ask(
+                                    "🗑 " + i18n.tr("Delete Event?"),
+                                    bodyMsg,
+                                    "🗑 " + i18n.tr("Delete Event"),
+                                    function() {
+                                        backend.deleteIcloudEvent(eventId)
+                                    }
+                                )
                             }
                         }
                     }
@@ -9651,7 +9793,8 @@ ApplicationWindow {
                 objectName: "eventsPaginationBar"
                 Layout.fillWidth: true
                 spacing: 8
-                Button {
+                ThemedButton {
+                    compact: true
                     text: "‹ Prev"
                     enabled: icloudCalendarPopup.eventsPage > 0
                     onClicked: {
@@ -9669,7 +9812,8 @@ ApplicationWindow {
                     color: theme.darkForeground
                     elide: Text.ElideRight
                 }
-                Button {
+                ThemedButton {
+                    compact: true
                     text: "Next ›"
                     enabled: (icloudCalendarPopup.eventsPage + 1) < icloudCalendarPopup.eventsPageCount
                     onClicked: {
@@ -9712,18 +9856,30 @@ ApplicationWindow {
 
         function openImageGalleryFromPhotos(clickedIndex) {
             var allItems = backend.icloudPhotos || []
-            var imagesOnly = []
+            var viewerItems = []
             var mappedIndex = 0
             for (var i = 0; i < allItems.length; ++i) {
                 var item = allItems[i]
-                var itemIsVid = Boolean(item && (item.isVideo || item.mediaType === "video"))
-                if (itemIsVid) continue
-                if (i === clickedIndex) mappedIndex = imagesOnly.length
-                imagesOnly.push(item)
+                if (!item) continue
+                var itemIsVid = Boolean(item.isVideo || item.mediaType === "video")
+                if (i === clickedIndex) mappedIndex = viewerItems.length
+                viewerItems.push({
+                    guid: item.guid || "",
+                    name: item.name || (itemIsVid ? ("Video " + (i + 1)) : ("Photo " + (i + 1))),
+                    mimeType: item.mimeType || item.mime || "",
+                    localUrl: item.localUrl || "",
+                    previewUrl: item.previewUrl || "",
+                    posterUrl: item.posterUrl || item.previewUrl || "",
+                    sourceUrl: item.sourceUrl || "",
+                    isVideo: itemIsVid,
+                    isIcloudPhoto: true,
+                    isCloudEvicted: !!item.isCloudEvicted,
+                    canUnpurge: item.canUnpurge !== false
+                })
             }
-            if (imagesOnly.length === 0) return
+            if (viewerItems.length === 0) return
             icloudPhotosPopup.close()
-            root.openPhotoViewer(imagesOnly, mappedIndex)
+            root.openPhotoViewer(viewerItems, mappedIndex)
         }
         background: Rectangle {
             color: theme.darkBackground
@@ -9776,9 +9932,7 @@ ApplicationWindow {
                         backend.icloudPhotosPageSize = chosen
                     }
                 }
-                Button {
-                    leftPadding: 8
-                    rightPadding: 8
+                ThemedButton {
                     text: backend.icloudPhotosSyncing
                           ? (icloudPhotosPopup.width < 680 ? "⏳" : ("⏳ " + i18n.tr("Syncing...")))
                           : (icloudPhotosPopup.width < 680 ? ("⬇ " + i18n.tr("Sync")) : ("⬇ " + i18n.tr("Sync All")))
@@ -9788,25 +9942,21 @@ ApplicationWindow {
                         backend.syncIcloudPhotos()
                     }
                 }
-                Button {
-                    leftPadding: 8
-                    rightPadding: 8
+                ThemedButton {
                     text: icloudPhotosPopup.width < 680 ? "🔄" : ("🔄 " + i18n.tr("Refresh"))
                     onClicked: backend.fetchIcloudPhotos(backend.icloudPhotosPage, false, true)
                 }
-                Button {
+                ThemedButton {
                     id: photosFullScreenBtn
                     objectName: "photosFullScreenBtn"
-                    leftPadding: 8
-                    rightPadding: 8
+                    active: icloudPhotosPopup.isFullScreen
                     text: icloudPhotosPopup.width < 680
                           ? (icloudPhotosPopup.isFullScreen ? "🗗" : "⛶")
                           : (icloudPhotosPopup.isFullScreen ? ("🗗 " + i18n.tr("Compact")) : ("⛶ " + i18n.tr("Full Screen")))
                     onClicked: icloudPhotosPopup.isFullScreen = !icloudPhotosPopup.isFullScreen
                 }
-                Button {
-                    leftPadding: 8
-                    rightPadding: 8
+                ThemedButton {
+                    variant: "close"
                     text: "✕"
                     onClicked: icloudPhotosPopup.close()
                 }
@@ -9965,13 +10115,8 @@ ApplicationWindow {
                                 anchors.fill: parent
                                 cursorShape: Qt.PointingHandCursor
                                 onClicked: {
-                                    var isVid = Boolean(modelData.isVideo) || modelData.mediaType === "video"
                                     if (modelData.guid && !modelData.isCloudEvicted) {
-                                        if (isVid) {
-                                            backend.openAttachment(modelData.guid, modelData.name || "video.mov")
-                                        } else {
-                                            icloudPhotosPopup.openImageGalleryFromPhotos(index)
-                                        }
+                                        icloudPhotosPopup.openImageGalleryFromPhotos(index)
                                     } else if (modelData.guid && modelData.isCloudEvicted && modelData.canUnpurge !== false) {
                                         root.showToast("☁ " + i18n.tr("Requesting iCloud download..."))
                                         backend.downloadCloudAttachment(modelData.guid)
@@ -10029,12 +10174,10 @@ ApplicationWindow {
                             Layout.fillWidth: true
                             spacing: 6
 
-                            Button {
+                            ThemedButton {
                                 Layout.fillWidth: true
                                 Layout.minimumWidth: 0
-                                implicitHeight: 30
-                                topPadding: 4
-                                bottomPadding: 4
+                                compact: true
                                 leftPadding: 8
                                 rightPadding: 8
                                 font.pixelSize: theme.fontSize - 3
@@ -10049,24 +10192,8 @@ ApplicationWindow {
                                     }
                                     return isVid ? "▶ Video" : i18n.tr("View")
                                 }
-                                contentItem: Text {
-                                    text: parent.text
-                                    font.pixelSize: theme.fontSize - 3
-                                    font.bold: true
-                                    color: parent.enabled ? theme.brightForeground : theme.darkForeground
-                                    horizontalAlignment: Text.AlignHCenter
-                                    verticalAlignment: Text.AlignVCenter
-                                    elide: Text.ElideRight
-                                }
-                                background: Rectangle {
-                                    radius: 15
-                                    color: parent.hovered ? theme.selection : theme.lighterBackground
-                                    border.width: 1
-                                    border.color: theme.subtleBorder
-                                }
                                 onClicked: {
                                     if (!modelData.guid) return
-                                    var isVid = Boolean(modelData.isVideo) || modelData.mediaType === "video"
                                     if (modelData.isCloudEvicted) {
                                         if (modelData.canUnpurge === false) {
                                             root.showToast("☁ " + i18n.tr("Stored in iCloud Only — unpurge unavailable on server"))
@@ -10074,37 +10201,22 @@ ApplicationWindow {
                                         }
                                         root.showToast("☁ " + i18n.tr("Requesting iCloud download..."))
                                         backend.downloadCloudAttachment(modelData.guid)
-                                    } else if (isVid) {
-                                        backend.openAttachment(modelData.guid, modelData.name || "video.mov")
                                     } else {
                                         icloudPhotosPopup.openImageGalleryFromPhotos(index)
                                     }
                                 }
                             }
 
-                            Button {
+                            ThemedButton {
                                 objectName: "photoCardSendBtn"
                                 visible: !modelData.isCloudEvicted
-                                implicitHeight: 30
-                                topPadding: 4
-                                bottomPadding: 4
-                                leftPadding: 10
-                                rightPadding: 10
-                                font.pixelSize: theme.fontSize - 2
+                                compact: true
+                                variant: "primary"
+                                leftPadding: 8
+                                rightPadding: 8
+                                font.pixelSize: theme.fontSize - 3
                                 text: "＋ " + i18n.tr("Attach")
                                 enabled: backend.selectedChatGuid !== "" && !!modelData.guid && !modelData.isCloudEvicted
-                                contentItem: Text {
-                                    text: parent.text
-                                    font.pixelSize: theme.fontSize - 3
-                                    font.bold: true
-                                    color: parent.enabled ? theme.onAccent : theme.darkForeground
-                                    horizontalAlignment: Text.AlignHCenter
-                                    verticalAlignment: Text.AlignVCenter
-                                }
-                                background: Rectangle {
-                                    radius: 15
-                                    color: parent.enabled ? (parent.hovered ? Qt.lighter(theme.accent, 1.1) : theme.accent) : theme.lighterBackground
-                                }
                                 ToolTip.visible: hovered && backend.selectedChatGuid !== ""
                                 ToolTip.text: modelData.isCloudEvicted
                                               ? i18n.tr("Download from iCloud before attaching")
@@ -10114,6 +10226,36 @@ ApplicationWindow {
                                         backend.stageIcloudPhotoForChat(backend.selectedChatGuid, modelData.guid, modelData.name || "photo.jpg")
                                         icloudPhotosPopup.close()
                                     }
+                                }
+                            }
+
+                            ThemedButton {
+                                objectName: "photoCardDeleteBtn"
+                                visible: Boolean(modelData.guid)
+                                compact: true
+                                variant: "danger"
+                                leftPadding: 8
+                                rightPadding: 8
+                                text: "🗑"
+                                ToolTip.visible: hovered
+                                ToolTip.text: i18n.tr("Delete from iCloud Photos")
+                                onClicked: {
+                                    if (!modelData.guid) return
+                                    var targetGuid = modelData.guid
+                                    var itemName = modelData.name || i18n.tr("this item")
+                                    rootConfirmPopup.ask(
+                                        "🗑 " + i18n.tr("Delete Photo?"),
+                                        i18n.tr("Move "%1" to Recently Deleted in iCloud Photos? macOS may prompt for approval on your Mac.").arg(itemName),
+                                        "🗑 " + i18n.tr("Delete"),
+                                        function() {
+                                            var nextSel = Object.assign({}, icloudPhotosPopup.selectedPhotos || ({}))
+                                            if (nextSel[targetGuid]) {
+                                                delete nextSel[targetGuid]
+                                                icloudPhotosPopup.selectedPhotos = nextSel
+                                            }
+                                            backend.deleteIcloudPhotos([targetGuid])
+                                        }
+                                    )
                                 }
                             }
                         }
@@ -10149,41 +10291,50 @@ ApplicationWindow {
                         color: theme.brightForeground
                     }
 
-                    Button {
+                    ThemedButton {
+                        compact: true
                         text: i18n.tr("Clear")
                         onClicked: icloudPhotosPopup.selectedPhotos = ({})
                     }
 
-                    Rectangle {
-                        objectName: "photosAttachSelectedBtn"
-                        height: 30
-                        implicitWidth: attachSelTxt.implicitWidth + 20
-                        radius: 6
-                        opacity: backend.selectedChatGuid !== "" ? 1.0 : 0.5
-                        color: theme.accent
-                        Text {
-                            id: attachSelTxt
-                            anchors.centerIn: parent
-                            text: "📎 " + i18n.tr("Attach to Message") + " (" + photosSelectionBar.selectedCount + ")"
-                            font.pixelSize: theme.fontSize - 2
-                            font.bold: true
-                            color: "#ffffff"
-                        }
-                        MouseArea {
-                            anchors.fill: parent
-                            cursorShape: Qt.PointingHandCursor
-                            enabled: backend.selectedChatGuid !== ""
-                            onClicked: {
-                                var sel = icloudPhotosPopup.selectedPhotos || ({})
-                                var keys = Object.keys(sel)
-                                for (var i = 0; i < keys.length; ++i) {
-                                    var entry = sel[keys[i]]
-                                    if (entry && entry.guid) {
-                                        backend.stageIcloudPhotoForChat(backend.selectedChatGuid, entry.guid, entry.name || "photo.jpg")
-                                    }
+                    ThemedButton {
+                        objectName: "photosDeleteSelectedBtn"
+                        compact: true
+                        variant: "danger"
+                        text: "🗑 " + i18n.tr("Delete") + " (" + photosSelectionBar.selectedCount + ")"
+                        enabled: photosSelectionBar.selectedCount > 0
+                        onClicked: {
+                            var sel = icloudPhotosPopup.selectedPhotos || ({})
+                            var guids = Object.keys(sel)
+                            if (guids.length === 0) return
+                            rootConfirmPopup.ask(
+                                "🗑 " + i18n.tr("Delete %1 Photo(s)?").arg(guids.length),
+                                i18n.tr("Move %1 selected item(s) to Recently Deleted in iCloud Photos? macOS may prompt once for approval on your Mac.").arg(guids.length),
+                                "🗑 " + i18n.tr("Delete (%1)").arg(guids.length),
+                                function() {
+                                    icloudPhotosPopup.selectedPhotos = ({})
+                                    backend.deleteIcloudPhotos(guids)
                                 }
-                                icloudPhotosPopup.close()
+                            )
+                        }
+                    }
+
+                    ThemedButton {
+                        objectName: "photosAttachSelectedBtn"
+                        compact: true
+                        variant: "primary"
+                        enabled: backend.selectedChatGuid !== ""
+                        text: "📎 " + i18n.tr("Attach to Message") + " (" + photosSelectionBar.selectedCount + ")"
+                        onClicked: {
+                            var sel = icloudPhotosPopup.selectedPhotos || ({})
+                            var keys = Object.keys(sel)
+                            for (var i = 0; i < keys.length; ++i) {
+                                var entry = sel[keys[i]]
+                                if (entry && entry.guid) {
+                                    backend.stageIcloudPhotoForChat(backend.selectedChatGuid, entry.guid, entry.name || "photo.jpg")
+                                }
                             }
+                            icloudPhotosPopup.close()
                         }
                     }
                 }
@@ -10195,7 +10346,8 @@ ApplicationWindow {
                 Layout.fillWidth: true
                 spacing: 8
 
-                Button {
+                ThemedButton {
+                    compact: true
                     text: "‹ Prev"
                     enabled: backend.icloudPhotosPage > 0 && !backend.icloudPhotosLoading
                     onClicked: {
@@ -10223,14 +10375,16 @@ ApplicationWindow {
                     elide: Text.ElideRight
                 }
 
-                Button {
+                ThemedButton {
+                    compact: true
                     text: "+ Load More"
                     visible: backend.icloudPhotosHasMore
                     enabled: backend.icloudPhotosHasMore && !backend.icloudPhotosLoading
                     onClicked: backend.loadMoreIcloudPhotos()
                 }
 
-                Button {
+                ThemedButton {
+                    compact: true
                     text: "Next ›"
                     enabled: ((backend.icloudPhotosPage + 1) < backend.icloudPhotosPageCount || backend.icloudPhotosHasMore) && !backend.icloudPhotosLoading
                     onClicked: {
@@ -14910,6 +15064,12 @@ ApplicationWindow {
         }
     }
 
+    // Reusable Modal Confirmation Popup (Overlay.overlay, z: 1000) for iCloud Popups & Media Viewer
+    ThemedConfirmPopup {
+        id: rootConfirmPopup
+        objectName: "rootConfirmPopup"
+    }
+
     // Delete Conversation Confirmation Modal Overlay
     Rectangle {
         id: deleteChatConfirmPopup
@@ -15045,7 +15205,7 @@ ApplicationWindow {
 
         readonly property var currentPhoto: (root.photoViewerItems && root.photoViewerIndex >= 0 && root.photoViewerIndex < root.photoViewerItems.length)
                                             ? root.photoViewerItems[root.photoViewerIndex]
-                                            : ({ guid: "", name: "", localUrl: "", previewUrl: "", sourceUrl: "", isCloudEvicted: false, canUnpurge: true, canRequestAttachment: true })
+                                            : ({ guid: "", name: "", mimeType: "", localUrl: "", previewUrl: "", posterUrl: "", sourceUrl: "", isVideo: false, isIcloudPhoto: false, isCloudEvicted: false, canUnpurge: true, canRequestAttachment: true })
 
         Connections {
             target: backend
@@ -15115,7 +15275,10 @@ ApplicationWindow {
                 spacing: 8
 
                 Text {
-                    text: "🖼 " + i18n.tr("Photo")
+                    text: photoViewerModal.currentPhoto.isVideo
+                          ? ("🎬 " + (photoViewerModal.currentPhoto.name || i18n.tr("Video")))
+                          : ("🖼 " + i18n.tr("Photo"))
+                    textFormat: Text.PlainText
                     font.pixelSize: theme.fontSize + 1
                     font.bold: true
                     color: theme.brightForeground
@@ -15144,6 +15307,7 @@ ApplicationWindow {
 
                 // Zoom Out (-)
                 Rectangle {
+                    visible: !photoViewerModal.currentPhoto.isVideo
                     height: 30
                     width: 30
                     radius: 7
@@ -15168,6 +15332,7 @@ ApplicationWindow {
 
                 // Zoom Reset Pill (100%)
                 Rectangle {
+                    visible: !photoViewerModal.currentPhoto.isVideo
                     height: 30
                     implicitWidth: zoomPctTxt.implicitWidth + 14
                     radius: 7
@@ -15197,6 +15362,7 @@ ApplicationWindow {
 
                 // Zoom In (+)
                 Rectangle {
+                    visible: !photoViewerModal.currentPhoto.isVideo
                     height: 30
                     width: 30
                     radius: 7
@@ -15268,8 +15434,65 @@ ApplicationWindow {
                     }
                 }
 
+                // Open Externally Button (Videos)
+                ThemedButton {
+                    id: photoViewerOpenExternallyBtn
+                    objectName: "photoViewerOpenExternallyBtn"
+                    visible: Boolean(photoViewerModal.currentPhoto.isVideo && photoViewerModal.currentPhoto.guid)
+                    compact: true
+                    variant: "secondary"
+                    text: photoViewerTopBar.compactTopBar ? "↗" : ("↗ " + i18n.tr("Open Externally"))
+                    ToolTip.visible: hovered
+                    ToolTip.text: i18n.tr("Open in External Player")
+                    onClicked: {
+                        var cp = photoViewerModal.currentPhoto
+                        if (cp && cp.guid) {
+                            backend.openAttachmentExternally(cp.guid, cp.name || "")
+                        }
+                    }
+                }
+
+                // Delete iCloud Photo Button
+                ThemedButton {
+                    id: photoViewerDeleteBtn
+                    objectName: "photoViewerDeleteBtn"
+                    visible: Boolean(photoViewerModal.currentPhoto.isIcloudPhoto && photoViewerModal.currentPhoto.guid)
+                    compact: true
+                    variant: "danger"
+                    text: "🗑"
+                    ToolTip.visible: hovered
+                    ToolTip.text: i18n.tr("Delete from iCloud Photos")
+                    onClicked: {
+                        var cp = photoViewerModal.currentPhoto
+                        if (!cp || !cp.guid) return
+                        var targetGuid = cp.guid
+                        var itemName = cp.name || i18n.tr("this item")
+                        rootConfirmPopup.ask(
+                            "🗑 " + i18n.tr("Delete Photo?"),
+                            i18n.tr("Move "%1" to Recently Deleted in iCloud Photos? macOS may prompt for approval on your Mac.").arg(itemName),
+                            "🗑 " + i18n.tr("Delete"),
+                            function() {
+                                backend.deleteIcloudPhotos([targetGuid])
+                                var remaining = []
+                                for (var i = 0; i < root.photoViewerItems.length; ++i) {
+                                    if (root.photoViewerItems[i] && root.photoViewerItems[i].guid !== targetGuid) {
+                                        remaining.push(root.photoViewerItems[i])
+                                    }
+                                }
+                                if (remaining.length === 0) {
+                                    root.closePhotoViewer()
+                                } else {
+                                    root.photoViewerItems = remaining
+                                    root.photoViewerIndex = Math.min(root.photoViewerIndex, remaining.length - 1)
+                                }
+                            }
+                        )
+                    }
+                }
+
                 // Copy Image Button (Ctrl+C)
                 Rectangle {
+                    visible: !photoViewerModal.currentPhoto.isVideo
                     height: 30
                     implicitWidth: copyViewerTxt.implicitWidth + 16
                     radius: 7
@@ -15368,6 +15591,7 @@ ApplicationWindow {
 
             MouseArea {
                 id: imageCanvasMouse
+                visible: !parent.fullItemIsVideo
                 anchors.fill: parent
                 cursorShape: root.photoViewerZoom > 1.0 ? (dragging ? Qt.ClosedHandCursor : Qt.OpenHandCursor) : Qt.PointingHandCursor
                 property real lastX: 0
@@ -15413,10 +15637,113 @@ ApplicationWindow {
                 }
             }
 
-            readonly property string fullPhotoSource: photoViewerModal.currentPhoto.localUrl || photoViewerModal.currentPhoto.previewUrl || photoViewerModal.currentPhoto.sourceUrl || ((photoViewerModal.currentPhoto.guid && !photoViewerModal.currentPhoto.isCloudEvicted) ? backend.attachmentDownloadUrl(photoViewerModal.currentPhoto.guid) : "")
-            readonly property bool fullPhotoIsAnimated: backend.isAnimatedImageAttachment(photoViewerModal.currentPhoto.mimeType || "", photoViewerModal.currentPhoto.name || "")
-                                                        || backend.isAnimatedImageAttachment("", photoViewerModal.currentPhoto.localUrl || "")
-            readonly property bool fullPhotoReady: fullPhotoIsAnimated ? fullPhotoAnimated.status === Image.Ready : fullPhotoImage.status === Image.Ready
+            readonly property bool fullItemIsVideo: Boolean(photoViewerModal.currentPhoto && photoViewerModal.currentPhoto.isVideo)
+            readonly property string fullVideoSource: {
+                if (!fullItemIsVideo) return ""
+                var cp = photoViewerModal.currentPhoto
+                if (cp.localUrl && cp.localUrl.length > 0) return cp.localUrl
+                if (cp.guid && cp.guid.length > 0 && !cp.isCloudEvicted) {
+                    var streamUrl = backend.attachmentStreamUrl(cp.guid, cp.name || "")
+                    if (streamUrl && streamUrl.length > 0) return streamUrl
+                }
+                return cp.sourceUrl || ""
+            }
+            readonly property string fullPhotoSource: fullItemIsVideo ? "" : (photoViewerModal.currentPhoto.localUrl || photoViewerModal.currentPhoto.previewUrl || photoViewerModal.currentPhoto.sourceUrl || ((photoViewerModal.currentPhoto.guid && !photoViewerModal.currentPhoto.isCloudEvicted) ? backend.attachmentDownloadUrl(photoViewerModal.currentPhoto.guid) : ""))
+            readonly property bool fullPhotoIsAnimated: !fullItemIsVideo && (backend.isAnimatedImageAttachment(photoViewerModal.currentPhoto.mimeType || "", photoViewerModal.currentPhoto.name || "")
+                                                        || backend.isAnimatedImageAttachment("", photoViewerModal.currentPhoto.localUrl || ""))
+            readonly property bool fullPhotoReady: fullItemIsVideo ? true : (fullPhotoIsAnimated ? fullPhotoAnimated.status === Image.Ready : fullPhotoImage.status === Image.Ready)
+
+            // Optional in-app QtMultimedia video player
+            Loader {
+                id: videoPlayerLoader
+                objectName: "videoPlayerLoader"
+                anchors.fill: parent
+                active: root.showPhotoViewer && parent.fullItemIsVideo && root.videoPlayerComponent !== null
+                sourceComponent: root.videoPlayerComponent
+                onLoaded: {
+                    if (item) {
+                        item.source = Qt.binding(function() { return photoCanvasArea.fullVideoSource })
+                        item.posterUrl = Qt.binding(function() { return photoViewerModal.currentPhoto.posterUrl || photoViewerModal.currentPhoto.previewUrl || "" })
+                        item.fileName = Qt.binding(function() { return photoViewerModal.currentPhoto.name || "" })
+                        item.attachmentGuid = Qt.binding(function() { return photoViewerModal.currentPhoto.guid || "" })
+                        item.openExternallyRequested.connect(function() {
+                            var cp = photoViewerModal.currentPhoto
+                            if (cp && cp.guid) {
+                                backend.openAttachmentExternally(cp.guid, cp.name || "")
+                            }
+                        })
+                    }
+                }
+            }
+
+            // Fallback when QtMultimedia QML module is unavailable
+            Item {
+                id: videoFallbackContainer
+                objectName: "videoFallbackContainer"
+                visible: root.showPhotoViewer && parent.fullItemIsVideo && root.videoPlayerComponent === null
+                anchors.fill: parent
+
+                Image {
+                    anchors.fill: parent
+                    source: visible ? (photoViewerModal.currentPhoto.posterUrl || photoViewerModal.currentPhoto.previewUrl || "") : ""
+                    fillMode: Image.PreserveAspectFit
+                    asynchronous: true
+                    cache: true
+                    autoTransform: true
+                    opacity: 0.45
+                }
+
+                Rectangle {
+                    anchors.centerIn: parent
+                    width: Math.min(380, parent.width - 32)
+                    height: vidFallbackCol.implicitHeight + 36
+                    radius: theme.radius + 2
+                    color: theme.darkBackground
+                    border.width: 1
+                    border.color: theme.subtleBorder
+
+                    ColumnLayout {
+                        id: vidFallbackCol
+                        anchors.fill: parent
+                        anchors.margins: 18
+                        spacing: 10
+
+                        Text {
+                            Layout.fillWidth: true
+                            horizontalAlignment: Text.AlignHCenter
+                            text: "🎬 " + (photoViewerModal.currentPhoto.name || i18n.tr("Video"))
+                            textFormat: Text.PlainText
+                            font.pixelSize: theme.fontSize + 1
+                            font.bold: true
+                            color: theme.brightForeground
+                            elide: Text.ElideMiddle
+                        }
+
+                        Text {
+                            Layout.fillWidth: true
+                            horizontalAlignment: Text.AlignHCenter
+                            wrapMode: Text.WordWrap
+                            text: i18n.tr("In-app video playback is unavailable on this system. Open in your default media player instead.")
+                            textFormat: Text.PlainText
+                            font.pixelSize: theme.fontSize - 2
+                            color: theme.foreground
+                        }
+
+                        ThemedButton {
+                            objectName: "videoFallbackOpenExternallyBtn"
+                            Layout.alignment: Qt.AlignHCenter
+                            variant: "primary"
+                            text: "↗ " + i18n.tr("Open Externally")
+                            onClicked: {
+                                var cp = photoViewerModal.currentPhoto
+                                if (cp && cp.guid) {
+                                    backend.openAttachmentExternally(cp.guid, cp.name || "")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
 
             // GIF / WebP: same geometry as fullPhotoImage, but animated
             AnimatedImage {
@@ -15425,14 +15752,14 @@ ApplicationWindow {
                 anchors.fill: fullPhotoImage
                 anchors.centerIn: undefined
                 // Cleared on close: with cache on, every decoded frame stays in memory while a source is set
-                source: root.showPhotoViewer && parent.fullPhotoIsAnimated ? parent.fullPhotoSource : ""
+                source: root.showPhotoViewer && !parent.fullItemIsVideo && parent.fullPhotoIsAnimated ? parent.fullPhotoSource : ""
                 asynchronous: true
                 cache: true
                 smooth: true
                 fillMode: Image.PreserveAspectFit
                 scale: root.photoViewerZoom
                 playing: visible
-                visible: parent.fullPhotoIsAnimated && status === Image.Ready
+                visible: !parent.fullItemIsVideo && parent.fullPhotoIsAnimated && status === Image.Ready
             }
 
             Image {
@@ -15443,7 +15770,7 @@ ApplicationWindow {
                 anchors.verticalCenterOffset: root.photoViewerPanY
                 width: Math.max(120, parent.width - (root.photoViewerItems.length > 1 ? 96 : 8))
                 height: Math.max(120, parent.height - 4)
-                source: (root.showPhotoViewer && !parent.fullPhotoIsAnimated) ? parent.fullPhotoSource : ""
+                source: (root.showPhotoViewer && !parent.fullItemIsVideo && !parent.fullPhotoIsAnimated) ? parent.fullPhotoSource : ""
                 asynchronous: true
                 cache: true
                 autoTransform: true
@@ -15451,12 +15778,12 @@ ApplicationWindow {
                 mipmap: true
                 fillMode: Image.PreserveAspectFit
                 scale: root.photoViewerZoom
-                visible: status === Image.Ready
+                visible: !parent.fullItemIsVideo && status === Image.Ready
             }
 
             // Loading / Downloading fallback state
             Rectangle {
-                visible: !parent.fullPhotoReady
+                visible: !parent.fullItemIsVideo && !parent.fullPhotoReady
                 anchors.centerIn: parent
                 width: 280
                 height: 84
@@ -15604,7 +15931,11 @@ ApplicationWindow {
                         anchors.fill: parent
                         anchors.margins: 2
                         readonly property int thumbDecodePx: Math.ceil(66 * Math.max(1, Screen.devicePixelRatio))
-                        source: root.showPhotoViewer ? (modelData.localUrl || modelData.previewUrl || modelData.sourceUrl || ((modelData.guid && !modelData.isCloudEvicted) ? backend.attachmentDownloadUrl(modelData.guid) : "")) : ""
+                        source: root.showPhotoViewer
+                                ? (modelData.isVideo
+                                   ? (modelData.posterUrl || modelData.previewUrl || "")
+                                   : (modelData.localUrl || modelData.previewUrl || modelData.sourceUrl || ((modelData.guid && !modelData.isCloudEvicted) ? backend.attachmentDownloadUrl(modelData.guid) : "")))
+                                : ""
                         sourceSize: Qt.size(thumbDecodePx, thumbDecodePx)
                         asynchronous: true
                         cache: true
@@ -15613,22 +15944,36 @@ ApplicationWindow {
                         opacity: index === root.photoViewerIndex ? 1.0 : 0.65
                     }
 
+                    Rectangle {
+                        visible: Boolean(modelData.isVideo)
+                        anchors.centerIn: parent
+                        width: 24
+                        height: 24
+                        radius: 12
+                        color: theme.overlayBackground
+                        border.width: 1
+                        border.color: theme.accent
+                        Text {
+                            anchors.centerIn: parent
+                            anchors.horizontalCenterOffset: 1
+                            text: "▶"
+                            font.pixelSize: 10
+                            color: theme.brightForeground
+                        }
+                    }
+
                     MouseArea {
                         anchors.fill: parent
                         cursorShape: Qt.PointingHandCursor
                         onClicked: {
+                            if (videoPlayerLoader.item && typeof videoPlayerLoader.item.stopPlayback === "function") {
+                                videoPlayerLoader.item.stopPlayback()
+                            }
                             root.photoViewerIndex = index
                             root.photoViewerZoom = 1.0
                             root.photoViewerPanX = 0
                             root.photoViewerPanY = 0
-                            var cur = root.photoViewerItems[index]
-                            if (cur && (!cur.localUrl || cur.localUrl.length === 0) && cur.guid && cur.guid.length > 0 && cur.canRequestAttachment) {
-                                if (cur.isCloudEvicted) {
-                                    backend.downloadCloudAttachment(cur.guid)
-                                } else {
-                                    backend.openAttachment(cur.guid, cur.name || "")
-                                }
-                            }
+                            root.requestViewerAttachmentIfNeeded(root.photoViewerItems[index])
                         }
                         onWheel: (wheel) => {
                             var delta = wheel.angleDelta.x !== 0 ? wheel.angleDelta.x : wheel.angleDelta.y

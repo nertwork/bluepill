@@ -15000,6 +15000,252 @@ private slots:
         b.cancelCloudSignIn();
     }
 
+    void testVideoFtypDiscriminationAndAttachmentClassification() {
+        // 1. ISOBMFF ftyp major-brand discrimination: videos must NEVER be misclassified as HEIF
+        const QByteArray movHdr = QByteArray("\x00\x00\x00\x14""ftypqt  ", 12) + QByteArray(128, 'A');
+        const QByteArray mp4IsomHdr = QByteArray("\x00\x00\x00\x18""ftypisom", 12) + QByteArray(128, 'B');
+        const QByteArray mp42Hdr = QByteArray("\x00\x00\x00\x18""ftypmp42", 12) + QByteArray(128, 'C');
+        const QByteArray m4vHdr = QByteArray("\x00\x00\x00\x18""ftypM4V ", 12) + QByteArray(128, 'D');
+        const QByteArray heicHdr = QByteArray("\x00\x00\x00\x18""ftypheic", 12) + QByteArray(128, 'E');
+        const QByteArray mif1Hdr = QByteArray("\x00\x00\x00\x18""ftypmif1", 12) + QByteArray(128, 'F');
+        const QByteArray avifHdr = QByteArray("\x00\x00\x00\x18""ftypavif", 12) + QByteArray(128, 'G');
+
+        QCOMPARE(Backend::isHeifContainerHeader(movHdr), false);
+        QCOMPARE(Backend::isHeifContainerHeader(movHdr, QStringLiteral("clip.mov")), false);
+        QCOMPARE(Backend::isHeifContainerHeader(mp4IsomHdr), false);
+        QCOMPARE(Backend::isHeifContainerHeader(mp42Hdr, QStringLiteral("movie.mp4")), false);
+        QCOMPARE(Backend::isHeifContainerHeader(m4vHdr, QStringLiteral("clip.m4v")), false);
+        QCOMPARE(Backend::isHeifContainerHeader(heicHdr), true);
+        QCOMPARE(Backend::isHeifContainerHeader(heicHdr, QStringLiteral("IMG_0001.HEIC")), true);
+        QCOMPARE(Backend::isHeifContainerHeader(mif1Hdr), true);
+        QCOMPARE(Backend::isHeifContainerHeader(avifHdr), true);
+        // Video/audio extensions always override even if header bytes mimic HEIF
+        QCOMPARE(Backend::isHeifContainerHeader(heicHdr, QStringLiteral("video.mp4")), false);
+        QCOMPARE(Backend::isHeifContainerHeader(heicHdr, QStringLiteral("voice.m4a")), false);
+
+        // 2. isVideoAttachment classification
+        QCOMPARE(Backend::isVideoAttachment(QStringLiteral("video/quicktime"), QStringLiteral("IMG_1234.MOV")), true);
+        QCOMPARE(Backend::isVideoAttachment(QString(), QStringLiteral("clip.mp4")), true);
+        QCOMPARE(Backend::isVideoAttachment(QString(), QStringLiteral("clip.m4v")), true);
+        QCOMPARE(Backend::isVideoAttachment(QString(), QStringLiteral("clip.webm")), true);
+        QCOMPARE(Backend::isVideoAttachment(QString(), QStringLiteral("clip.mkv")), true);
+        QCOMPARE(Backend::isVideoAttachment(QStringLiteral("image/heic"), QStringLiteral("photo.heic")), false);
+        QCOMPARE(Backend::isVideoAttachment(QStringLiteral("audio/x-caf"), QStringLiteral("Audio.caf")), false);
+        QCOMPARE(Backend::isVideoAttachment(QStringLiteral("application/pdf"), QStringLiteral("doc.pdf")), false);
+
+        // 3. buildMessageListFromApi puts videos in videoAttachments (NOT duplicated in fileAttachments)
+        QJsonObject vidAtt{
+            {QStringLiteral("guid"), QStringLiteral("vid-att-00000001")},
+            {QStringLiteral("transferName"), QStringLiteral("sample_clip.mov")},
+            {QStringLiteral("mimeType"), QStringLiteral("video/quicktime")}
+        };
+        QJsonObject vidMsg{
+            {QStringLiteral("guid"), QStringLiteral("msg-vid-1")},
+            {QStringLiteral("text"), QString()},
+            {QStringLiteral("isFromMe"), false},
+            {QStringLiteral("dateCreated"), 1775860100000LL},
+            {QStringLiteral("attachments"), QJsonArray{vidAtt}}
+        };
+        const QVariantList built = Backend::buildMessageListFromApi(QJsonArray{vidMsg}, {}, {});
+        QCOMPARE(built.size(), 1);
+        const QVariantMap m0 = built.first().toMap();
+        QCOMPARE(m0.value(QStringLiteral("hasVideoAttachment")).toBool(), true);
+        QCOMPARE(m0.value(QStringLiteral("isVideo")).toBool(), true);
+        QCOMPARE(m0.value(QStringLiteral("videoAttachments")).toList().size(), 1);
+        QCOMPARE(m0.value(QStringLiteral("fileAttachments")).toList().size(), 0);
+        QCOMPARE(m0.value(QStringLiteral("imageAttachments")).toList().size(), 0);
+        QCOMPARE(m0.value(QStringLiteral("videoAttachments")).toList().first().toMap().value(QStringLiteral("isVideo")).toBool(), true);
+
+        // 4. indexCachedAttachmentsOnDisk preserves .mov/.mp4 without converting to .jpg and skips .poster.jpg
+        QTemporaryDir tempDir;
+        QVERIFY(tempDir.isValid());
+        ScopedTestHome testHome(tempDir.path());
+
+        const QString attDirPath = tempDir.filePath(QStringLiteral(".cache/imsg/attachments"));
+        QVERIFY(QDir().mkpath(attDirPath));
+        const QString movPath = attDirPath + QStringLiteral("/vidguid000000001_clip.mov");
+        const QString posterPath = movPath + QStringLiteral(".poster.jpg");
+        const QString mp4Path = attDirPath + QStringLiteral("/vidguid000000002_movie.mp4");
+        {
+            QFile f1(movPath);
+            QVERIFY(f1.open(QIODevice::WriteOnly));
+            QCOMPARE(f1.write(movHdr), qint64(movHdr.size()));
+            QFile fPoster(posterPath);
+            QVERIFY(fPoster.open(QIODevice::WriteOnly));
+            QByteArray fakeJpg = QByteArray("\xFF\xD8\xFF\xE0", 4) + QByteArray(200, 'J');
+            QCOMPARE(fPoster.write(fakeJpg), qint64(fakeJpg.size()));
+            QFile f2(mp4Path);
+            QVERIFY(f2.open(QIODevice::WriteOnly));
+            QCOMPARE(f2.write(mp4IsomHdr), qint64(mp4IsomHdr.size()));
+        }
+
+        Backend b(false);
+        b.setStateFilePath(tempDir.filePath(QStringLiteral("state_video.json")));
+        b.setConfigFilePath(tempDir.filePath(QStringLiteral("config_video.json")));
+        b.setSuppressDesktopBrowserOpenForTest(true);
+        b.indexCachedAttachmentsOnDiskForTest();
+
+        const QString cachedMovUrl = b.cachedAttachmentUrl(QStringLiteral("vidguid000000001"));
+        const QString cachedMp4Url = b.cachedAttachmentUrl(QStringLiteral("vidguid000000002"));
+        QVERIFY(cachedMovUrl.endsWith(QStringLiteral(".mov")));
+        QVERIFY(!cachedMovUrl.endsWith(QStringLiteral(".jpg")));
+        QVERIFY(cachedMp4Url.endsWith(QStringLiteral(".mp4")));
+        QVERIFY(b.attachmentPosterUrl(QStringLiteral("vidguid000000001")).endsWith(QStringLiteral(".poster.jpg")));
+        QCOMPARE(b.attachmentStreamUrl(QStringLiteral("vidguid000000001"), QStringLiteral("clip.mov")), cachedMovUrl);
+
+        // 5. openAttachment() on uncached video triggers download + pending open and keeps .mp4 intact
+        QTcpServer mockServer;
+        QVERIFY(mockServer.listen(QHostAddress::LocalHost, 0));
+        int downloadRequests = 0;
+        QObject::connect(&mockServer, &QTcpServer::newConnection, &mockServer, [&]() {
+            while (QTcpSocket *sock = mockServer.nextPendingConnection()) {
+                QObject::connect(sock, &QTcpSocket::readyRead, sock, [&, sock]() {
+                    const QByteArray req = sock->readAll();
+                    if (req.contains("/api/v1/attachment/vid-open-1/download")) {
+                        ++downloadRequests;
+                        QByteArray resp = "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: " +
+                                          QByteArray::number(mp4IsomHdr.size()) +
+                                          "\r\nConnection: close\r\n\r\n" + mp4IsomHdr;
+                        sock->write(resp);
+                    } else {
+                        const QByteArray body = R"({"status":200,"data":[]})";
+                        QByteArray resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " +
+                                          QByteArray::number(body.size()) +
+                                          "\r\nConnection: close\r\n\r\n" + body;
+                        sock->write(resp);
+                    }
+                    sock->flush();
+                    sock->disconnectFromHost();
+                });
+                QObject::connect(sock, &QTcpSocket::disconnected, sock, &QObject::deleteLater);
+            }
+        });
+
+        b.saveServerConfig(QStringLiteral("http://127.0.0.1:%1").arg(mockServer.serverPort()),
+                           QString(),
+                           QStringLiteral("test-pass"));
+        QSignalSpy readySpy(&b, &Backend::attachmentReady);
+        b.openAttachment(QStringLiteral("vid-open-1"), QStringLiteral("sample.mp4"));
+        QCOMPARE(b.pendingOpenAttachmentGuidForTest(), QStringLiteral("vid-open-1"));
+        QTRY_VERIFY_WITH_TIMEOUT(readySpy.count() >= 1, 5000);
+        QVERIFY(downloadRequests >= 1);
+        const QString readyUrl = readySpy.last().at(1).toString();
+        QVERIFY(readyUrl.endsWith(QStringLiteral("sample.mp4")));
+        QVERIFY(!readyUrl.endsWith(QStringLiteral(".jpg")));
+        QVERIFY(b.pendingOpenAttachmentGuidForTest().isEmpty());
+    }
+
+    void testIcloudPhotoDeleteAndUiComponents() {
+        QTemporaryDir tempDir;
+        QVERIFY(tempDir.isValid());
+        ScopedTestHome testHome(tempDir.path());
+
+        QTcpServer mockServer;
+        QVERIFY(mockServer.listen(QHostAddress::LocalHost, 0));
+
+        int deleteHttpStatus = 200;
+        QByteArray deleteResponseBody = R"({"status":200,"deletedCount":1,"deletedGuids":["photo-a"]})";
+        QByteArray photosListJson = R"({"status":200,"total":1,"hasMore":false,"data":[{"guid":"photo-b","name":"IMG_0002.JPG","mediaType":"photo"}]})";
+        int deletePostCount = 0;
+        QByteArray lastDeleteBody;
+
+        QObject::connect(&mockServer, &QTcpServer::newConnection, &mockServer, [&]() {
+            while (QTcpSocket *sock = mockServer.nextPendingConnection()) {
+                auto buf = std::make_shared<QByteArray>();
+                QObject::connect(sock, &QTcpSocket::readyRead, sock, [&, sock, buf]() {
+                    buf->append(sock->readAll());
+                    const int hdrEnd = buf->indexOf("\r\n\r\n");
+                    if (hdrEnd < 0) return;
+                    const QByteArray headers = buf->left(hdrEnd);
+                    int contentLen = 0;
+                    for (const QByteArray &line : headers.split('\n')) {
+                        if (line.toLower().startsWith("content-length:")) {
+                            contentLen = line.mid(15).trimmed().toInt();
+                        }
+                    }
+                    if (buf->size() < hdrEnd + 4 + contentLen) return;
+                    const QByteArray body = buf->mid(hdrEnd + 4, contentLen);
+                    QByteArray respBody;
+                    int statusCode = 200;
+                    if (headers.startsWith("POST /api/v1/icloud/photos/delete")) {
+                        ++deletePostCount;
+                        lastDeleteBody = body;
+                        statusCode = deleteHttpStatus;
+                        respBody = deleteResponseBody;
+                    } else if (headers.startsWith("GET /api/v1/icloud/photos")) {
+                        statusCode = 200;
+                        respBody = photosListJson;
+                    } else {
+                        statusCode = 200;
+                        respBody = R"({"status":200,"data":[]})";
+                    }
+                    const QByteArray statusText = (statusCode == 200) ? "OK" : ((statusCode == 403) ? "Forbidden" : "Internal Server Error");
+                    QByteArray resp = "HTTP/1.1 " + QByteArray::number(statusCode) + " " + statusText +
+                                      "\r\nContent-Type: application/json\r\nContent-Length: " +
+                                      QByteArray::number(respBody.size()) +
+                                      "\r\nConnection: close\r\n\r\n" + respBody;
+                    sock->write(resp);
+                    sock->flush();
+                    sock->disconnectFromHost();
+                });
+                QObject::connect(sock, &QTcpSocket::disconnected, sock, &QObject::deleteLater);
+            }
+        });
+
+        Backend b(false);
+        b.setStateFilePath(tempDir.filePath(QStringLiteral("state_photo_del.json")));
+        b.setConfigFilePath(tempDir.filePath(QStringLiteral("config_photo_del.json")));
+        b.saveServerConfig(QStringLiteral("http://127.0.0.1:%1").arg(mockServer.serverPort()),
+                           QString(),
+                           QStringLiteral("test-pass"));
+
+        QVariantList initialPhotos{
+            QVariantMap{{QStringLiteral("guid"), QStringLiteral("photo-a")}, {QStringLiteral("name"), QStringLiteral("IMG_0001.JPG")}},
+            QVariantMap{{QStringLiteral("guid"), QStringLiteral("photo-b")}, {QStringLiteral("name"), QStringLiteral("IMG_0002.JPG")}}
+        };
+        b.setIcloudPhotosForTest(initialPhotos);
+        QCOMPARE(b.icloudPhotos().size(), 2);
+
+        // 1. 200 OK deletion removes photo-a optimistically and stays removed after refresh
+        QSignalSpy toastSpy(&b, &Backend::toastMessage);
+        b.deleteIcloudPhotos(QStringList{QStringLiteral("photo-a")});
+        QCOMPARE(b.icloudPhotos().size(), 1);
+        QCOMPARE(b.icloudPhotosTotal(), 1);
+        QTRY_COMPARE_WITH_TIMEOUT(deletePostCount, 1, 5000);
+        QVERIFY(lastDeleteBody.contains("photo-a"));
+        QTRY_VERIFY_WITH_TIMEOUT(toastSpy.count() >= 1, 5000);
+        QVERIFY(toastSpy.last().at(0).toString().contains(QStringLiteral("Recently Deleted")));
+        QTRY_COMPARE_WITH_TIMEOUT(b.icloudPhotos().size(), 1, 5000);
+
+        // 2. 403 Forbidden rolls back via refetch and surfaces server error toast
+        toastSpy.clear();
+        deleteHttpStatus = 403;
+        deleteResponseBody = R"({"status":403,"error":"PhotoKit permission denied"})";
+        photosListJson = R"({"status":200,"total":1,"hasMore":false,"data":[{"guid":"photo-b","name":"IMG_0002.JPG","mediaType":"photo"}]})";
+        b.deleteIcloudPhoto(QStringLiteral("photo-b"));
+        QCOMPARE(b.icloudPhotos().size(), 0);
+        QTRY_COMPARE_WITH_TIMEOUT(deletePostCount, 2, 5000);
+        QTRY_VERIFY_WITH_TIMEOUT(toastSpy.count() >= 1, 5000);
+        QVERIFY(toastSpy.last().at(0).toString().contains(QStringLiteral("PhotoKit permission denied")));
+        QTRY_COMPARE_WITH_TIMEOUT(b.icloudPhotos().size(), 1, 5000);
+        QCOMPARE(b.icloudPhotos().first().toMap().value(QStringLiteral("guid")).toString(), QStringLiteral("photo-b"));
+
+        // 3. 500 Internal Server Error rolls back via refetch and surfaces server error toast
+        toastSpy.clear();
+        deleteHttpStatus = 500;
+        deleteResponseBody = R"({"status":500,"error":"Photos backend failed"})";
+        b.deleteIcloudPhotos(QStringList{QStringLiteral("photo-b")});
+        QTRY_COMPARE_WITH_TIMEOUT(deletePostCount, 3, 5000);
+        QTRY_VERIFY_WITH_TIMEOUT(toastSpy.count() >= 1, 5000);
+        QVERIFY(toastSpy.last().at(0).toString().contains(QStringLiteral("Photos backend failed")));
+        QTRY_COMPARE_WITH_TIMEOUT(b.icloudPhotos().size(), 1, 5000);
+
+        // 4. Verify new v1.2.19 QML components are packaged in qrc:/
+        QVERIFY(QFile::exists(QStringLiteral(":/ThemedButton.qml")));
+        QVERIFY(QFile::exists(QStringLiteral(":/ThemedConfirmPopup.qml")));
+        QVERIFY(QFile::exists(QStringLiteral(":/VideoPlayerView.qml")));
+    }
+
 };
 
 QTEST_MAIN(ImsgTests)

@@ -3,6 +3,9 @@
         <file>Main.qml</file>
         <file>RoundedCornerMask.qml</file>
         <file>ThemedComboBox.qml</file>
+        <file>ThemedButton.qml</file>
+        <file>ThemedConfirmPopup.qml</file>
+        <file>VideoPlayerView.qml</file>
         <file>RoundAvatar.qml</file>
         <file>bluepill.svg</file>
         <file alias="imessage-notify.wav">../resources/imessage-notify.wav</file>

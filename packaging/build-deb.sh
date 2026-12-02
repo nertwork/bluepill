@@ -61,7 +61,7 @@ EOF
     rm -rf "${BUILD_DIR}/debian"
 fi
 
-EXTRA_DEPS="qml6-module-qtqml, qml6-module-qtqml-models, qml6-module-qtqml-workerscript, qml6-module-qtquick, qml6-module-qtquick-controls, qml6-module-qtquick-effects | qml6-module-qtquick, qml6-module-qtquick-layouts, qml6-module-qtquick-shapes, qml6-module-qtquick-templates, qml6-module-qtquick-window, qt6-image-formats-plugins, libnotify-bin"
+EXTRA_DEPS="qml6-module-qtqml, qml6-module-qtqml-models, qml6-module-qtqml-workerscript, qml6-module-qtquick, qml6-module-qtquick-controls, qml6-module-qtquick-effects | qml6-module-qtquick, qml6-module-qtquick-layouts, qml6-module-qtquick-shapes, qml6-module-qtquick-templates, qml6-module-qtquick-window, qml6-module-qtmultimedia, qt6-image-formats-plugins, libnotify-bin"
 if [[ -n "${SHLIB_DEPS}" ]]; then
     FULL_DEPS="${SHLIB_DEPS}, ${EXTRA_DEPS}"
 else
