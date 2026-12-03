@@ -2586,180 +2586,6 @@ ApplicationWindow {
                     anchors.fill: parent
                     spacing: 0
 
-                    // Search Bar (macOS Messages-style pill) with the conversation filter on its left
-                    RowLayout {
-                        Layout.fillWidth: true
-                        Layout.fillHeight: false
-                        Layout.preferredHeight: 48
-                        Layout.maximumHeight: 48
-                        Layout.leftMargin: 6
-                        spacing: 0
-
-                        // Conversation filter menu, beside the list it filters (macOS Messages-style)
-                        RowLayout {
-                            spacing: 4
-
-                            Rectangle {
-                                id: topFilterMenuBtn
-                                objectName: "topFilterMenuBtn"
-                                width: 30
-                                height: 28
-                                radius: 7
-                                color: (filterMenuPopup.visible || topFilterMouse.containsMouse) ? theme.selection : "transparent"
-                                ToolTip.visible: topFilterMouse.containsMouse
-                                ToolTip.text: i18n.tr("Filter conversations")
-                                ToolTip.delay: 350
-
-                                Text {
-                                    anchors.centerIn: parent
-                                    text: "≡"
-                                    font.pixelSize: theme.fontSize + 3
-                                    color: theme.accent
-                                }
-                                Rectangle {
-                                    visible: backend.totalUnread > 0 && backend.filterMode === "all"
-                                    width: 6
-                                    height: 6
-                                    radius: 3
-                                    color: theme.accent
-                                    anchors.top: parent.top
-                                    anchors.right: parent.right
-                                    anchors.topMargin: 4
-                                    anchors.rightMargin: 4
-                                }
-                                MouseArea {
-                                    id: topFilterMouse
-                                    anchors.fill: parent
-                                    hoverEnabled: true
-                                    cursorShape: Qt.PointingHandCursor
-                                    onClicked: {
-                                        filterMenuPopup.visible = !filterMenuPopup.visible
-                                        composerAppsMenu.visible = false
-                                        effectMenuPopup.visible = false
-                                        scheduleMenuPopup.visible = false
-                                    }
-                                }
-                            }
-
-                            // Active filter badge chip (only shown when filtered)
-                            Rectangle {
-                                id: activeFilterChip
-                                objectName: "activeFilterChip"
-                                visible: backend.filterMode !== "all"
-                                height: 26
-                                radius: 13
-                                implicitWidth: activeFilterRow.implicitWidth + 16
-                                color: Qt.rgba(theme.accent.r, theme.accent.g, theme.accent.b, 0.18)
-                                border.width: 1
-                                border.color: theme.accent
-                                RowLayout {
-                                    id: activeFilterRow
-                                    anchors.centerIn: parent
-                                    spacing: 5
-                                    Text {
-                                        text: backend.filterMode === "unread"
-                                              ? (i18n.tr("Unread") + (backend.totalUnread > 0 ? " (" + backend.totalUnread + ")" : ""))
-                                              : (backend.filterMode === "direct" ? i18n.tr("Direct")
-                                                 : (backend.filterMode === "groups" ? i18n.tr("Groups") : i18n.tr("Muted")))
-                                        font.pixelSize: theme.fontSize - 3
-                                        font.bold: true
-                                        color: theme.accent
-                                    }
-                                    Text {
-                                        text: "✕"
-                                        font.pixelSize: theme.fontSize - 4
-                                        color: theme.accent
-                                    }
-                                }
-                                MouseArea {
-                                    anchors.fill: parent
-                                    cursorShape: Qt.PointingHandCursor
-                                    onClicked: backend.setFilterMode("all")
-                                }
-                            }
-                        }
-
-                        Rectangle {
-                            Layout.fillWidth: true
-                            Layout.fillHeight: true
-                            color: "transparent"
-
-                        Rectangle {
-                            anchors.fill: parent
-                            anchors.leftMargin: 4
-                            anchors.rightMargin: 10
-                            anchors.topMargin: 8
-                            anchors.bottomMargin: 8
-                            radius: 10
-                            color: theme.subtleSurface
-                            border.width: searchInput.activeFocus ? 1 : 0
-                            border.color: theme.accent
-
-                            RowLayout {
-                                anchors.fill: parent
-                                anchors.leftMargin: 10
-                                anchors.rightMargin: 10
-                                spacing: 6
-
-                                Text {
-                                    text: "⌕"
-                                    font.pixelSize: theme.fontSize
-                                    color: theme.darkForeground
-                                }
-
-                                TextField {
-                                    id: searchInput
-                                    Layout.fillWidth: true
-                                    Layout.fillHeight: true
-                                    topPadding: 4
-                                    bottomPadding: 4
-                                    verticalAlignment: TextInput.AlignVCenter
-                                    placeholderText: i18n.tr("Search")
-                                    placeholderTextColor: theme.darkForeground
-                                    color: theme.brightForeground
-                                    font.pixelSize: theme.fontSize - 1
-                                    background: Item {}
-                                    onTextChanged: {
-                                        backend.setSearchQuery(text)
-                                        root.refreshSidebarContacts()
-                                    }
-                                    onAccepted: {
-                                        var win = root
-                                        if (backend.chats.length > 0) {
-                                            var topGuid = backend.chats[0].guid
-                                            searchInput.text = ""
-                                            backend.setSearchQuery("")
-                                            backend.selectChat(topGuid)
-                                            if (win) win.focusAndScrollChat()
-                                        } else if (win && win.sidebarContactMatches.length > 0) {
-                                            var c = win.sidebarContactMatches[0]
-                                            searchInput.text = ""
-                                            backend.setSearchQuery("")
-                                            backend.startNewChat(c.address, "")
-                                            if (win) win.focusAndScrollChat()
-                                        }
-                                    }
-                                }
-
-                                Text {
-                                    visible: searchInput.text.length > 0
-                                    text: "✕"
-                                    font.pixelSize: theme.fontSize - 2
-                                    color: theme.darkForeground
-                                    MouseArea {
-                                        anchors.fill: parent
-                                        cursorShape: Qt.PointingHandCursor
-                                        onClicked: {
-                                            searchInput.text = ""
-                                            backend.setSearchQuery("")
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    }
-
                     // Compact iCloud Hub Quick Strip (Notes, Calendar, Photos)
                     Rectangle {
                         id: icloudHubBar
@@ -2769,7 +2595,7 @@ ApplicationWindow {
                         Layout.preferredHeight: 26
                         Layout.leftMargin: 10
                         Layout.rightMargin: 10
-                        Layout.bottomMargin: 4
+                        Layout.topMargin: 10
                         color: "transparent"
 
                         RowLayout {
@@ -2966,6 +2792,180 @@ ApplicationWindow {
                                 }
                             }
                         }
+                    }
+
+                    // Search Bar (macOS Messages-style pill) with the conversation filter on its left
+                    RowLayout {
+                        Layout.fillWidth: true
+                        Layout.fillHeight: false
+                        Layout.preferredHeight: 48
+                        Layout.maximumHeight: 48
+                        Layout.leftMargin: 6
+                        spacing: 0
+
+                        // Conversation filter menu, beside the list it filters (macOS Messages-style)
+                        RowLayout {
+                            spacing: 4
+
+                            Rectangle {
+                                id: topFilterMenuBtn
+                                objectName: "topFilterMenuBtn"
+                                width: 30
+                                height: 28
+                                radius: 7
+                                color: (filterMenuPopup.visible || topFilterMouse.containsMouse) ? theme.selection : "transparent"
+                                ToolTip.visible: topFilterMouse.containsMouse
+                                ToolTip.text: i18n.tr("Filter conversations")
+                                ToolTip.delay: 350
+
+                                Text {
+                                    anchors.centerIn: parent
+                                    text: "≡"
+                                    font.pixelSize: theme.fontSize + 3
+                                    color: theme.accent
+                                }
+                                Rectangle {
+                                    visible: backend.totalUnread > 0 && backend.filterMode === "all"
+                                    width: 6
+                                    height: 6
+                                    radius: 3
+                                    color: theme.accent
+                                    anchors.top: parent.top
+                                    anchors.right: parent.right
+                                    anchors.topMargin: 4
+                                    anchors.rightMargin: 4
+                                }
+                                MouseArea {
+                                    id: topFilterMouse
+                                    anchors.fill: parent
+                                    hoverEnabled: true
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: {
+                                        filterMenuPopup.visible = !filterMenuPopup.visible
+                                        composerAppsMenu.visible = false
+                                        effectMenuPopup.visible = false
+                                        scheduleMenuPopup.visible = false
+                                    }
+                                }
+                            }
+
+                            // Active filter badge chip (only shown when filtered)
+                            Rectangle {
+                                id: activeFilterChip
+                                objectName: "activeFilterChip"
+                                visible: backend.filterMode !== "all"
+                                height: 26
+                                radius: 13
+                                implicitWidth: activeFilterRow.implicitWidth + 16
+                                color: Qt.rgba(theme.accent.r, theme.accent.g, theme.accent.b, 0.18)
+                                border.width: 1
+                                border.color: theme.accent
+                                RowLayout {
+                                    id: activeFilterRow
+                                    anchors.centerIn: parent
+                                    spacing: 5
+                                    Text {
+                                        text: backend.filterMode === "unread"
+                                              ? (i18n.tr("Unread") + (backend.totalUnread > 0 ? " (" + backend.totalUnread + ")" : ""))
+                                              : (backend.filterMode === "direct" ? i18n.tr("Direct")
+                                                 : (backend.filterMode === "groups" ? i18n.tr("Groups") : i18n.tr("Muted")))
+                                        font.pixelSize: theme.fontSize - 3
+                                        font.bold: true
+                                        color: theme.accent
+                                    }
+                                    Text {
+                                        text: "✕"
+                                        font.pixelSize: theme.fontSize - 4
+                                        color: theme.accent
+                                    }
+                                }
+                                MouseArea {
+                                    anchors.fill: parent
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: backend.setFilterMode("all")
+                                }
+                            }
+                        }
+
+                        Rectangle {
+                            Layout.fillWidth: true
+                            Layout.fillHeight: true
+                            color: "transparent"
+
+                        Rectangle {
+                            anchors.fill: parent
+                            anchors.leftMargin: 4
+                            anchors.rightMargin: 10
+                            anchors.topMargin: 8
+                            anchors.bottomMargin: 8
+                            radius: 10
+                            color: theme.subtleSurface
+                            border.width: searchInput.activeFocus ? 1 : 0
+                            border.color: theme.accent
+
+                            RowLayout {
+                                anchors.fill: parent
+                                anchors.leftMargin: 10
+                                anchors.rightMargin: 10
+                                spacing: 6
+
+                                Text {
+                                    text: "⌕"
+                                    font.pixelSize: theme.fontSize
+                                    color: theme.darkForeground
+                                }
+
+                                TextField {
+                                    id: searchInput
+                                    Layout.fillWidth: true
+                                    Layout.fillHeight: true
+                                    topPadding: 4
+                                    bottomPadding: 4
+                                    verticalAlignment: TextInput.AlignVCenter
+                                    placeholderText: i18n.tr("Search")
+                                    placeholderTextColor: theme.darkForeground
+                                    color: theme.brightForeground
+                                    font.pixelSize: theme.fontSize - 1
+                                    background: Item {}
+                                    onTextChanged: {
+                                        backend.setSearchQuery(text)
+                                        root.refreshSidebarContacts()
+                                    }
+                                    onAccepted: {
+                                        var win = root
+                                        if (backend.chats.length > 0) {
+                                            var topGuid = backend.chats[0].guid
+                                            searchInput.text = ""
+                                            backend.setSearchQuery("")
+                                            backend.selectChat(topGuid)
+                                            if (win) win.focusAndScrollChat()
+                                        } else if (win && win.sidebarContactMatches.length > 0) {
+                                            var c = win.sidebarContactMatches[0]
+                                            searchInput.text = ""
+                                            backend.setSearchQuery("")
+                                            backend.startNewChat(c.address, "")
+                                            if (win) win.focusAndScrollChat()
+                                        }
+                                    }
+                                }
+
+                                Text {
+                                    visible: searchInput.text.length > 0
+                                    text: "✕"
+                                    font.pixelSize: theme.fontSize - 2
+                                    color: theme.darkForeground
+                                    MouseArea {
+                                        anchors.fill: parent
+                                        cursorShape: Qt.PointingHandCursor
+                                        onClicked: {
+                                            searchInput.text = ""
+                                            backend.setSearchQuery("")
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     }
 
                     // Pinned Conversations Grid (macOS Messages-style 3-column grid, up to 15 pins)
@@ -16590,8 +16590,9 @@ ApplicationWindow {
         border.color: theme.muted
         border.width: 1
         // Drops down from the filter button at the left of the sidebar search row
-        x: 12
-        y: 44 + 46
+        // (bound to the button, so it follows when the iCloud strip is shown or hidden)
+        x: visible ? topFilterMenuBtn.mapToItem(filterMenuPopup.parent, 0, 0).x : 12
+        y: visible ? topFilterMenuBtn.mapToItem(filterMenuPopup.parent, 0, topFilterMenuBtn.height + 6).y : 90
 
         ColumnLayout {
             id: filterMenuCol
