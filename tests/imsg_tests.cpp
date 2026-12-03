@@ -13405,7 +13405,14 @@ private slots:
         QVERIFY(qml.contains(QStringLiteral("objectName: \"topNotifIcon\"")));
         // "+" menu picks files; drops are accepted; contact card has a share menu
         QVERIFY(qml.contains(QStringLiteral("objectName: \"composerPickFilesBtn\"")));
-        // "+" menu: Files, Send Later, Photos; effects open by holding or right-clicking Send
+        // "+" menu order: Photos, Files, Send Later; effects open by holding or right-clicking Send
+        {
+            const qsizetype photosAt = qml.indexOf(QStringLiteral("objectName: \"icloudPhotosBtn\""));
+            const qsizetype filesAt = qml.indexOf(QStringLiteral("objectName: \"composerPickFilesBtn\""));
+            const qsizetype laterAt = qml.indexOf(QStringLiteral("objectName: \"composerScheduleBtn\""));
+            QVERIFY(photosAt >= 0 && filesAt >= 0 && laterAt >= 0);
+            QVERIFY(photosAt < filesAt && filesAt < laterAt);
+        }
         QVERIFY(!qml.contains(QStringLiteral("Paste Image (Ctrl+V)")));
         QVERIFY(!qml.contains(QStringLiteral("objectName: \"sendOptionsPopout\"")));
         QVERIFY(qml.contains(QStringLiteral("pressAndHoldInterval: 2000")));

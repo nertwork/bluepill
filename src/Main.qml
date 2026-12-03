@@ -16882,6 +16882,36 @@ ApplicationWindow {
             anchors.margins: 7
             spacing: 2
 
+            // iCloud Photos Hub
+            Rectangle {
+                id: icloudPhotosBtn
+                objectName: "icloudPhotosBtn"
+                visible: backend.icloudPhotosEnabled
+                Layout.fillWidth: true
+                height: 30
+                radius: 7
+                color: icloudPhotosBtnMouse.containsMouse ? theme.selection : "transparent"
+                Text {
+                    anchors.verticalCenter: parent.verticalCenter
+                    anchors.left: parent.left
+                    anchors.leftMargin: 8
+                    text: "☁️  " + i18n.tr("Photos")
+                    font.pixelSize: theme.fontSize - 1
+                    color: theme.brightForeground
+                }
+                MouseArea {
+                    id: icloudPhotosBtnMouse
+                    anchors.fill: parent
+                    hoverEnabled: true
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: {
+                        composerAppsMenu.visible = false
+                        backend.fetchIcloudPhotos()
+                        icloudPhotosPopup.open()
+                    }
+                }
+            }
+
             // Files from this computer (photos, videos, documents)
             Rectangle {
                 id: composerPickFilesBtn
@@ -16943,35 +16973,6 @@ ApplicationWindow {
                 }
             }
 
-            // iCloud Photos Hub
-            Rectangle {
-                id: icloudPhotosBtn
-                objectName: "icloudPhotosBtn"
-                visible: backend.icloudPhotosEnabled
-                Layout.fillWidth: true
-                height: 30
-                radius: 7
-                color: icloudPhotosBtnMouse.containsMouse ? theme.selection : "transparent"
-                Text {
-                    anchors.verticalCenter: parent.verticalCenter
-                    anchors.left: parent.left
-                    anchors.leftMargin: 8
-                    text: "☁️  " + i18n.tr("Photos")
-                    font.pixelSize: theme.fontSize - 1
-                    color: theme.brightForeground
-                }
-                MouseArea {
-                    id: icloudPhotosBtnMouse
-                    anchors.fill: parent
-                    hoverEnabled: true
-                    cursorShape: Qt.PointingHandCursor
-                    onClicked: {
-                        composerAppsMenu.visible = false
-                        backend.fetchIcloudPhotos()
-                        icloudPhotosPopup.open()
-                    }
-                }
-            }
         }
     }
 
