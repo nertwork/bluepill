@@ -85,6 +85,21 @@ ApplicationWindow {
     property string stagedAttachmentPath: ""
     property string stagedAttachmentName: ""
     property string stagedAttachmentChatGuid: ""
+    // Material Design Icons (24×24 paths) shared by icon-only toolbar buttons
+    readonly property var icons: ({
+        minus: "M19,13H5V11H19V13Z",
+        plus: "M19,13H13V19H11V13H5V11H11V5H13V11H19V13Z",
+        arrowUp: "M13,20H11V8L5.5,13.5L4.08,12.08L12,4.16L19.92,12.08L18.5,13.5L13,8V20Z",
+        copy: "M19,21H8V7H19M19,5H8A2,2 0 0,0 6,7V21A2,2 0 0,0 8,23H19A2,2 0 0,0 21,21V7A2,2 0 0,0 19,5M16,1H4A2,2 0 0,0 2,3V17H4V3H16V1Z",
+        fs: "M5,5H10V7H7V10H5V5M14,5H19V10H17V7H14V5M17,14H19V19H14V17H17V14M10,17V19H5V14H7V17H10Z",
+        fsExit: "M14,14H19V16H16V19H14V14M5,14H10V19H8V16H5V14M8,5H10V10H5V8H8V5M19,8V10H14V5H16V8H19Z",
+        close: "M19,6.41L17.59,5L12,10.59L6.41,5L5,6.41L10.59,12L5,17.59L6.41,19L12,13.41L17.59,19L19,17.59L13.41,12L19,6.41Z",
+        openNew: "M14,3V5H17.59L7.76,14.83L9.17,16.24L19,6.41V10H21V3M19,19H5V5H12V3H5C3.89,3 3,3.9 3,5V19A2,2 0 0,0 5,21H19A2,2 0 0,0 21,19V12H19V19Z",
+        trash: "M9,3V4H4V6H5V19A2,2 0 0,0 7,21H17A2,2 0 0,0 19,19V6H20V4H15V3H9M7,6H17V19H7V6M9,8V17H11V8H9M13,8V17H15V8H13Z",
+        refresh: "M17.65,6.35C16.2,4.9 14.21,4 12,4A8,8 0 0,0 4,12A8,8 0 0,0 12,20C15.73,20 18.84,17.45 19.73,14H17.65C16.83,16.33 14.61,18 12,18A6,6 0 0,1 6,12A6,6 0 0,1 12,6C13.66,6 15.14,6.69 16.22,7.78L13,11H20V4L17.65,6.35Z",
+        share: "M12,1L8,5H11V14H13V5H16M18,23H6C4.89,23 4,22.1 4,21V9A2,2 0 0,1 6,7H9V9H6V21H18V9H15V7H18A2,2 0 0,1 20,9V21A2,2 0 0,1 18,23Z",
+        download: "M5,20H19V18H5M19,9H15V3H9V9H5L12,16L19,9Z"
+    })
     property string pendingSendEffectId: ""
     // Send Later: when armed, Send schedules the composer text for this time instead of sending it
     property double armedSendAtMs: 0
@@ -8787,14 +8802,13 @@ ApplicationWindow {
                     }
                 }
 
-                ThemedButton {
+                IconButton {
                     id: noteDetailFullScreenBtn
                     objectName: "noteDetailFullScreenBtn"
-                    Layout.preferredWidth: implicitWidth
-                    Layout.minimumWidth: implicitWidth
                     Layout.alignment: Qt.AlignVCenter
                     active: noteDetailWindow.isFullScreen
-                    text: noteDetailWindow.isFullScreen ? ("🗗 " + i18n.tr("Compact")) : ("⛶ " + i18n.tr("Full Screen"))
+                    iconPath: noteDetailWindow.isFullScreen ? root.icons.fsExit : root.icons.fs
+                    tip: noteDetailWindow.isFullScreen ? i18n.tr("Exit Full Screen") : i18n.tr("Full Screen")
                     onClicked: noteDetailWindow.isFullScreen = !noteDetailWindow.isFullScreen
                 }
             }
@@ -9122,17 +9136,14 @@ ApplicationWindow {
                     }
                 }
 
-                ThemedButton {
-                    Layout.maximumWidth: 220
-                    text: {
-                        var recipient = noteDetailWindow.targetChatTitle.trim()
-                        if (recipient.length > 22) {
-                            recipient = recipient.substring(0, 21) + "…"
-                        }
-                        return "📤 " + (recipient.length > 0
-                                        ? i18n.tr("Send to %1").arg(recipient)
-                                        : i18n.tr("Send to Chat"))
-                    }
+                IconButton {
+                    variant: "primary"
+                    implicitWidth: 30
+                    implicitHeight: 30
+                    iconPath: root.icons.arrowUp
+                    tip: noteDetailWindow.targetChatTitle.trim().length > 0
+                         ? i18n.tr("Send to %1").arg(noteDetailWindow.targetChatTitle.trim())
+                         : i18n.tr("Send to Chat")
                     enabled: !noteDetailWindow.noteSendInFlight && !backend.sendingMessage && noteDetailWindow.targetChatGuid !== "" && (noteDetailTitleInput.text.trim().length > 0 || noteDetailBodyInput.text.trim().length > 0)
                     onClicked: {
                         if (noteDetailWindow.noteSendInFlight || backend.sendingMessage || noteDetailWindow.targetChatGuid === "") return
@@ -9445,22 +9456,17 @@ ApplicationWindow {
                         noteTitleInput.forceActiveFocus()
                     }
                 }
-                ThemedButton {
+                IconButton {
                     id: notesFullScreenBtn
                     objectName: "notesFullScreenBtn"
                     active: icloudNotesPopup.isFullScreen
-                    leftPadding: 10
-                    rightPadding: 10
-                    text: icloudNotesPopup.width < 660
-                          ? (icloudNotesPopup.isFullScreen ? "🗗" : "⛶")
-                          : (icloudNotesPopup.isFullScreen ? ("🗗 " + i18n.tr("Compact")) : ("⛶ " + i18n.tr("Full Screen")))
+                    iconPath: icloudNotesPopup.isFullScreen ? root.icons.fsExit : root.icons.fs
+                    tip: icloudNotesPopup.isFullScreen ? i18n.tr("Exit Full Screen") : i18n.tr("Full Screen")
                     onClicked: icloudNotesPopup.isFullScreen = !icloudNotesPopup.isFullScreen
                 }
-                ThemedButton {
-                    variant: "close"
-                    text: "✕"
-                    leftPadding: 10
-                    rightPadding: 10
+                IconButton {
+                    iconPath: root.icons.close
+                    tip: i18n.tr("Close (Esc)")
                     onClicked: icloudNotesPopup.close()
                 }
             }
@@ -10016,9 +10022,12 @@ ApplicationWindow {
                                 }
                             }
 
-                            ThemedButton {
-                                compact: true
-                                text: noteSideDetailPane.width < 460 ? ("📤 " + i18n.tr("Send")) : ("📤 " + i18n.tr("Send to Chat"))
+                            IconButton {
+                                variant: "primary"
+                                implicitWidth: 30
+                                implicitHeight: 30
+                                iconPath: root.icons.arrowUp
+                                tip: i18n.tr("Send to %1").arg(backend.selectedChatTitle || i18n.tr("active chat"))
                                 enabled: backend.selectedChatGuid !== "" && (noteTitleInput.text.trim().length > 0 || noteBodyInput.text.trim().length > 0)
                                 onClicked: {
                                     var textToSend = noteTitleInput.text.trim()
@@ -10030,9 +10039,9 @@ ApplicationWindow {
                                 }
                             }
 
-                            ThemedButton {
-                                compact: true
-                                text: "📋 " + i18n.tr("Copy")
+                            IconButton {
+                                iconPath: root.icons.copy
+                                tip: i18n.tr("Copy Note")
                                 enabled: noteTitleInput.text.trim().length > 0 || noteBodyInput.text.trim().length > 0
                                 onClicked: {
                                     var textToCopy = noteTitleInput.text.trim()
@@ -10207,18 +10216,17 @@ ApplicationWindow {
                         eventsListView.positionViewAtBeginning()
                     }
                 }
-                ThemedButton {
+                IconButton {
                     id: calendarFullScreenBtn
                     objectName: "calendarFullScreenBtn"
                     active: icloudCalendarPopup.isFullScreen
-                    text: icloudCalendarPopup.width < 640
-                          ? (icloudCalendarPopup.isFullScreen ? "🗗" : "⛶")
-                          : (icloudCalendarPopup.isFullScreen ? ("🗗 " + i18n.tr("Compact")) : ("⛶ " + i18n.tr("Full Screen")))
+                    iconPath: icloudCalendarPopup.isFullScreen ? root.icons.fsExit : root.icons.fs
+                    tip: icloudCalendarPopup.isFullScreen ? i18n.tr("Exit Full Screen") : i18n.tr("Full Screen")
                     onClicked: icloudCalendarPopup.isFullScreen = !icloudCalendarPopup.isFullScreen
                 }
-                ThemedButton {
-                    variant: "close"
-                    text: "✕"
+                IconButton {
+                    iconPath: root.icons.close
+                    tip: i18n.tr("Close (Esc)")
                     onClicked: icloudCalendarPopup.close()
                 }
             }
@@ -10357,9 +10365,9 @@ ApplicationWindow {
                             }
                         }
 
-                        ThemedButton {
-                            compact: true
-                            text: "📤 " + i18n.tr("Share")
+                        IconButton {
+                            iconPath: root.icons.share
+                            tip: i18n.tr("Share to %1").arg(backend.selectedChatTitle || i18n.tr("active chat"))
                             enabled: backend.selectedChatGuid !== ""
                             onClicked: {
                                 var d = new Date(modelData.startMs || Date.now())
@@ -10553,22 +10561,22 @@ ApplicationWindow {
                         backend.syncIcloudPhotos()
                     }
                 }
-                ThemedButton {
-                    text: icloudPhotosPopup.width < 680 ? "🔄" : ("🔄 " + i18n.tr("Refresh"))
+                IconButton {
+                    iconPath: root.icons.refresh
+                    tip: i18n.tr("Refresh")
                     onClicked: backend.fetchIcloudPhotos(backend.icloudPhotosPage, false, true)
                 }
-                ThemedButton {
+                IconButton {
                     id: photosFullScreenBtn
                     objectName: "photosFullScreenBtn"
                     active: icloudPhotosPopup.isFullScreen
-                    text: icloudPhotosPopup.width < 680
-                          ? (icloudPhotosPopup.isFullScreen ? "🗗" : "⛶")
-                          : (icloudPhotosPopup.isFullScreen ? ("🗗 " + i18n.tr("Compact")) : ("⛶ " + i18n.tr("Full Screen")))
+                    iconPath: icloudPhotosPopup.isFullScreen ? root.icons.fsExit : root.icons.fs
+                    tip: icloudPhotosPopup.isFullScreen ? i18n.tr("Exit Full Screen") : i18n.tr("Full Screen")
                     onClicked: icloudPhotosPopup.isFullScreen = !icloudPhotosPopup.isFullScreen
                 }
-                ThemedButton {
-                    variant: "close"
-                    text: "✕"
+                IconButton {
+                    iconPath: root.icons.close
+                    tip: i18n.tr("Close (Esc)")
                     onClicked: icloudPhotosPopup.close()
                 }
             }
@@ -16121,7 +16129,6 @@ ApplicationWindow {
             height: 50
             color: theme.overlayBackground
             z: 5
-            readonly property bool compactTopBar: photoViewerCard.width < 720
 
             MouseArea { anchors.fill: parent }
 
@@ -16131,15 +16138,8 @@ ApplicationWindow {
                 anchors.rightMargin: 14
                 spacing: 8
 
-                Text {
-                    text: photoViewerModal.currentPhoto.isVideo
-                          ? ("🎬 " + (photoViewerModal.currentPhoto.name || i18n.tr("Video")))
-                          : ("🖼 " + i18n.tr("Photo"))
-                    textFormat: Text.PlainText
-                    font.pixelSize: theme.fontSize + 1
-                    font.bold: true
-                    color: theme.brightForeground
-                    elide: Text.ElideRight
+                // No title: the photo speaks for itself (Apple Quick Look style)
+                Item {
                     Layout.fillWidth: true
                     Layout.minimumWidth: 40
                 }
@@ -16163,46 +16163,27 @@ ApplicationWindow {
                 }
 
                 // Zoom Out (-)
-                Rectangle {
+                IconButton {
                     visible: !photoViewerModal.currentPhoto.isVideo
-                    height: 30
-                    width: 30
-                    radius: 7
-                    color: zoomOutMouse.containsMouse ? theme.selection : theme.lighterBackground
-                    border.width: 1
-                    border.color: theme.muted
-                    Text {
-                        anchors.centerIn: parent
-                        text: "−"
-                        font.pixelSize: theme.fontSize + 2
-                        font.bold: true
-                        color: theme.brightForeground
-                    }
-                    MouseArea {
-                        id: zoomOutMouse
-                        anchors.fill: parent
-                        hoverEnabled: true
-                        cursorShape: Qt.PointingHandCursor
-                        onClicked: root.zoomPhotoViewer(-0.25)
-                    }
+                    iconPath: root.icons.minus
+                    tip: i18n.tr("Zoom Out")
+                    onClicked: root.zoomPhotoViewer(-0.25)
                 }
 
                 // Zoom Reset Pill (100%)
                 Rectangle {
                     visible: !photoViewerModal.currentPhoto.isVideo
-                    height: 30
-                    implicitWidth: zoomPctTxt.implicitWidth + 14
-                    radius: 7
-                    color: zoomResetMouse.containsMouse ? theme.selection : theme.lighterBackground
-                    border.width: 1
-                    border.color: root.photoViewerZoom !== 1.0 ? theme.accent : theme.muted
+                    height: 32
+                    implicitWidth: zoomPctTxt.implicitWidth + 16
+                    radius: 8
+                    color: zoomResetMouse.containsMouse ? Qt.rgba(theme.accent.r, theme.accent.g, theme.accent.b, 0.16) : "transparent"
                     Text {
                         id: zoomPctTxt
                         anchors.centerIn: parent
                         text: Math.round(root.photoViewerZoom * 100) + "%"
                         font.pixelSize: theme.fontSize - 2
                         font.bold: true
-                        color: root.photoViewerZoom !== 1.0 ? theme.accent : theme.foreground
+                        color: (root.photoViewerZoom !== 1.0 || zoomResetMouse.containsMouse) ? theme.accent : theme.foreground
                     }
                     MouseArea {
                         id: zoomResetMouse
@@ -16215,94 +16196,59 @@ ApplicationWindow {
                             root.photoViewerPanY = 0
                         }
                     }
+                    ToolTip.visible: zoomResetMouse.containsMouse
+                    ToolTip.text: i18n.tr("Actual Size")
+                    ToolTip.delay: 400
                 }
 
                 // Zoom In (+)
-                Rectangle {
+                IconButton {
                     visible: !photoViewerModal.currentPhoto.isVideo
-                    height: 30
-                    width: 30
-                    radius: 7
-                    color: zoomInMouse.containsMouse ? theme.selection : theme.lighterBackground
-                    border.width: 1
-                    border.color: theme.muted
-                    Text {
-                        anchors.centerIn: parent
-                        text: "+"
-                        font.pixelSize: theme.fontSize + 2
-                        font.bold: true
-                        color: theme.brightForeground
-                    }
-                    MouseArea {
-                        id: zoomInMouse
-                        anchors.fill: parent
-                        hoverEnabled: true
-                        cursorShape: Qt.PointingHandCursor
-                        onClicked: root.zoomPhotoViewer(0.25)
-                    }
+                    iconPath: root.icons.plus
+                    tip: i18n.tr("Zoom In")
+                    onClicked: root.zoomPhotoViewer(0.25)
                 }
 
-                // Send to Active Chat Button
-                Rectangle {
+                // Send to Active Chat: same accent ↑ circle as the composer's Send
+                IconButton {
                     id: photoViewerSendBtn
                     objectName: "photoViewerSendBtn"
                     visible: backend.selectedChatGuid.length > 0 && !photoViewerModal.currentPhoto.isRemoteMedia && ((!!photoViewerModal.currentPhoto.guid && !photoViewerModal.currentPhoto.isCloudEvicted) || (!!photoViewerModal.currentPhoto.localUrl && photoViewerModal.currentPhoto.localUrl.length > 0))
-                    height: 30
-                    implicitWidth: sendViewerTxt.implicitWidth + 16
-                    radius: 7
-                    color: sendViewerMouse.containsMouse ? theme.accent : theme.selection
-                    border.width: 1
-                    border.color: theme.accent
-                    Text {
-                        id: sendViewerTxt
-                        anchors.centerIn: parent
-                        text: photoViewerTopBar.compactTopBar ? "📤" : ("📤 " + i18n.tr("Send"))
-                        font.pixelSize: theme.fontSize - 2
-                        font.bold: true
-                        color: theme.brightForeground
-                    }
-                    ToolTip.visible: sendViewerMouse.containsMouse
-                    ToolTip.text: i18n.tr("Send to ") + (backend.selectedChatTitle || i18n.tr("active chat"))
-                    MouseArea {
-                        id: sendViewerMouse
-                        anchors.fill: parent
-                        hoverEnabled: true
-                        cursorShape: Qt.PointingHandCursor
-                        onClicked: {
-                            var cp = photoViewerModal.currentPhoto
-                            if (!cp || backend.selectedChatGuid.length === 0) return
-                            if (cp.localUrl && cp.localUrl.length > 0) {
-                                var lp = cp.localUrl
-                                if (lp.indexOf("file://") === 0) {
-                                    lp = decodeURIComponent(lp.slice(7))
-                                    if (/^\/[A-Za-z]:/.test(lp)) lp = lp.slice(1)
-                                }
-                                if (lp.indexOf("/") === 0 || /^[A-Za-z]:[\\/]/.test(lp)) {
-                                    backend.sendAttachment(backend.selectedChatGuid, lp)
-                                    root.closePhotoViewer()
-                                    return
-                                }
+                    variant: "primary"
+                    implicitWidth: 30
+                    implicitHeight: 30
+                    iconSize: 18
+                    iconPath: root.icons.arrowUp
+                    tip: i18n.tr("Send to %1").arg(backend.selectedChatTitle || i18n.tr("active chat"))
+                    onClicked: {
+                        var cp = photoViewerModal.currentPhoto
+                        if (!cp || backend.selectedChatGuid.length === 0) return
+                        if (cp.localUrl && cp.localUrl.length > 0) {
+                            var lp = cp.localUrl
+                            if (lp.indexOf("file://") === 0) {
+                                lp = decodeURIComponent(lp.slice(7))
+                                if (/^\/[A-Za-z]:/.test(lp)) lp = lp.slice(1)
                             }
-                            if (cp.guid && cp.guid.length > 0 && !cp.isCloudEvicted) {
-                                backend.shareIcloudPhotoToChat(backend.selectedChatGuid, cp.guid, cp.name || "photo.jpg")
+                            if (lp.indexOf("/") === 0 || /^[A-Za-z]:[\\/]/.test(lp)) {
+                                backend.sendAttachment(backend.selectedChatGuid, lp)
                                 root.closePhotoViewer()
+                                return
                             }
+                        }
+                        if (cp.guid && cp.guid.length > 0 && !cp.isCloudEvicted) {
+                            backend.shareIcloudPhotoToChat(backend.selectedChatGuid, cp.guid, cp.name || "photo.jpg")
+                            root.closePhotoViewer()
                         }
                     }
                 }
 
                 // Open Externally / Open in Browser Button (Videos)
-                ThemedButton {
+                IconButton {
                     id: photoViewerOpenExternallyBtn
                     objectName: "photoViewerOpenExternallyBtn"
                     visible: Boolean(photoViewerModal.currentPhoto.isVideo && (photoViewerModal.currentPhoto.guid || photoViewerModal.currentPhoto.pageUrl))
-                    compact: true
-                    variant: "secondary"
-                    text: photoViewerTopBar.compactTopBar
-                          ? "↗"
-                          : ("↗ " + (photoViewerModal.currentPhoto.pageUrl ? i18n.tr("Open in Browser") : i18n.tr("Open Externally")))
-                    ToolTip.visible: hovered
-                    ToolTip.text: photoViewerModal.currentPhoto.pageUrl ? i18n.tr("Open in Browser") : i18n.tr("Open in External Player")
+                    iconPath: root.icons.openNew
+                    tip: photoViewerModal.currentPhoto.pageUrl ? i18n.tr("Open in Browser") : i18n.tr("Open in External Player")
                     onClicked: {
                         var cp = photoViewerModal.currentPhoto
                         if (cp && cp.pageUrl && cp.pageUrl.length > 0) {
@@ -16314,15 +16260,13 @@ ApplicationWindow {
                 }
 
                 // Delete iCloud Photo Button
-                ThemedButton {
+                IconButton {
                     id: photoViewerDeleteBtn
                     objectName: "photoViewerDeleteBtn"
                     visible: Boolean(photoViewerModal.currentPhoto.isIcloudPhoto && photoViewerModal.currentPhoto.guid)
-                    compact: true
                     variant: "danger"
-                    text: "🗑"
-                    ToolTip.visible: hovered
-                    ToolTip.text: i18n.tr("Delete from iCloud Photos")
+                    iconPath: root.icons.trash
+                    tip: i18n.tr("Delete from iCloud Photos")
                     onClicked: {
                         var cp = photoViewerModal.currentPhoto
                         if (!cp || !cp.guid) return
@@ -16356,90 +16300,34 @@ ApplicationWindow {
                 }
 
                 // Copy Image Button (Ctrl+C)
-                Rectangle {
+                IconButton {
                     visible: !photoViewerModal.currentPhoto.isVideo
-                    height: 30
-                    implicitWidth: copyViewerTxt.implicitWidth + 16
-                    radius: 7
-                    color: copyViewerMouse.containsMouse ? theme.selection : theme.lighterBackground
-                    border.width: 1
-                    border.color: copyViewerMouse.containsMouse ? theme.accent : theme.muted
-                    Text {
-                        id: copyViewerTxt
-                        anchors.centerIn: parent
-                        text: photoViewerTopBar.compactTopBar ? "󰆏" : ("󰆏 " + i18n.tr("Copy"))
-                        font.pixelSize: theme.fontSize - 2
-                        font.bold: true
-                        color: copyViewerMouse.containsMouse ? theme.accent : theme.brightForeground
-                    }
-                    ToolTip.visible: copyViewerMouse.containsMouse
-                    ToolTip.text: i18n.tr("Copy Image (Ctrl+C)")
-                    MouseArea {
-                        id: copyViewerMouse
-                        anchors.fill: parent
-                        hoverEnabled: true
-                        cursorShape: Qt.PointingHandCursor
-                        onClicked: {
-                            var cp = photoViewerModal.currentPhoto
-                            if (cp) {
-                                backend.copyImageToClipboard(cp.localUrl || "", cp.guid || "")
-                            }
+                    iconPath: root.icons.copy
+                    tip: i18n.tr("Copy Image (Ctrl+C)")
+                    onClicked: {
+                        var cp = photoViewerModal.currentPhoto
+                        if (cp) {
+                            backend.copyImageToClipboard(cp.localUrl || "", cp.guid || "")
                         }
                     }
                 }
 
                 // Full Screen / Compact Toggle Button
-                Rectangle {
+                IconButton {
                     id: photoViewerFullScreenBtn
                     objectName: "photoViewerFullScreenBtn"
-                    height: 30
-                    implicitWidth: fsViewerTxt.implicitWidth + 16
-                    radius: 7
-                    color: fsViewerMouse.containsMouse ? theme.selection : theme.lighterBackground
-                    border.width: 1
-                    border.color: root.photoViewerFullScreen ? theme.accent : theme.muted
-                    Text {
-                        id: fsViewerTxt
-                        anchors.centerIn: parent
-                        text: photoViewerTopBar.compactTopBar
-                              ? (root.photoViewerFullScreen ? "🗗" : "⛶")
-                              : (root.photoViewerFullScreen ? ("🗗 " + i18n.tr("Compact")) : ("⛶ " + i18n.tr("Full Screen")))
-                        font.pixelSize: theme.fontSize - 2
-                        font.bold: true
-                        color: root.photoViewerFullScreen ? theme.accent : theme.brightForeground
-                    }
-                    MouseArea {
-                        id: fsViewerMouse
-                        anchors.fill: parent
-                        hoverEnabled: true
-                        cursorShape: Qt.PointingHandCursor
-                        onClicked: root.photoViewerFullScreen = !root.photoViewerFullScreen
-                    }
+                    active: root.photoViewerFullScreen
+                    iconPath: root.photoViewerFullScreen ? root.icons.fsExit : root.icons.fs
+                    tip: root.photoViewerFullScreen ? i18n.tr("Exit Full Screen") : i18n.tr("Full Screen")
+                    onClicked: root.photoViewerFullScreen = !root.photoViewerFullScreen
                 }
 
                 // Close Button (Esc)
-                Rectangle {
-                    height: 30
-                    implicitWidth: closeViewerTxt.implicitWidth + 16
-                    radius: 7
-                    color: closeViewerMouse.containsMouse ? "#c53b53" : theme.lighterBackground
-                    border.width: 1
-                    border.color: closeViewerMouse.containsMouse ? "#f7768e" : theme.muted
-                    Text {
-                        id: closeViewerTxt
-                        anchors.centerIn: parent
-                        text: photoViewerTopBar.compactTopBar ? "✕" : ("✕ " + i18n.tr("Close (Esc)"))
-                        font.pixelSize: theme.fontSize - 2
-                        font.bold: true
-                        color: closeViewerMouse.containsMouse ? "#ffffff" : theme.brightForeground
-                    }
-                    MouseArea {
-                        id: closeViewerMouse
-                        anchors.fill: parent
-                        hoverEnabled: true
-                        cursorShape: Qt.PointingHandCursor
-                        onClicked: root.closePhotoViewer()
-                    }
+                IconButton {
+                    objectName: "photoViewerCloseBtn"
+                    iconPath: root.icons.close
+                    tip: i18n.tr("Close (Esc)")
+                    onClicked: root.closePhotoViewer()
                 }
             }
         }

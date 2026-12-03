@@ -9,6 +9,7 @@
         <file>RoundAvatar.qml</file>
         <file>TypingIndicator.qml</file>
         <file>DashedOutline.qml</file>
+        <file>IconButton.qml</file>
         <file>bluepill.svg</file>
         <file alias="imessage-notify.wav">../resources/imessage-notify.wav</file>
         <file>i18n/da.json</file>
