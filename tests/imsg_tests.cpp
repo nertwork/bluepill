@@ -7662,6 +7662,19 @@ private slots:
         QCOMPARE(sendBtn->isVisible(), true);
         QVERIFY(sendBtn->width() > 16);
         QVERIFY(fsBtn->x() + fsBtn->width() <= card->width());
+
+        // Its send button attaches the photo to the composer; it does not send it
+        {
+            const int msgsBefore = backend.messages().size();
+            win->setProperty("photoViewerIndex", 1);
+            QMetaObject::invokeMethod(sendBtn, "clicked");
+            QCOMPARE(win->property("showPhotoViewer").toBool(), false);
+            QCOMPARE(win->property("stagedAttachmentPath").toString(), QStringLiteral("/tmp/nonexistent-second.jpg"));
+            QCOMPARE(backend.messages().size(), msgsBefore);
+            QMetaObject::invokeMethod(win, "clearStagedAttachment");
+            QMetaObject::invokeMethod(win, "openPhotoViewer", Q_ARG(QVariant, QVariant::fromValue(items)), Q_ARG(QVariant, 0));
+            QCoreApplication::processEvents();
+        }
         QVERIFY(fullImg->property("source").toUrl().toString().contains(QStringLiteral("att-view-1")));
 
         // Panning MouseArea must sit on photoCanvasArea (parent of fullPhotoImage), not inside fullPhotoImage

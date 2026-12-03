@@ -16219,10 +16219,12 @@ ApplicationWindow {
                     implicitHeight: 30
                     iconSize: 18
                     iconPath: root.icons.arrowUp
-                    tip: i18n.tr("Send to %1").arg(backend.selectedChatTitle || i18n.tr("active chat"))
+                    tip: i18n.tr("Add to message to %1").arg(backend.selectedChatTitle || i18n.tr("active chat"))
+                    // Attaches the photo to the composer (like iOS "Share → Messages"); nothing is sent yet
                     onClicked: {
                         var cp = photoViewerModal.currentPhoto
-                        if (!cp || backend.selectedChatGuid.length === 0) return
+                        var chatGuid = backend.selectedChatGuid
+                        if (!cp || chatGuid.length === 0) return
                         if (cp.localUrl && cp.localUrl.length > 0) {
                             var lp = cp.localUrl
                             if (lp.indexOf("file://") === 0) {
@@ -16230,13 +16232,14 @@ ApplicationWindow {
                                 if (/^\/[A-Za-z]:/.test(lp)) lp = lp.slice(1)
                             }
                             if (lp.indexOf("/") === 0 || /^[A-Za-z]:[\\/]/.test(lp)) {
-                                backend.sendAttachment(backend.selectedChatGuid, lp)
                                 root.closePhotoViewer()
+                                root.stageIncomingFiles([lp], chatGuid)
                                 return
                             }
                         }
                         if (cp.guid && cp.guid.length > 0 && !cp.isCloudEvicted) {
-                            backend.shareIcloudPhotoToChat(backend.selectedChatGuid, cp.guid, cp.name || "photo.jpg")
+                            // Downloads it first, then stages it via onIcloudPhotoStaged
+                            backend.stageIcloudPhotoForChat(chatGuid, cp.guid, cp.name || "photo.jpg")
                             root.closePhotoViewer()
                         }
                     }
