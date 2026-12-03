@@ -14796,7 +14796,7 @@ void Backend::importDroppedUrls(const QStringList &urls, const QString &chatGuid
 static QString vcardEscape(QString v) {
     v.replace(QLatin1Char('\\'), QStringLiteral("\\\\"));
     v.replace(QLatin1Char(','), QStringLiteral("\\,"));
-    v.replace(QLatin1Char(';'), QStringLiteral("\;"));
+    v.replace(QLatin1Char(';'), QStringLiteral("\\;"));
     v.replace(QStringLiteral("\r\n"), QStringLiteral("\\n"));
     v.replace(QLatin1Char('\n'), QStringLiteral("\\n"));
     return v;

@@ -13427,6 +13427,9 @@ private slots:
         QVERIFY(card.contains(QStringLiteral("FN:Jane Doe\\, Jr.\r\n")));
         QVERIFY(card.contains(QStringLiteral("TEL:+15555550100\r\n")));
         QVERIFY(card.trimmed().endsWith(QStringLiteral("END:VCARD")));
+        // vCard special characters are escaped (RFC 2426: backslash, comma, semicolon)
+        const QString escCard = backend.contactVCard(QStringLiteral("+15555550100"), QStringLiteral("A;B\\C"));
+        QVERIFY(escCard.contains(QStringLiteral("FN:A\\;B\\\\C")));
         const QString emailCard = backend.contactVCard(QStringLiteral("user@example.com"), QString());
         QVERIFY(emailCard.contains(QStringLiteral("EMAIL:user@example.com\r\n")));
 
