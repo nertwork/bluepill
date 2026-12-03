@@ -382,6 +382,8 @@ class Backend : public QObject {
     Q_PROPERTY(bool icloudPhotosEnabled READ icloudPhotosEnabled WRITE setIcloudPhotosEnabled NOTIFY icloudHubModulesChanged)
     Q_PROPERTY(bool sendingMessage READ sendingMessage NOTIFY sendingMessageChanged)
     Q_PROPERTY(bool multimediaSupported READ multimediaSupported CONSTANT)
+    // Chats (canonical GUIDs) where the other side is currently typing
+    Q_PROPERTY(QStringList typingChatGuids READ typingChatGuids NOTIFY typingChanged)
 
 
 public:
@@ -725,6 +727,12 @@ public:
     Q_INVOKABLE void seedDemoData() { loadDemoData(); }
     Q_INVOKABLE void saveContact(const QString &firstName, const QString &lastName, const QString &phone, const QString &email);
     Q_INVOKABLE void syncContactsNow();
+    QStringList typingChatGuids() const { return m_typingExpiry.keys(); }
+    Q_INVOKABLE bool isChatTyping(const QString &chatGuid) const;
+    // Composer activity: shows our typing bubble on the other side while text is entered
+    Q_INVOKABLE void notifyComposerTyping(const QString &chatGuid, bool hasText);
+    Q_INVOKABLE void stopComposerTyping();
+    void handleTypingIndicatorForTest(const QString &chatGuid, bool display) { applyRemoteTyping(chatGuid, display); }
     // A Mac contact's fields for Edit Contact: firstName, lastName, phone, email, and
     // rows ({label, value}) for every populated field. found=false when unknown.
     Q_INVOKABLE QVariantMap contactDetails(const QString &address) const;
@@ -748,6 +756,17 @@ public:
     Q_INVOKABLE QString pasteClipboardImageToTempFile();
     Q_INVOKABLE bool sendAttachment(const QString &chatGuid, const QString &filePath, const QString &caption = QString());
     Q_INVOKABLE bool sendAttachments(const QString &chatGuid, const QStringList &filePaths, const QString &caption = QString());
+    // "+" menu → Photos & Files…: native picker; returns local paths (empty if cancelled)
+    Q_INVOKABLE QStringList pickAttachmentFiles();
+    // Drag & drop: local file URLs resolve at once, web URLs (images dragged out of a browser)
+    // download to a private temp file first. Each result arrives via droppedAttachmentReady.
+    Q_INVOKABLE void importDroppedUrls(const QStringList &urls, const QString &chatGuid);
+    // Contact card share menu (vCard 3.0)
+    Q_INVOKABLE QString contactVCard(const QString &address, const QString &displayName) const;
+    Q_INVOKABLE QString writeContactVCardFile(const QString &address, const QString &displayName) const;
+    Q_INVOKABLE void copyContactVCard(const QString &address, const QString &displayName);
+    Q_INVOKABLE bool saveContactVCardAs(const QString &address, const QString &displayName);
+    Q_INVOKABLE void openContactVCard(const QString &address, const QString &displayName);
     // Audio, Voice, Effects & Scheduling
     Q_INVOKABLE static bool isAudioAttachment(const QString &mimeType, const QString &fileName);
     Q_INVOKABLE static bool isVideoAttachment(const QString &mimeType, const QString &fileName);
@@ -1006,6 +1025,7 @@ signals:
     void notificationsChanged();
     void omarchyDndChanged();
     void chatsChanged();
+    void typingChanged();
     void contactsChanged();
     void aboutToChangeMessages();
     void messagesChanged();
@@ -1026,6 +1046,7 @@ signals:
     void toastMessage(const QString &text);
     void requestRaiseWindow();
     void attachmentSendRejected(const QString &chatGuid, const QStringList &rejectedPaths, const QString &unsentCaption);
+    void droppedAttachmentReady(const QString &path, const QString &chatGuid);
     void attachmentReady(const QString &attachmentGuid, const QString &localUrl);
     void videoPosterReady(const QString &attachmentGuid, const QString &posterUrl);
     void linkPreviewUpdated(const QString &messageGuid, const QVariantMap &previewData);
@@ -1195,6 +1216,15 @@ private:
     QTimer m_reconnectTimer;
     QTimer m_socketReconnectTimer;
     QTimer m_contactsRefreshTimer;
+    QTimer m_autoSyncTimer;
+    QTimer m_typingExpiryTimer;
+    QTimer m_outgoingTypingIdleTimer;
+    QHash<QString, qint64> m_typingExpiry;      // canonical chat guid -> expiry (ms since epoch)
+    QString m_outgoingTypingChatGuid;            // chat we've told the relay we're typing in
+    qint64 m_outgoingTypingSentMs = 0;
+    void applyRemoteTyping(const QString &chatGuid, bool display);
+    void sendTypingState(const QString &chatGuid, bool typing);
+    void backgroundSync();
     QString m_socketSid;
     bool m_socketConnecting = false;
     mutable QTimer m_saveCacheTimer;

@@ -6771,7 +6771,11 @@ private slots:
             };
             auto *historyCol = win->findChild<QQuickItem *>(QStringLiteral("historySettingsCol"));
             QVERIFY(historyCol != nullptr);
-            auto *syncNowBtn = win->findChild<QQuickItem *>(QStringLiteral("topSyncBtn"));  // Sync lives in the top bar
+            // No manual Sync button: conversations and contacts sync automatically once a minute
+            QVERIFY(win->findChild<QQuickItem *>(QStringLiteral("topSyncBtn")) == nullptr);
+            // No gear: the BluePill badge is the Settings button
+            QVERIFY(win->findChild<QQuickItem *>(QStringLiteral("topServerConfigBtn")) == nullptr);
+            QVERIFY(win->findChild<QQuickItem *>(QStringLiteral("homeBrandMouse")) != nullptr);
             auto *webUiBtn = findVisual(historyCol, QStringLiteral("settingsWebUiBtn"));
             auto *settingsTitle = win->findChild<QQuickItem *>(QStringLiteral("settingsModalTitle"));
             auto *cfgBadge = win->findChild<QQuickItem *>(QStringLiteral("cfgStatusBadge"));
@@ -6779,7 +6783,6 @@ private slots:
             auto *presetGrid = win->findChild<QQuickItem *>(QStringLiteral("soundPresetGrid"));
             QVERIFY(statusDot != nullptr);
             QVERIFY(serverBtnText != nullptr);
-            QVERIFY(syncNowBtn != nullptr);
             QVERIFY(webUiBtn != nullptr);
             // The relay status isn't printed in the top bar; it's the dot's tooltip
             QVERIFY(win->findChild<QQuickItem *>(QStringLiteral("topStatusPill")) == nullptr);
@@ -13277,6 +13280,102 @@ private slots:
         QCOMPARE(getContactCount, getsBeforeErr);
     }
 
+    void testTypingIndicatorEventsAndUiPolish() {
+        Backend backend(false);
+        backend.loadDemoData();
+        QVERIFY(!backend.chats().isEmpty());
+        const QString guid = backend.chats().first().toMap().value(QStringLiteral("guid")).toString();
+        QSignalSpy typingSpy(&backend, &Backend::typingChanged);
+
+        // Relay socket event → the row shows the typing bubble
+        const QByteArray started = "42" + QJsonDocument(QJsonArray{QStringLiteral("typing-indicator"),
+            QJsonObject{{QStringLiteral("display"), true}, {QStringLiteral("guid"), guid}}}).toJson(QJsonDocument::Compact);
+        backend.handleSocketIoPayloadForTest(started);
+        QVERIFY(backend.isChatTyping(guid));
+        QVERIFY(backend.typingChatGuids().contains(backend.resolveCanonicalChatGuid(guid)));
+        QCOMPARE(typingSpy.count(), 1);
+
+        // Repeats don't re-notify; "stopped" clears it
+        backend.handleSocketIoPayloadForTest(started);
+        QCOMPARE(typingSpy.count(), 1);
+        backend.handleTypingIndicatorForTest(guid, false);
+        QVERIFY(!backend.isChatTyping(guid));
+        QCOMPARE(typingSpy.count(), 2);
+
+        // An incoming message ends the typing bubble too
+        backend.handleTypingIndicatorForTest(guid, true);
+        QVERIFY(backend.isChatTyping(guid));
+        const QByteArray incoming = "42" + QJsonDocument(QJsonArray{QStringLiteral("new-message"),
+            QJsonObject{{QStringLiteral("guid"), QStringLiteral("typing-test-msg")},
+                        {QStringLiteral("text"), QStringLiteral("hi")},
+                        {QStringLiteral("isFromMe"), false},
+                        {QStringLiteral("dateCreated"), QDateTime::currentMSecsSinceEpoch()},
+                        {QStringLiteral("chats"), QJsonArray{QJsonObject{{QStringLiteral("guid"), guid}}}}}}).toJson(QJsonDocument::Compact);
+        backend.handleSocketIoPayloadForTest(incoming);
+        QVERIFY(!backend.isChatTyping(guid));
+
+        // Composer typing in demo mode never hits the network and is safe to call
+        backend.notifyComposerTyping(guid, true);
+        backend.notifyComposerTyping(guid, false);
+        backend.stopComposerTyping();
+
+        QFile qmlFile(QStringLiteral(":/Main.qml"));
+        QVERIFY(qmlFile.open(QIODevice::ReadOnly | QIODevice::Text));
+        const QString qml = QString::fromUtf8(qmlFile.readAll());
+        // Service badge gone from the sidebar; typing bubble in its place and in the timeline
+        QVERIFY(!qml.contains(QStringLiteral("id: srvLabel")));
+        QVERIFY(qml.contains(QStringLiteral("objectName: \"rowTypingIndicator\"")));
+        QVERIFY(qml.contains(QStringLiteral("objectName: \"timelineTypingIndicator\"")));
+        QVERIFY(qml.contains(QStringLiteral("backend.notifyComposerTyping(")));
+        // Sync button and gear removed; bell drawn in the theme color
+        QVERIFY(!qml.contains(QStringLiteral("objectName: \"topSyncBtn\"")));
+        QVERIFY(!qml.contains(QStringLiteral("objectName: \"topServerConfigBtn\"")));
+        QVERIFY(qml.contains(QStringLiteral("objectName: \"topNotifIcon\"")));
+        // "+" menu picks files; drops are accepted; contact card has a share menu
+        QVERIFY(qml.contains(QStringLiteral("objectName: \"composerPickFilesBtn\"")));
+        QVERIFY(qml.contains(QStringLiteral("objectName: \"conversationDropArea\"")));
+        QVERIFY(qml.contains(QStringLiteral("objectName: \"contactShareBtn\"")));
+        QVERIFY(!qml.contains(QStringLiteral("\"🎙 Voice Memo\"")));
+        QFile typingQml(QStringLiteral(":/TypingIndicator.qml"));
+        QVERIFY(typingQml.exists());
+    }
+
+    void testContactVCardAndDroppedLocalFiles() {
+        Backend backend(false);
+        backend.loadDemoData();
+        const QString card = backend.contactVCard(QStringLiteral("+15555550100"), QStringLiteral("Jane Doe, Jr."));
+        QVERIFY(card.startsWith(QStringLiteral("BEGIN:VCARD\r\nVERSION:3.0\r\n")));
+        QVERIFY(card.contains(QStringLiteral("FN:Jane Doe\\, Jr.\r\n")));
+        QVERIFY(card.contains(QStringLiteral("TEL:+15555550100\r\n")));
+        QVERIFY(card.trimmed().endsWith(QStringLiteral("END:VCARD")));
+        const QString emailCard = backend.contactVCard(QStringLiteral("user@example.com"), QString());
+        QVERIFY(emailCard.contains(QStringLiteral("EMAIL:user@example.com\r\n")));
+
+        const QString vcfPath = backend.writeContactVCardFile(QStringLiteral("+15555550100"), QStringLiteral("Jane Doe"));
+        QVERIFY(vcfPath.endsWith(QStringLiteral("Jane Doe.vcf")));
+        QFile vcf(vcfPath);
+        QVERIFY(vcf.open(QIODevice::ReadOnly));
+        QCOMPARE(QString::fromUtf8(vcf.readAll()), backend.contactVCard(QStringLiteral("+15555550100"), QStringLiteral("Jane Doe")));
+        vcf.close();
+        QFile::remove(vcfPath);
+
+        // Local files dropped in resolve immediately; non-file, non-web schemes are ignored
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString local = dir.filePath(QStringLiteral("photo.png"));
+        QFile f(local);
+        QVERIFY(f.open(QIODevice::WriteOnly));
+        f.write("x");
+        f.close();
+        QSignalSpy readySpy(&backend, &Backend::droppedAttachmentReady);
+        backend.importDroppedUrls({QUrl::fromLocalFile(local).toString(), QStringLiteral("javascript:alert(1)"),
+                                   QUrl::fromLocalFile(dir.filePath(QStringLiteral("missing.png"))).toString()},
+                                  QStringLiteral("chat-1"));
+        QCOMPARE(readySpy.count(), 1);
+        QCOMPARE(readySpy.first().at(0).toString(), local);
+        QCOMPARE(readySpy.first().at(1).toString(), QStringLiteral("chat-1"));
+    }
+
     void testTogglePinChatPostsToServerAndRollsBackOnError() {
         QTemporaryDir tempDir;
         QVERIFY(tempDir.isValid());
@@ -13685,7 +13784,7 @@ private slots:
             QCOMPARE(noRelayRejSpy.first().at(2).toString(), QStringLiteral("Keep draft"));
         }
 
-        // 5. QML checks for firstRunOnboardingModal, chatServiceSymbolBadge, upper-corner reactionPillItem, right-click actionBar, and multi-image stagedAttachmentBar
+        // 5. QML checks for firstRunOnboardingModal, rowTypingIndicator (no service badge), upper-corner reactionPillItem, right-click actionBar, and multi-image stagedAttachmentBar
         Backend bQml(false);
         bQml.setConfigFilePath(tempDir.filePath(QStringLiteral("config_qml.json")));
         bQml.setStateFilePath(tempDir.filePath(QStringLiteral("state_qml.json")));
@@ -13718,9 +13817,9 @@ private slots:
         QQuickItem *onboardingModal = win->findChild<QQuickItem *>(QStringLiteral("firstRunOnboardingModal"));
         QVERIFY(onboardingModal != nullptr);
 
-        // 5b. chatServiceSymbolBadge exists in sidebar chat delegates
-        QQuickItem *serviceBadge = findVisual(win->contentItem(), QStringLiteral("chatServiceSymbolBadge"));
-        QVERIFY(serviceBadge != nullptr);
+        // 5b. Sidebar rows show a typing bubble slot instead of an always-on service badge
+        QVERIFY(findVisual(win->contentItem(), QStringLiteral("chatServiceSymbolBadge")) == nullptr);
+        QVERIFY(findVisual(win->contentItem(), QStringLiteral("rowTypingIndicator")) != nullptr);
 
         // 5c. Right-click actionBar (no hover open)
         QVERIFY(!bQml.messages().isEmpty());
@@ -13819,7 +13918,8 @@ private slots:
         QVERIFY(qmlFile.open(QIODevice::ReadOnly | QIODevice::Text));
         const QString qml = QString::fromUtf8(qmlFile.readAll());
         QVERIFY(qml.contains(QStringLiteral("objectName: \"firstRunOnboardingModal\"")));
-        QVERIFY(qml.contains(QStringLiteral("objectName: \"chatServiceSymbolBadge\"")));
+        QVERIFY(!qml.contains(QStringLiteral("objectName: \"chatServiceSymbolBadge\"")));
+        QVERIFY(qml.contains(QStringLiteral("objectName: \"rowTypingIndicator\"")));
         QVERIFY(qml.contains(QStringLiteral("anchors.top: bubbleRect.top")));
         QVERIFY(qml.contains(QStringLiteral("objectName: \"reactionPillItem\"")));
     }
