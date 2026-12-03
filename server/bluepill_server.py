@@ -7339,6 +7339,14 @@ end run
             self._send_helper_payload(action, {"chatGuid": cg})
         return {"chatGuid": chat_guid, "read": read, "siblingChatGuids": guids_to_mark}
 
+    def set_typing(self, chat_guid: str, typing: bool) -> Dict[str, Any]:
+        """Show (or clear) our typing indicator on the other side via the Private API helper."""
+        cg = (chat_guid or "").strip()
+        if not cg:
+            return {"chatGuid": "", "typing": False, "dispatched": False}
+        dispatched = self._send_helper_payload("start-typing" if typing else "stop-typing", {"chatGuid": cg})
+        return {"chatGuid": cg, "typing": bool(typing), "dispatched": bool(dispatched)}
+
     def delete_chat(self, chat_guid: str) -> Dict[str, Any]:
         cg = (chat_guid or "").strip()
         if not cg:
@@ -15613,6 +15621,12 @@ class BluePillHTTPHandler(BaseHTTPRequestHandler):
             self._send_json(200, self.engine.mark_chat_read(chat_guid, is_read))
             return
 
+        m_typing = re.match(r"^/api/v1/chat/([^/]+)/typing$", path)
+        if m_typing:
+            chat_guid = urllib.parse.unquote(m_typing.group(1))
+            self._send_json(200, self.engine.set_typing(chat_guid, True))
+            return
+
         if path == "/api/v1/chat/pin":
             chat_guid = str(body.get("chatGuid") or body.get("guid") or "").strip()
             if not chat_guid:
@@ -15794,6 +15808,11 @@ class BluePillHTTPHandler(BaseHTTPRequestHandler):
             self._send_json(401, None, "Unauthorized")
             return
         path = parsed.path.rstrip("/")
+        m_typing = re.match(r"^/api/v1/chat/([^/]+)/typing$", path)
+        if m_typing:
+            chat_guid = urllib.parse.unquote(m_typing.group(1))
+            self._send_json(200, self.engine.set_typing(chat_guid, False))
+            return
         m_chat_msg = re.match(r"^/api/v1/chat/([^/]+)/([^/]+)$", path)
         if m_chat_msg:
             chat_guid = urllib.parse.unquote(m_chat_msg.group(1))
