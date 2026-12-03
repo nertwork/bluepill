@@ -787,8 +787,16 @@ public:
     Q_INVOKABLE bool canSendRecordedVoiceMemoToSelectedChat() const;
     Q_INVOKABLE void refreshAudioDevices();
     Q_INVOKABLE void sendMessageWithEffect(const QString &text, const QString &effectId, const QString &replyToGuid = QString());
-    Q_INVOKABLE void scheduleMessage(const QString &text, qint64 sendAtMs);
+    // Send Later: a new schedule for the open chat, or (with scheduleId) an edit of an existing one
+    Q_INVOKABLE void scheduleMessage(const QString &text, qint64 sendAtMs, const QString &scheduleId = QString());
     Q_INVOKABLE void cancelScheduledMessage(const QString &scheduleId);
+    // Pending scheduled messages for one conversation, soonest first
+    Q_INVOKABLE QVariantList scheduledMessagesForChat(const QString &chatGuid) const;
+    Q_INVOKABLE void fetchScheduledMessages();
+    // Short bubble-pop for UI moments (send-options popout); respects the sound setting
+    Q_INVOKABLE void playPopSound();
+    int popSoundPlayCountForTest() const { return m_popSoundPlayCountForTest; }
+    void applyScheduledMessagesResponseForTest(const QByteArray &body) { applyScheduledMessagesResponse(body); }
     Q_INVOKABLE void addParticipantToActiveChat(const QString &address);
     Q_INVOKABLE void removeParticipantFromActiveChat(const QString &address);
     Q_INVOKABLE void syncChatStateToServer();
@@ -1225,6 +1233,12 @@ private:
     void applyRemoteTyping(const QString &chatGuid, bool display);
     void sendTypingState(const QString &chatGuid, bool typing);
     void backgroundSync();
+    void applyScheduledMessagesResponse(const QByteArray &body);
+    void upsertScheduledMessage(const QVariantMap &raw);
+    bool removeScheduledMessage(const QString &scheduleId);
+    void dispatchDueLocalScheduledMessages();
+    QTimer m_scheduleDispatchTimer;
+    int m_popSoundPlayCountForTest = 0;
     QString m_socketSid;
     bool m_socketConnecting = false;
     mutable QTimer m_saveCacheTimer;

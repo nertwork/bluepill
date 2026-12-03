@@ -86,6 +86,49 @@ ApplicationWindow {
     property string stagedAttachmentName: ""
     property string stagedAttachmentChatGuid: ""
     property string pendingSendEffectId: ""
+    // Send Later: when armed, Send schedules the composer text for this time instead of sending it
+    property double armedSendAtMs: 0
+    property string editingScheduleId: ""
+    property double scheduleNowMs: Date.now()
+    Timer {
+        interval: 15000
+        repeat: true
+        running: root.armedSendAtMs > 0 || backend.scheduledMessages.length > 0
+        triggeredOnStart: true
+        onTriggered: root.scheduleNowMs = Date.now()
+    }
+    function relativeSendLabel(sendAtMs) {
+        void(root.scheduleNowMs)
+        var mins = Math.round((sendAtMs - Date.now()) / 60000)
+        if (mins <= 0) return i18n.tr("Sending now")
+        if (mins < 60) return i18n.tr("Sends in %1 min").arg(mins)
+        var at = new Date(sendAtMs)
+        var hours = Math.floor(mins / 60), rem = mins % 60
+        if (hours < 12) return rem > 0 ? i18n.tr("Sends in %1 hr %2 min").arg(hours).arg(rem) : i18n.tr("Sends in %1 hr").arg(hours)
+        var tomorrow = new Date(); tomorrow.setDate(tomorrow.getDate() + 1)
+        var time = Qt.formatTime(at, Locale.ShortFormat)
+        if (at.toDateString() === new Date().toDateString()) return i18n.tr("Sends today at %1").arg(time)
+        if (at.toDateString() === tomorrow.toDateString()) return i18n.tr("Sends tomorrow at %1").arg(time)
+        return i18n.tr("Sends %1").arg(Qt.formatDateTime(at, "ddd MMM d, ") + time)
+    }
+    function armSendLater(sendAtMs) {
+        root.armedSendAtMs = sendAtMs
+        if (!firstRunOnboardingModal.visible) composerInput.forceActiveFocus()
+    }
+    function disarmSendLater() {
+        var wasEditing = root.editingScheduleId !== ""
+        root.armedSendAtMs = 0
+        root.editingScheduleId = ""
+        if (wasEditing) composerInput.text = ""
+    }
+    function editScheduledMessage(item) {
+        if (!item) return
+        root.editingScheduleId = item.id
+        root.armedSendAtMs = item.sendAtMs
+        composerInput.text = item.text
+        composerInput.cursorPosition = composerInput.text.length
+        composerInput.forceActiveFocus()
+    }
     property string pendingSendEffectName: ""
     property var chatAttachmentDrafts: ({})
     property var chatDrafts: ({})
@@ -476,6 +519,22 @@ ApplicationWindow {
             composerInput.text = root.preEditDraft
             root.preEditDraft = ""
             if (edited.length > 0) backend.editMessage(editGuid, edited)
+            return
+        }
+        if (root.armedSendAtMs > 0) {
+            var schedText = composerInput.text.trim()
+            if (schedText.length === 0) {
+                root.showToast(i18n.tr("Type a message to send later"))
+                return
+            }
+            var wasEdit = root.editingScheduleId !== ""
+            backend.scheduleMessage(schedText, root.armedSendAtMs, root.editingScheduleId)
+            var when = root.relativeSendLabel(root.armedSendAtMs)
+            root.armedSendAtMs = 0
+            root.editingScheduleId = ""
+            composerInput.text = ""
+            root.showToast("🕒 " + (wasEdit ? i18n.tr("Scheduled message updated") : i18n.tr("Scheduled")) + " · " + when)
+            messageListView.scrollToBottom()
             return
         }
         var activeAttachments = (root.stagedAttachments && root.stagedAttachments.length > 0)
@@ -1676,6 +1735,9 @@ ApplicationWindow {
             }
             if (root.lastDraftChatGuid !== newGuid) {
                 root.lastDraftChatGuid = newGuid
+                // Send Later is armed per conversation
+                root.armedSendAtMs = 0
+                root.editingScheduleId = ""
                 if (newGuid.length > 0 && root.pendingSharedContactPath.length > 0) {
                     var sharePath = root.pendingSharedContactPath
                     root.pendingSharedContactPath = ""
@@ -4478,19 +4540,116 @@ ApplicationWindow {
                     // The other person is typing: iMessage-style bubble under the last message
                     readonly property bool remoteTyping: (void(backend.typingChatGuids), backend.isChatTyping(backend.selectedChatGuid))
                     onRemoteTypingChanged: if (remoteTyping && stickToBottom) Qt.callLater(scrollToBottom)
-                    footer: Item {
+                    // Send Later messages waiting to go: dotted outline, when they'll send, Edit / Cancel
+                    readonly property var pendingScheduled: (void(backend.scheduledMessages), backend.scheduledMessagesForChat(backend.selectedChatGuid))
+                    onPendingScheduledChanged: if (stickToBottom) Qt.callLater(scrollToBottom)
+                    footer: Column {
                         width: messageListView.width
-                        height: messageListView.remoteTyping ? 44 : 0
-                        visible: messageListView.remoteTyping
-                        TypingIndicator {
-                            id: timelineTypingIndicator
-                            objectName: "timelineTypingIndicator"
-                            anchors.left: parent.left
-                            anchors.leftMargin: 16
-                            anchors.verticalCenter: parent.verticalCenter
-                            bubbleColor: theme.incomingBubble
-                            dotColor: theme.darkForeground
-                            dotSize: 8
+                        spacing: 0
+
+                        Repeater {
+                            model: messageListView.pendingScheduled
+                            Item {
+                                id: schedRow
+                                objectName: "scheduledMessageBubble"
+                                required property var modelData
+                                width: messageListView.width
+                                height: schedBubble.height + schedMeta.implicitHeight + 14
+
+                                Rectangle {
+                                    id: schedBubble
+                                    anchors.right: parent.right
+                                    anchors.rightMargin: 16
+                                    anchors.top: parent.top
+                                    anchors.topMargin: 6
+                                    width: Math.min(schedText.implicitWidth + 28, messageListView.width * 0.68)
+                                    height: schedText.implicitHeight + 16
+                                    radius: 18
+                                    color: Qt.rgba(theme.accent.r, theme.accent.g, theme.accent.b, 0.10)
+
+                                    DashedOutline {
+                                        anchors.fill: parent
+                                        radius: parent.radius
+                                        color: theme.accent
+                                    }
+                                    Text {
+                                        id: schedText
+                                        anchors.left: parent.left
+                                        anchors.right: parent.right
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        anchors.leftMargin: 14
+                                        anchors.rightMargin: 14
+                                        text: schedRow.modelData.text
+                                        textFormat: Text.PlainText
+                                        wrapMode: Text.Wrap
+                                        font.pixelSize: theme.fontSize
+                                        color: theme.brightForeground
+                                    }
+                                }
+
+                                Row {
+                                    id: schedMeta
+                                    anchors.right: schedBubble.right
+                                    anchors.top: schedBubble.bottom
+                                    anchors.topMargin: 3
+                                    spacing: 10
+                                    Text {
+                                        text: "🕒 " + root.relativeSendLabel(schedRow.modelData.sendAtMs)
+                                        font.pixelSize: theme.fontSize - 3
+                                        color: theme.darkForeground
+                                    }
+                                    Text {
+                                        objectName: "scheduledEditBtn"
+                                        text: i18n.tr("Edit")
+                                        font.pixelSize: theme.fontSize - 3
+                                        font.bold: true
+                                        color: schedEditMouse.containsMouse ? theme.brightForeground : theme.accent
+                                        MouseArea {
+                                            id: schedEditMouse
+                                            anchors.fill: parent
+                                            anchors.margins: -3
+                                            hoverEnabled: true
+                                            cursorShape: Qt.PointingHandCursor
+                                            onClicked: root.editScheduledMessage(schedRow.modelData)
+                                        }
+                                    }
+                                    Text {
+                                        objectName: "scheduledCancelBtn"
+                                        text: i18n.tr("Cancel")
+                                        font.pixelSize: theme.fontSize - 3
+                                        font.bold: true
+                                        color: schedCancelMouse.containsMouse ? theme.brightForeground : theme.red
+                                        MouseArea {
+                                            id: schedCancelMouse
+                                            anchors.fill: parent
+                                            anchors.margins: -3
+                                            hoverEnabled: true
+                                            cursorShape: Qt.PointingHandCursor
+                                            onClicked: {
+                                                if (root.editingScheduleId === schedRow.modelData.id) root.disarmSendLater()
+                                                backend.cancelScheduledMessage(schedRow.modelData.id)
+                                                root.showToast(i18n.tr("Scheduled message cancelled"))
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        Item {
+                            width: messageListView.width
+                            height: messageListView.remoteTyping ? 44 : 0
+                            visible: messageListView.remoteTyping
+                            TypingIndicator {
+                                id: timelineTypingIndicator
+                                objectName: "timelineTypingIndicator"
+                                anchors.left: parent.left
+                                anchors.leftMargin: 16
+                                anchors.verticalCenter: parent.verticalCenter
+                                bubbleColor: theme.incomingBubble
+                                dotColor: theme.darkForeground
+                                dotSize: 8
+                            }
                         }
                     }
 
@@ -6937,6 +7096,63 @@ ApplicationWindow {
 
                 }
 
+                // Armed Send Later bar above the composer (the composer gets a dotted outline too)
+                Rectangle {
+                    id: scheduledSendBar
+                    objectName: "scheduledSendBar"
+                    visible: backend.selectedChatGuid.length > 0 && root.armedSendAtMs > 0
+                    Layout.fillWidth: true
+                    Layout.preferredHeight: 34
+                    color: theme.darkBackground
+
+                    RowLayout {
+                        anchors.fill: parent
+                        anchors.leftMargin: 14
+                        anchors.rightMargin: 14
+                        spacing: 8
+
+                        Text {
+                            objectName: "scheduledSendLabel"
+                            Layout.fillWidth: true
+                            textFormat: Text.PlainText
+                            elide: Text.ElideRight
+                            text: "🕒 " + (root.editingScheduleId !== "" ? i18n.tr("Editing scheduled message") + " · " : "")
+                                  + root.relativeSendLabel(root.armedSendAtMs)
+                            font.pixelSize: theme.fontSize - 2
+                            color: theme.accent
+                        }
+                        Text {
+                            text: i18n.tr("Change")
+                            font.pixelSize: theme.fontSize - 2
+                            color: changeSchedMouse.containsMouse ? theme.brightForeground : theme.foreground
+                            MouseArea {
+                                id: changeSchedMouse
+                                anchors.fill: parent
+                                hoverEnabled: true
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: { effectMenuPopup.visible = false; scheduleMenuPopup.visible = true }
+                            }
+                        }
+                        Text {
+                            objectName: "scheduledSendCancel"
+                            text: "✕"
+                            font.pixelSize: theme.fontSize - 1
+                            color: cancelSchedMouse.containsMouse ? theme.red : theme.darkForeground
+                            MouseArea {
+                                id: cancelSchedMouse
+                                anchors.fill: parent
+                                anchors.margins: -4
+                                hoverEnabled: true
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: root.disarmSendLater()
+                            }
+                            ToolTip.visible: cancelSchedMouse.containsMouse
+                            ToolTip.text: i18n.tr("Send normally instead")
+                            ToolTip.delay: 400
+                        }
+                    }
+                }
+
                 // Armed Send with Effect Pill Bar above Composer
                 Rectangle {
                     id: pendingEffectBar
@@ -7890,7 +8106,7 @@ ApplicationWindow {
                         anchors.bottomMargin: 8
                         spacing: 8
 
-                        // Unified "+" Apps / Actions Button (Files, Photos)
+                        // Unified "+" Apps / Actions Button (Files, Send Later, Photos)
                         Rectangle {
                             id: composerPlusBtn
                             objectName: "composerPlusBtn"
@@ -7922,7 +8138,7 @@ ApplicationWindow {
                             }
 
                             ToolTip.visible: plusBtnMouse.containsMouse
-                            ToolTip.text: i18n.tr("Attach files or photos")
+                            ToolTip.text: i18n.tr("Files, Send Later, Photos")
                             ToolTip.delay: 350
                         }
 
@@ -7936,8 +8152,16 @@ ApplicationWindow {
                             Layout.preferredHeight: Math.min(138, Math.max(38, Math.ceil(composerInput.contentHeight) + composerInput.topPadding + composerInput.bottomPadding))
                             radius: 19
                             color: theme.background
-                            border.width: 1
+                            border.width: root.armedSendAtMs > 0 ? 0 : 1
                             border.color: composerInput.activeFocus ? theme.accent : theme.subtleBorder
+
+                            DashedOutline {
+                                objectName: "composerScheduledOutline"
+                                anchors.fill: parent
+                                visible: root.armedSendAtMs > 0
+                                radius: parent.radius
+                                color: theme.accent
+                            }
 
                             TextArea {
                                 id: composerInput
@@ -8198,7 +8422,7 @@ ApplicationWindow {
                         }
 
                         // Circular Action Button: Voice Memo (waveform) when empty, Send (↑) when ready.
-                        // Hovering Send pops out Send with Effect / Send Later; right-click opens effects.
+                        // Hold Send for 2 s (it jiggles and swells, then pops) or right-click it for effects.
                         Rectangle {
                             id: composerPrimaryActionBtn
                             objectName: "composerPrimaryActionBtn"
@@ -8214,6 +8438,69 @@ ApplicationWindow {
                                       : (composerActionMouse.containsMouse ? theme.selection : theme.lighterBackground))
                             border.width: (!backend.recordingVoice && canSendNow && root.selectedChatIsGreen) ? 1 : 0
                             border.color: "#268C48"
+
+                            readonly property bool canOpenEffects: canSendNow && !backend.recordingVoice && root.editTargetGuid === ""
+                            property real holdProgress: 0
+                            property real jigglePhase: 0
+                            z: holdProgress > 0 ? 5 : 0
+                            scale: 1 + holdProgress * 0.32
+                            rotation: Math.sin(jigglePhase) * Math.min(1, holdProgress) * 11
+                            transformOrigin: Item.Center
+
+                            function startHold() {
+                                popAnim.stop()
+                                holdProgress = 0
+                                jigglePhase = 0
+                                holdGrowAnim.restart()
+                                jiggleTimer.start()
+                            }
+                            function cancelHold() {
+                                holdGrowAnim.stop()
+                                jiggleTimer.stop()
+                                jigglePhase = 0
+                                if (!popAnim.running) settleAnim.restart()
+                            }
+                            function popEffects() {
+                                holdGrowAnim.stop()
+                                jiggleTimer.stop()
+                                jigglePhase = 0
+                                popAnim.restart()
+                                backend.playPopSound()
+                                composerAppsMenu.visible = false
+                                scheduleMenuPopup.visible = false
+                                effectMenuPopup.visible = true
+                            }
+
+                            NumberAnimation {
+                                id: holdGrowAnim
+                                target: composerPrimaryActionBtn
+                                property: "holdProgress"
+                                from: 0
+                                to: 1
+                                duration: 2000
+                                easing.type: Easing.InQuad
+                            }
+                            NumberAnimation {
+                                id: settleAnim
+                                target: composerPrimaryActionBtn
+                                property: "holdProgress"
+                                to: 0
+                                duration: 160
+                                easing.type: Easing.OutCubic
+                            }
+                            // The "pop": a quick swell past full size, then a springy settle
+                            SequentialAnimation {
+                                id: popAnim
+                                NumberAnimation { target: composerPrimaryActionBtn; property: "holdProgress"; to: 1.35; duration: 70; easing.type: Easing.OutQuad }
+                                NumberAnimation { target: composerPrimaryActionBtn; property: "holdProgress"; to: 0; duration: 260; easing.type: Easing.OutBack; easing.overshoot: 2.2 }
+                            }
+                            Timer {
+                                id: jiggleTimer
+                                interval: 16
+                                repeat: true
+                                // Wobble speeds up as the hold nears the pop
+                                onTriggered: composerPrimaryActionBtn.jigglePhase += 0.55 + composerPrimaryActionBtn.holdProgress * 0.6
+                            }
 
                             // Voice memo: Apple-style waveform bars
                             Row {
@@ -8250,22 +8537,25 @@ ApplicationWindow {
                                 hoverEnabled: true
                                 acceptedButtons: Qt.LeftButton | Qt.RightButton
                                 cursorShape: Qt.PointingHandCursor
-                                onContainsMouseChanged: {
-                                    if (containsMouse && parent.canSendNow && !backend.recordingVoice && root.editTargetGuid === ""
-                                            && !effectMenuPopup.visible && !scheduleMenuPopup.visible) {
-                                        sendOptionsHideTimer.stop()
-                                        sendOptionsPopout.visible = true
-                                    } else if (!containsMouse) {
-                                        sendOptionsHideTimer.restart()
+                                pressAndHoldInterval: 2000
+                                onPressed: function(mouse) {
+                                    if (mouse.button === Qt.LeftButton && parent.canOpenEffects) parent.startHold()
+                                }
+                                onReleased: parent.cancelHold()
+                                onCanceled: parent.cancelHold()
+                                onPressAndHold: function(mouse) {
+                                    // Only a held Send opens effects; otherwise let the click through
+                                    if (mouse.button !== Qt.LeftButton || !parent.canOpenEffects) {
+                                        mouse.accepted = false
+                                        return
                                     }
+                                    parent.popEffects()
                                 }
                                 onClicked: function(mouse) {
-                                    sendOptionsPopout.visible = false
                                     if (mouse.button === Qt.RightButton) {
-                                        if (!backend.recordingVoice && root.editTargetGuid === "") {
-                                            composerAppsMenu.visible = false
-                                            scheduleMenuPopup.visible = false
-                                            effectMenuPopup.visible = !effectMenuPopup.visible
+                                        if (parent.canOpenEffects) {
+                                            if (effectMenuPopup.visible) effectMenuPopup.visible = false
+                                            else parent.popEffects()
                                         }
                                         return
                                     }
@@ -8279,11 +8569,12 @@ ApplicationWindow {
                                 }
                             }
 
-                            ToolTip.visible: composerActionMouse.containsMouse && !sendOptionsPopout.visible
+                            ToolTip.visible: composerActionMouse.containsMouse && !composerActionMouse.pressed && !effectMenuPopup.visible
                             ToolTip.text: backend.recordingVoice
                                           ? i18n.tr("Stop & Preview Voice Memo")
                                           : (canSendNow
-                                             ? (root.editTargetGuid !== "" ? i18n.tr("Save edit") : i18n.tr("Send"))
+                                             ? (root.editTargetGuid !== "" ? i18n.tr("Save edit")
+                                                : (root.armedSendAtMs > 0 ? i18n.tr("Schedule") : i18n.tr("Send (hold or right-click for effects)")))
                                              : i18n.tr("Record Voice Memo"))
                             ToolTip.delay: 350
                         }
@@ -16731,6 +17022,36 @@ ApplicationWindow {
                 }
             }
 
+            // Send Later: arms the composer; Send then schedules instead of sending
+            Rectangle {
+                id: scheduleBtn
+                objectName: "composerScheduleBtn"
+                visible: root.editTargetGuid === ""
+                Layout.fillWidth: true
+                height: 30
+                radius: 7
+                color: scheduleBtnMouse.containsMouse ? theme.selection : "transparent"
+                Text {
+                    anchors.verticalCenter: parent.verticalCenter
+                    anchors.left: parent.left
+                    anchors.leftMargin: 8
+                    text: "🕒  " + i18n.tr("Send Later…")
+                    font.pixelSize: theme.fontSize - 1
+                    color: theme.brightForeground
+                }
+                MouseArea {
+                    id: scheduleBtnMouse
+                    anchors.fill: parent
+                    hoverEnabled: true
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: {
+                        composerAppsMenu.visible = false
+                        effectMenuPopup.visible = false
+                        scheduleMenuPopup.visible = true
+                    }
+                }
+            }
+
             // iCloud Photos Hub
             Rectangle {
                 id: icloudPhotosBtn
@@ -16757,106 +17078,6 @@ ApplicationWindow {
                         composerAppsMenu.visible = false
                         backend.fetchIcloudPhotos()
                         icloudPhotosPopup.open()
-                    }
-                }
-            }
-        }
-    }
-
-    // Send options: pops out above the Send (↑) button on hover
-    Timer {
-        id: sendOptionsHideTimer
-        interval: 350
-        onTriggered: if (!composerActionMouse.containsMouse && !sendOptionsHover.hovered) sendOptionsPopout.visible = false
-    }
-    Rectangle {
-        id: sendOptionsPopout
-        objectName: "sendOptionsPopout"
-        visible: false
-        z: 996
-        width: 196
-        height: sendOptionsCol.implicitHeight + 12
-        radius: 12
-        color: theme.darkerBackground
-        border.color: theme.muted
-        border.width: 1
-        x: {
-            void(root.width); void(visible)
-            var pt = composerPrimaryActionBtn.mapToItem(root.contentItem, composerPrimaryActionBtn.width - width, 0)
-            return Math.max(12, Math.min(root.width - width - 12, pt.x))
-        }
-        y: {
-            void(root.height); void(visible)
-            var pt = composerPrimaryActionBtn.mapToItem(root.contentItem, 0, -height - 6)
-            return Math.max(12, pt.y)
-        }
-        onVisibleChanged: if (!visible) sendOptionsHideTimer.stop()
-
-        HoverHandler {
-            id: sendOptionsHover
-            onHoveredChanged: if (!hovered) sendOptionsHideTimer.restart()
-        }
-
-        ColumnLayout {
-            id: sendOptionsCol
-            anchors.fill: parent
-            anchors.margins: 6
-            spacing: 2
-
-            Rectangle {
-                objectName: "composerEffectBtn"
-                visible: root.editTargetGuid === ""
-                Layout.fillWidth: true
-                height: 30
-                radius: 7
-                color: sendEffectOptMouse.containsMouse ? theme.selection : "transparent"
-                Text {
-                    anchors.verticalCenter: parent.verticalCenter
-                    anchors.left: parent.left
-                    anchors.leftMargin: 8
-                    text: "✨  " + i18n.tr("Send with Effect…")
-                    font.pixelSize: theme.fontSize - 1
-                    color: theme.brightForeground
-                }
-                MouseArea {
-                    id: sendEffectOptMouse
-                    anchors.fill: parent
-                    hoverEnabled: true
-                    cursorShape: Qt.PointingHandCursor
-                    onClicked: {
-                        sendOptionsPopout.visible = false
-                        composerAppsMenu.visible = false
-                        effectMenuPopup.visible = true
-                        scheduleMenuPopup.visible = false
-                    }
-                }
-            }
-
-            Rectangle {
-                objectName: "composerScheduleBtn"
-                visible: root.editTargetGuid === ""
-                Layout.fillWidth: true
-                height: 30
-                radius: 7
-                color: sendLaterOptMouse.containsMouse ? theme.selection : "transparent"
-                Text {
-                    anchors.verticalCenter: parent.verticalCenter
-                    anchors.left: parent.left
-                    anchors.leftMargin: 8
-                    text: "🕒  " + i18n.tr("Send Later…")
-                    font.pixelSize: theme.fontSize - 1
-                    color: theme.brightForeground
-                }
-                MouseArea {
-                    id: sendLaterOptMouse
-                    anchors.fill: parent
-                    hoverEnabled: true
-                    cursorShape: Qt.PointingHandCursor
-                    onClicked: {
-                        sendOptionsPopout.visible = false
-                        composerAppsMenu.visible = false
-                        effectMenuPopup.visible = false
-                        scheduleMenuPopup.visible = true
                     }
                 }
             }
@@ -17716,8 +17937,8 @@ ApplicationWindow {
         color: theme.darkerBackground
         border.color: theme.muted
         border.width: 1
-        x: Math.max(12, Math.min(root.width - width - 12, root.width - 240))
-        y: Math.max(12, root.height - height - 80)
+        x: Math.max(12, leftSidebarPane.width + 12)
+        y: Math.max(12, root.height - height - 64)
 
         ColumnLayout {
             id: schedCol
@@ -17764,11 +17985,6 @@ ApplicationWindow {
                         onClicked: {
                             scheduleMenuPopup.visible = false;
                             if (backend.selectedChatGuid.length === 0 || root.editTargetGuid !== "") return;
-                            var txt = composerInput.text.trim();
-                            if (txt.length === 0) {
-                                root.showToast("Type a message to schedule");
-                                return;
-                            }
                             var sendTime = Date.now() + (modelData.offsetMs || 0);
                             if (modelData.special === "tomorrow9am") {
                                 var d = new Date();
@@ -17776,9 +17992,8 @@ ApplicationWindow {
                                 d.setHours(9, 0, 0, 0);
                                 sendTime = d.getTime();
                             }
-                            backend.scheduleMessage(txt, sendTime);
-                            composerInput.text = "";
-                            root.showToast("✓ Scheduled message");
+                            // Nothing is sent yet: the composer shows a dotted outline and when it will go
+                            root.armSendLater(sendTime);
                         }
                     }
                 }

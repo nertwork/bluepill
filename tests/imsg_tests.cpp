@@ -2811,23 +2811,13 @@ private slots:
         QCOMPARE(byGuid(QStringLiteral("m-new")).value(QStringLiteral("text")).toString(), QStringLiteral("Final wording"));
 
         // An unsent draft survives editing (saved and cancelled), and effect/schedule are hidden meanwhile
-        // (Send with Effect / Send Later live in the popout beside the Send button)
-        QObject *appsMenu = win->findChild<QObject *>(QStringLiteral("sendOptionsPopout"));
-        QObject *effectBtn = win->findChild<QObject *>(QStringLiteral("composerEffectBtn"));
+        // Send Later lives in the "+" menu; it is hidden while editing a sent message
+        QObject *appsMenu = win->findChild<QObject *>(QStringLiteral("composerAppsMenu"));
         QObject *scheduleBtn = win->findChild<QObject *>(QStringLiteral("composerScheduleBtn"));
-        QVERIFY(appsMenu && effectBtn && scheduleBtn);
+        QVERIFY(appsMenu && scheduleBtn);
         appsMenu->setProperty("visible", true);
-        QVERIFY(effectBtn->property("visible").toBool());
-        {
-            // The popout sits directly above the Send button, right-aligned with it
-            auto *popout = qobject_cast<QQuickItem *>(appsMenu);
-            auto *sendBtn = win->findChild<QQuickItem *>(QStringLiteral("composerPrimaryActionBtn"));
-            QVERIFY(popout && sendBtn);
-            const QPointF btn = sendBtn->mapToItem(popout->parentItem(), QPointF(0, 0));
-            QVERIFY(popout->y() + popout->height() <= btn.y());
-            QVERIFY(qAbs((popout->x() + popout->width()) - (btn.x() + sendBtn->width())) <= 1.0 || popout->x() <= 12.0);
-            if (!qEnvironmentVariableIsEmpty("BLUEPILL_TEST_GRAB")) qobject_cast<QQuickWindow *>(win)->grabWindow().save(qEnvironmentVariable("BLUEPILL_TEST_GRAB"));
-        }
+        QVERIFY(scheduleBtn->property("visible").toBool());
+        QObject *effectBtn = scheduleBtn;  // same visibility rule as the effect shortcuts on Send
         composer->setProperty("text", QStringLiteral("half-written draft"));
         QMetaObject::invokeMethod(win, "startEditing", Q_ARG(QVariant, QStringLiteral("m-new")), Q_ARG(QVariant, QStringLiteral("Final wording")));
         QCOMPARE(composer->property("text").toString(), QStringLiteral("Final wording"));
@@ -2846,6 +2836,29 @@ private slots:
         composer->setProperty("text", QStringLiteral("Final wording!"));
         QMetaObject::invokeMethod(win, "sendComposerContent");
         QCOMPARE(composer->property("text").toString(), QStringLiteral("half-written draft"));
+
+        // Send Later: arming outlines the composer; Send then schedules instead of sending
+        const int msgsBefore = b.messages().size();
+        const double when = double(QDateTime::currentMSecsSinceEpoch() + 3600000);
+        QMetaObject::invokeMethod(win, "armSendLater", Q_ARG(QVariant, when));
+        auto *outline = win->findChild<QQuickItem *>(QStringLiteral("composerScheduledOutline"));
+        QVERIFY(outline && outline->isVisible());
+        QMetaObject::invokeMethod(win, "sendComposerContent");
+        QCOMPARE(b.messages().size(), msgsBefore);
+        QCOMPARE(b.scheduledMessages().size(), 1);
+        QCOMPARE(composer->property("text").toString(), QString());
+        QCOMPARE(win->property("armedSendAtMs").toDouble(), 0.0);
+        QVERIFY(!outline->isVisible());
+        // Edit loads it back armed; sending again updates the same schedule
+        const QVariantMap sched = b.scheduledMessages().first().toMap();
+        QMetaObject::invokeMethod(win, "editScheduledMessage", Q_ARG(QVariant, QVariant(sched)));
+        QCOMPARE(composer->property("text").toString(), QStringLiteral("half-written draft"));
+        QCOMPARE(win->property("editingScheduleId").toString(), sched.value(QStringLiteral("id")).toString());
+        composer->setProperty("text", QStringLiteral("finished draft"));
+        QMetaObject::invokeMethod(win, "sendComposerContent");
+        QCOMPARE(b.scheduledMessages().size(), 1);
+        QCOMPARE(b.scheduledMessages().first().toMap().value(QStringLiteral("text")).toString(), QStringLiteral("finished draft"));
+        b.cancelScheduledMessage(sched.value(QStringLiteral("id")).toString());
     }
 
     void testOverlappingEditsAndNonJsonRepliesDontClobber() {
@@ -5461,8 +5474,43 @@ private slots:
         const QString scheduleId = schedItem.value(QStringLiteral("id")).toString();
         QVERIFY(!scheduleId.isEmpty());
 
+        // Editing keeps the id and the conversation, and only changes text/time
+        backend.scheduleMessage(QStringLiteral("Meeting moved"), sendTime + 60000, scheduleId);
+        QCOMPARE(backend.scheduledMessages().size(), 1);
+        QCOMPARE(backend.scheduledMessagesForChat(chatGuid).size(), 1);
+        QCOMPARE(backend.scheduledMessagesForChat(chatGuid).first().toMap().value(QStringLiteral("text")).toString(), QStringLiteral("Meeting moved"));
+        QCOMPARE(backend.scheduledMessagesForChat(chatGuid).first().toMap().value(QStringLiteral("sendAtMs")).toLongLong(), sendTime + 60000);
+
         backend.cancelScheduledMessage(scheduleId);
         QVERIFY(backend.scheduledMessages().isEmpty());
+
+        // The relay's list (message/sendAt keys) replaces ours; sent items are dropped
+        backend.applyScheduledMessagesResponseForTest(QByteArrayLiteral(
+            "{\"status\":200,\"data\":[{\"id\":\"sched-a\",\"chatGuid\":\"iMessage;-;+15555550100\",\"message\":\"hi\",\"sendAt\":4102444800000,\"status\":\"scheduled\"},"
+            "{\"id\":\"sched-b\",\"chatGuid\":\"iMessage;-;+15555550100\",\"message\":\"old\",\"sendAt\":1,\"status\":\"sent\"}]}"));
+        QCOMPARE(backend.scheduledMessages().size(), 1);
+        QCOMPARE(backend.scheduledMessages().first().toMap().value(QStringLiteral("text")).toString(), QStringLiteral("hi"));
+        // Socket: sent / cancelled remove it, updated upserts
+        backend.handleSocketIoPayloadForTest(QByteArrayLiteral("42[\"scheduled-message-sent\",{\"id\":\"sched-a\",\"status\":\"sent\"}]"));
+        QVERIFY(backend.scheduledMessages().isEmpty());
+        backend.handleSocketIoPayloadForTest(QByteArrayLiteral("42[\"scheduled-message-updated\",{\"id\":\"sched-c\",\"chatGuid\":\"iMessage;-;+15555550100\",\"message\":\"later\",\"sendAt\":4102444800000,\"status\":\"scheduled\"}]"));
+        QCOMPARE(backend.scheduledMessages().size(), 1);
+        backend.handleSocketIoPayloadForTest(QByteArrayLiteral("42[\"scheduled-message-cancelled\",{\"id\":\"sched-c\",\"cancelled\":true}]"));
+        QVERIFY(backend.scheduledMessages().isEmpty());
+
+        // Without a relay (demo), a due message is sent locally
+        const int before = backend.messages().size();
+        backend.scheduleMessage(QStringLiteral("Due now"), QDateTime::currentMSecsSinceEpoch() - 1);
+        QTRY_VERIFY_WITH_TIMEOUT(backend.scheduledMessages().isEmpty(), 5000);
+        QTRY_VERIFY_WITH_TIMEOUT(backend.messages().size() > before, 5000);
+
+        // The pop sound follows the sound setting
+        backend.setNotificationSoundEnabled(true);
+        backend.playPopSound();
+        QCOMPARE(backend.popSoundPlayCountForTest(), 1);
+        backend.setNotificationSoundEnabled(false);
+        backend.playPopSound();
+        QCOMPARE(backend.popSoundPlayCountForTest(), 1);
     }
 
     void testGroupParticipantManagement() {
@@ -13344,9 +13392,12 @@ private slots:
         QVERIFY(qml.contains(QStringLiteral("objectName: \"topNotifIcon\"")));
         // "+" menu picks files; drops are accepted; contact card has a share menu
         QVERIFY(qml.contains(QStringLiteral("objectName: \"composerPickFilesBtn\"")));
-        // "+" menu is just Files / Photos; effects and Send Later pop out from the Send button
+        // "+" menu: Files, Send Later, Photos; effects open by holding or right-clicking Send
         QVERIFY(!qml.contains(QStringLiteral("Paste Image (Ctrl+V)")));
-        QVERIFY(qml.contains(QStringLiteral("objectName: \"sendOptionsPopout\"")));
+        QVERIFY(!qml.contains(QStringLiteral("objectName: \"sendOptionsPopout\"")));
+        QVERIFY(qml.contains(QStringLiteral("pressAndHoldInterval: 2000")));
+        QVERIFY(qml.contains(QStringLiteral("objectName: \"composerScheduledOutline\"")));
+        QVERIFY(qml.contains(QStringLiteral("objectName: \"scheduledMessageBubble\"")));
         QVERIFY(qml.contains(QStringLiteral("objectName: \"composerWaveformIcon\"")));
         QVERIFY(qml.contains(QStringLiteral("objectName: \"conversationDropArea\"")));
         QVERIFY(qml.contains(QStringLiteral("objectName: \"contactShareBtn\"")));

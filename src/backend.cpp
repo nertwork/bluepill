@@ -903,6 +903,10 @@ Backend::Backend(bool autoStart, QObject *parent) : QObject(parent), m_autoStart
     connect(&m_autoSyncTimer, &QTimer::timeout, this, &Backend::backgroundSync);
     m_autoSyncTimer.setInterval(60000);
 
+    // Without a relay (demo), Send Later messages are sent from here when due
+    m_scheduleDispatchTimer.setInterval(2000);
+    connect(&m_scheduleDispatchTimer, &QTimer::timeout, this, &Backend::dispatchDueLocalScheduledMessages);
+
     // Remote typing bubbles expire on their own if a "stopped-typing" event never arrives
     m_typingExpiryTimer.setInterval(1000);
     connect(&m_typingExpiryTimer, &QTimer::timeout, this, [this]() {
@@ -6835,6 +6839,19 @@ void Backend::handleSocketIoPayload(const QByteArray &rawPayload) {
                     removeChatFromCacheByGuid(delChatGuid);
                 }
                 shouldTriggerUnreadCheck = true;
+            } else if (eventName == QStringLiteral("scheduled-message-updated")) {
+                if (eventData.isObject()) {
+                    const QVariantMap raw = eventData.toObject().toVariantMap();
+                    if (raw.value(QStringLiteral("status"), QStringLiteral("scheduled")).toString() == QStringLiteral("scheduled"))
+                        upsertScheduledMessage(raw);
+                }
+            } else if (eventName == QStringLiteral("scheduled-message-sent") ||
+                       eventName == QStringLiteral("scheduled-message-cancelled")) {
+                if (eventData.isObject()) {
+                    const QJsonObject o = eventData.toObject();
+                    removeScheduledMessage(o.value(QStringLiteral("id")).toString(o.value(QStringLiteral("scheduleId")).toString()));
+                }
+                if (eventName == QStringLiteral("scheduled-message-sent")) shouldTriggerDeltaPoll = true;
             } else if (eventName == QStringLiteral("typing-indicator")) {
                 if (eventData.isObject()) {
                     const QJsonObject t = eventData.toObject();
@@ -6971,6 +6988,7 @@ void Backend::refreshAll() {
     }
     fetchUnreadStateFromServer();
     fetchMacPins();
+    fetchScheduledMessages();
     startSocketIoClient();
     // Defer heavy macOS AddressBook contact export so it never blocks BlueBubbles's
     // single-threaded Node.js event loop during initial startup/sync
@@ -10067,6 +10085,7 @@ void Backend::backgroundSync() {
     fetchChatsMetadata();
     fetchUnreadStateFromServer();
     fetchMacPins();
+    fetchScheduledMessages();
 }
 
 bool Backend::isChatTyping(const QString &chatGuid) const {
@@ -17034,6 +17053,7 @@ QString Backend::ensureNotificationSoundFile(const QString &preset) {
     int durationMs = 420;
     if (norm == QStringLiteral("marimba")) durationMs = 460;
     else if (norm == QStringLiteral("pop")) durationMs = 180;
+    else if (norm == QStringLiteral("bubblepop")) durationMs = 120;
     else if (norm == QStringLiteral("glass")) durationMs = 340;
 
     const int numSamples = (sampleRate * durationMs) / 1000;
@@ -17070,6 +17090,12 @@ QString Backend::ensureNotificationSoundFile(const QString &preset) {
                 env = std::sin((t / 0.095) * 3.14159265358979323846);
                 sig = 0.85 * std::sin(sweepPhase);
             }
+        } else if (norm == QStringLiteral("bubblepop")) {
+            // A bubble bursting: a tiny click, then a resonance whose pitch shoots up as it collapses
+            const double phase = twoPi * (520.0 * t + 0.5 * 52000.0 * t * t);
+            env = std::min(1.0, t / 0.0015) * std::exp(-t * 48.0);
+            sig = 0.9 * std::sin(phase) + 0.25 * std::sin(2.0 * phase) * std::exp(-t * 90.0);
+            if (t < 0.0025) sig += 0.6 * std::sin(twoPi * 4200.0 * t) * (1.0 - t / 0.0025);
         } else if (norm == QStringLiteral("glass")) {
             env = std::min(1.0, t / 0.002) * std::exp(-t * 10.5);
             sig = 0.72 * std::sin(twoPi * 1760.0 * t)
@@ -19725,25 +19751,54 @@ void Backend::sendMessageWithEffect(const QString &text, const QString &effectId
     sendMessage(m_selectedChatGuid, text, replyToGuid, effectId);
 }
 
-void Backend::scheduleMessage(const QString &text, qint64 sendAtMs) {
-    if (text.trimmed().isEmpty() || m_selectedChatGuid.isEmpty()) return;
-    const QString scheduleId = QStringLiteral("sched-") + QUuid::createUuid().toString(QUuid::WithoutBraces);
+namespace {
+// Server items use message/sendAt; keep the client's text/sendAtMs/scheduleId shape everywhere.
+QVariantMap normalizeScheduledItem(const QVariantMap &raw) {
     QVariantMap item;
-    item.insert(QStringLiteral("id"), scheduleId);
-    item.insert(QStringLiteral("scheduleId"), scheduleId);
-    item.insert(QStringLiteral("chatGuid"), m_selectedChatGuid);
-    item.insert(QStringLiteral("text"), text.trimmed());
-    item.insert(QStringLiteral("sendAtMs"), sendAtMs);
-    item.insert(QStringLiteral("sendAtDateText"), QDateTime::fromMSecsSinceEpoch(sendAtMs).toString(QStringLiteral("M/d h:mm AP")));
-    m_scheduledMessages.append(item);
-    emit scheduledMessagesChanged();
+    const QString id = raw.value(QStringLiteral("scheduleId"), raw.value(QStringLiteral("id"))).toString().trimmed();
+    const QString text = raw.value(QStringLiteral("text"), raw.value(QStringLiteral("message"))).toString();
+    const qint64 sendAt = raw.value(QStringLiteral("sendAtMs"), raw.value(QStringLiteral("sendAt"))).toLongLong();
+    item.insert(QStringLiteral("id"), id);
+    item.insert(QStringLiteral("scheduleId"), id);
+    item.insert(QStringLiteral("chatGuid"), raw.value(QStringLiteral("chatGuid")).toString());
+    item.insert(QStringLiteral("text"), text);
+    item.insert(QStringLiteral("sendAtMs"), sendAt);
+    item.insert(QStringLiteral("sendAtDateText"), QDateTime::fromMSecsSinceEpoch(sendAt).toString(QStringLiteral("M/d h:mm AP")));
+    return item;
+}
+} // namespace
+
+void Backend::scheduleMessage(const QString &text, qint64 sendAtMs, const QString &scheduleId) {
+    const QString trimmed = text.trimmed();
+    if (trimmed.isEmpty()) return;
+    QString chatGuid = m_selectedChatGuid;
+    QString id = scheduleId.trimmed();
+    if (!id.isEmpty()) {
+        // Editing: keep the conversation it was scheduled in
+        bool found = false;
+        for (const QVariant &v : std::as_const(m_scheduledMessages)) {
+            const QVariantMap m = v.toMap();
+            if (m.value(QStringLiteral("id")).toString() == id) { chatGuid = m.value(QStringLiteral("chatGuid")).toString(); found = true; break; }
+        }
+        if (!found) id.clear();
+    }
+    if (chatGuid.isEmpty()) return;
+    if (id.isEmpty()) id = QStringLiteral("sched-") + QUuid::createUuid().toString(QUuid::WithoutBraces);
+    QVariantMap raw;
+    raw.insert(QStringLiteral("id"), id);
+    raw.insert(QStringLiteral("chatGuid"), chatGuid);
+    raw.insert(QStringLiteral("text"), trimmed);
+    raw.insert(QStringLiteral("sendAtMs"), sendAtMs);
+    upsertScheduledMessage(raw);
 
     if (!m_demoMode && !m_serverUrl.isEmpty()) {
+        // The relay upserts by scheduleId, so an edit is the same call with the same id
         QJsonObject payload;
-        payload.insert(QStringLiteral("chatGuid"), m_selectedChatGuid);
-        payload.insert(QStringLiteral("message"), text.trimmed());
+        payload.insert(QStringLiteral("id"), id);
+        payload.insert(QStringLiteral("chatGuid"), chatGuid);
+        payload.insert(QStringLiteral("message"), trimmed);
         payload.insert(QStringLiteral("sendAt"), sendAtMs);
-        payload.insert(QStringLiteral("scheduleId"), scheduleId);
+        payload.insert(QStringLiteral("scheduleId"), id);
         QNetworkRequest req = makeRequest(QStringLiteral("/api/v1/message/schedule"));
         if (!req.url().isEmpty()) {
             QNetworkReply *reply = m_sendNam.post(req, QJsonDocument(payload).toJson(QJsonDocument::Compact));
@@ -19752,15 +19807,92 @@ void Backend::scheduleMessage(const QString &text, qint64 sendAtMs) {
     }
 }
 
-void Backend::cancelScheduledMessage(const QString &scheduleId) {
+void Backend::upsertScheduledMessage(const QVariantMap &raw) {
+    const QVariantMap item = normalizeScheduledItem(raw);
+    const QString id = item.value(QStringLiteral("id")).toString();
+    if (id.isEmpty() || item.value(QStringLiteral("chatGuid")).toString().isEmpty()) return;
     for (int i = 0; i < m_scheduledMessages.size(); ++i) {
-        if (m_scheduledMessages[i].toMap().value(QStringLiteral("scheduleId")).toString() == scheduleId ||
-            m_scheduledMessages[i].toMap().value(QStringLiteral("id")).toString() == scheduleId) {
-            m_scheduledMessages.removeAt(i);
+        if (m_scheduledMessages[i].toMap().value(QStringLiteral("id")).toString() == id) {
+            if (m_scheduledMessages[i].toMap() == item) return;
+            m_scheduledMessages[i] = item;
             emit scheduledMessagesChanged();
-            break;
+            return;
         }
     }
+    m_scheduledMessages.append(item);
+    if (m_demoMode || m_serverUrl.isEmpty()) m_scheduleDispatchTimer.start();
+    emit scheduledMessagesChanged();
+}
+
+bool Backend::removeScheduledMessage(const QString &scheduleId) {
+    if (scheduleId.isEmpty()) return false;
+    for (int i = 0; i < m_scheduledMessages.size(); ++i) {
+        const QVariantMap m = m_scheduledMessages[i].toMap();
+        if (m.value(QStringLiteral("scheduleId")).toString() == scheduleId || m.value(QStringLiteral("id")).toString() == scheduleId) {
+            m_scheduledMessages.removeAt(i);
+            emit scheduledMessagesChanged();
+            return true;
+        }
+    }
+    return false;
+}
+
+QVariantList Backend::scheduledMessagesForChat(const QString &chatGuid) const {
+    QVariantList out;
+    if (chatGuid.isEmpty()) return out;
+    for (const QVariant &v : m_scheduledMessages) {
+        const QString cg = v.toMap().value(QStringLiteral("chatGuid")).toString();
+        if (cg == chatGuid || isSameConversation(cg, chatGuid)) out.append(v);
+    }
+    std::sort(out.begin(), out.end(), [](const QVariant &a, const QVariant &b) {
+        return a.toMap().value(QStringLiteral("sendAtMs")).toLongLong() < b.toMap().value(QStringLiteral("sendAtMs")).toLongLong();
+    });
+    return out;
+}
+
+void Backend::fetchScheduledMessages() {
+    if (m_demoMode || m_serverUrl.isEmpty() || m_password.isEmpty()) return;
+    const QString relay = m_serverUrl;
+    QNetworkReply *reply = m_nam.get(makeRequest(QStringLiteral("/api/v1/message/schedule")));
+    connect(reply, &QNetworkReply::finished, this, [this, reply, relay]() {
+        reply->deleteLater();
+        if (relay != m_serverUrl || reply->error() != QNetworkReply::NoError) return;
+        applyScheduledMessagesResponse(reply->readAll());
+    });
+}
+
+void Backend::applyScheduledMessagesResponse(const QByteArray &body) {
+    const QJsonValue data = QJsonDocument::fromJson(body).object().value(QStringLiteral("data"));
+    if (!data.isArray()) return;  // older relays: keep what we have
+    QVariantList next;
+    for (const QJsonValue &v : data.toArray()) {
+        const QVariantMap raw = v.toObject().toVariantMap();
+        if (raw.value(QStringLiteral("status"), QStringLiteral("scheduled")).toString() != QStringLiteral("scheduled")) continue;
+        const QVariantMap item = normalizeScheduledItem(raw);
+        if (!item.value(QStringLiteral("id")).toString().isEmpty()) next.append(item);
+    }
+    if (next == m_scheduledMessages) return;
+    m_scheduledMessages = next;
+    emit scheduledMessagesChanged();
+}
+
+void Backend::dispatchDueLocalScheduledMessages() {
+    // Only without a relay (demo / offline setup); a relay sends them itself and tells us.
+    if (!(m_demoMode || m_serverUrl.isEmpty())) { m_scheduleDispatchTimer.stop(); return; }
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    QVariantList due;
+    for (const QVariant &v : std::as_const(m_scheduledMessages))
+        if (v.toMap().value(QStringLiteral("sendAtMs")).toLongLong() <= now) due.append(v);
+    for (const QVariant &v : due) {
+        const QVariantMap m = v.toMap();
+        removeScheduledMessage(m.value(QStringLiteral("id")).toString());
+        sendMessage(m.value(QStringLiteral("chatGuid")).toString(), m.value(QStringLiteral("text")).toString());
+    }
+    if (m_scheduledMessages.isEmpty()) m_scheduleDispatchTimer.stop();
+}
+
+void Backend::cancelScheduledMessage(const QString &scheduleId) {
+    removeScheduledMessage(scheduleId);
 
     if (!m_demoMode && !m_serverUrl.isEmpty()) {
         const QString encodedScheduleId = QString::fromUtf8(QUrl::toPercentEncoding(scheduleId));
@@ -19770,6 +19902,28 @@ void Backend::cancelScheduledMessage(const QString &scheduleId) {
             connect(reply, &QNetworkReply::finished, reply, &QObject::deleteLater);
         }
     }
+}
+
+void Backend::playPopSound() {
+    if (!m_notificationSoundEnabled) return;
+    m_popSoundPlayCountForTest++;
+    const QString soundPath = ensureNotificationSoundFile(QStringLiteral("bubblepop"));
+    if (soundPath.isEmpty() || m_demoMode || QGuiApplication::platformName() == QStringLiteral("offscreen")) return;
+#ifdef Q_OS_WIN
+    const QString winPath = QDir::toNativeSeparators(soundPath);
+    PlaySoundW(reinterpret_cast<LPCWSTR>(winPath.utf16()), nullptr, SND_FILENAME | SND_ASYNC | SND_NODEFAULT);
+#else
+    const QString out = effectiveAudioOutputDevice();
+    QStringList pwArgs;
+    if (!out.isEmpty()) pwArgs << QStringLiteral("--target") << out;
+    pwArgs << soundPath;
+    if (!QProcess::startDetached(QStringLiteral("pw-play"), pwArgs)) {
+        QStringList paArgs;
+        if (!out.isEmpty()) paArgs << (QStringLiteral("--device=") + out);
+        paArgs << soundPath;
+        QProcess::startDetached(QStringLiteral("paplay"), paArgs);
+    }
+#endif
 }
 
 void Backend::addParticipantToActiveChat(const QString &address) {
