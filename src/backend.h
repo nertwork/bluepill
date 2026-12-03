@@ -756,7 +756,7 @@ public:
     Q_INVOKABLE QString pasteClipboardImageToTempFile();
     Q_INVOKABLE bool sendAttachment(const QString &chatGuid, const QString &filePath, const QString &caption = QString());
     Q_INVOKABLE bool sendAttachments(const QString &chatGuid, const QStringList &filePaths, const QString &caption = QString());
-    // "+" menu → Photos & Files…: native picker; returns local paths (empty if cancelled)
+    // "+" menu → Files…: themed Qt file picker; returns local paths (empty if cancelled)
     Q_INVOKABLE QStringList pickAttachmentFiles();
     // Drag & drop: local file URLs resolve at once, web URLs (images dragged out of a browser)
     // download to a private temp file first. Each result arrives via droppedAttachmentReady.

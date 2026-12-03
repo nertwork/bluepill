@@ -409,7 +409,7 @@ ApplicationWindow {
         }
     }
 
-    // Photos & files picked with "+" → Photos & Files… or dropped onto the window. Files for the
+    // Photos & files picked with "+" → Files… or dropped onto the window. Files for the
     // open conversation join the composer's staged attachments; others wait in that chat's draft.
     function stageIncomingFiles(paths, chatGuid) {
         var cur = backend.selectedChatGuid || ""
@@ -7890,7 +7890,7 @@ ApplicationWindow {
                         anchors.bottomMargin: 8
                         spacing: 8
 
-                        // Unified "+" Apps / Actions Button (Effects, Send Later, iCloud Photos, Paste Image)
+                        // Unified "+" Apps / Actions Button (Files, Photos)
                         Rectangle {
                             id: composerPlusBtn
                             objectName: "composerPlusBtn"
@@ -7922,7 +7922,7 @@ ApplicationWindow {
                             }
 
                             ToolTip.visible: plusBtnMouse.containsMouse
-                            ToolTip.text: i18n.tr("More actions (Effects, Send Later, Photos)")
+                            ToolTip.text: i18n.tr("Attach files or photos")
                             ToolTip.delay: 350
                         }
 
@@ -8197,7 +8197,8 @@ ApplicationWindow {
                             }
                         }
 
-                        // Circular Action Button: Voice Memo (🎙) when empty, Send (↑) when ready (right-click for effects)
+                        // Circular Action Button: Voice Memo (waveform) when empty, Send (↑) when ready.
+                        // Hovering Send pops out Send with Effect / Send Later; right-click opens effects.
                         Rectangle {
                             id: composerPrimaryActionBtn
                             objectName: "composerPrimaryActionBtn"
@@ -8214,13 +8215,30 @@ ApplicationWindow {
                             border.width: (!backend.recordingVoice && canSendNow && root.selectedChatIsGreen) ? 1 : 0
                             border.color: "#268C48"
 
+                            // Voice memo: Apple-style waveform bars
+                            Row {
+                                objectName: "composerWaveformIcon"
+                                anchors.centerIn: parent
+                                spacing: 2
+                                visible: !backend.recordingVoice && !parent.canSendNow
+                                Repeater {
+                                    model: [6, 12, 17, 11, 7]
+                                    Rectangle {
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        width: 2.5
+                                        height: modelData
+                                        radius: 1.25
+                                        color: composerActionMouse.containsMouse ? theme.accent : theme.foreground
+                                    }
+                                }
+                            }
+
                             Text {
                                 anchors.centerIn: parent
+                                visible: backend.recordingVoice || parent.canSendNow
                                 text: backend.recordingVoice
                                       ? "⏹"
-                                      : (parent.canSendNow
-                                         ? (root.editTargetGuid !== "" ? "✓" : "↑")
-                                         : "🎙")
+                                      : (root.editTargetGuid !== "" ? "✓" : "↑")
                                 font.pixelSize: parent.canSendNow ? (theme.fontSize + 3) : (theme.fontSize + 1)
                                 font.bold: parent.canSendNow
                                 color: (backend.recordingVoice || parent.canSendNow) ? "#ffffff" : theme.foreground
@@ -8232,7 +8250,17 @@ ApplicationWindow {
                                 hoverEnabled: true
                                 acceptedButtons: Qt.LeftButton | Qt.RightButton
                                 cursorShape: Qt.PointingHandCursor
+                                onContainsMouseChanged: {
+                                    if (containsMouse && parent.canSendNow && !backend.recordingVoice && root.editTargetGuid === ""
+                                            && !effectMenuPopup.visible && !scheduleMenuPopup.visible) {
+                                        sendOptionsHideTimer.stop()
+                                        sendOptionsPopout.visible = true
+                                    } else if (!containsMouse) {
+                                        sendOptionsHideTimer.restart()
+                                    }
+                                }
                                 onClicked: function(mouse) {
+                                    sendOptionsPopout.visible = false
                                     if (mouse.button === Qt.RightButton) {
                                         if (!backend.recordingVoice && root.editTargetGuid === "") {
                                             composerAppsMenu.visible = false
@@ -8251,11 +8279,11 @@ ApplicationWindow {
                                 }
                             }
 
-                            ToolTip.visible: composerActionMouse.containsMouse
+                            ToolTip.visible: composerActionMouse.containsMouse && !sendOptionsPopout.visible
                             ToolTip.text: backend.recordingVoice
                                           ? i18n.tr("Stop & Preview Voice Memo")
-                                          : (parent.canSendNow
-                                             ? (root.editTargetGuid !== "" ? i18n.tr("Save edit") : i18n.tr("Send (right-click for effects)"))
+                                          : (canSendNow
+                                             ? (root.editTargetGuid !== "" ? i18n.tr("Save edit") : i18n.tr("Send"))
                                              : i18n.tr("Record Voice Memo"))
                             ToolTip.delay: 350
                         }
@@ -16672,7 +16700,7 @@ ApplicationWindow {
             anchors.margins: 7
             spacing: 2
 
-            // Photos & Files from this computer
+            // Files from this computer (photos, videos, documents)
             Rectangle {
                 id: composerPickFilesBtn
                 objectName: "composerPickFilesBtn"
@@ -16684,7 +16712,7 @@ ApplicationWindow {
                     anchors.verticalCenter: parent.verticalCenter
                     anchors.left: parent.left
                     anchors.leftMargin: 8
-                    text: "🖼️  " + i18n.tr("Photos & Files…")
+                    text: "📎  " + i18n.tr("Files…")
                     font.pixelSize: theme.fontSize - 1
                     color: theme.brightForeground
                 }
@@ -16703,38 +16731,6 @@ ApplicationWindow {
                 }
             }
 
-            // Paste Image from Clipboard
-            Rectangle {
-                Layout.fillWidth: true
-                height: 30
-                radius: 7
-                color: appPasteMouse.containsMouse ? theme.selection : "transparent"
-                Text {
-                    anchors.verticalCenter: parent.verticalCenter
-                    anchors.left: parent.left
-                    anchors.leftMargin: 8
-                    text: "📋  " + i18n.tr("Paste Image (Ctrl+V)")
-                    font.pixelSize: theme.fontSize - 1
-                    color: theme.brightForeground
-                }
-                MouseArea {
-                    id: appPasteMouse
-                    anchors.fill: parent
-                    hoverEnabled: true
-                    cursorShape: Qt.PointingHandCursor
-                    onClicked: {
-                        composerAppsMenu.visible = false
-                        var pastedPath = backend.pasteClipboardImageToTempFile()
-                        if (pastedPath && pastedPath.length > 0 && backend.selectedChatGuid.length > 0) {
-                            root.stageAttachment(pastedPath, pastedPath.split("/").pop(), backend.selectedChatGuid)
-                            root.showToast("📎 " + i18n.tr("Image staged — press Enter or Send"))
-                        } else {
-                            root.showToast(i18n.tr("No image on clipboard (or drag & drop a file)"))
-                        }
-                    }
-                }
-            }
-
             // iCloud Photos Hub
             Rectangle {
                 id: icloudPhotosBtn
@@ -16748,7 +16744,7 @@ ApplicationWindow {
                     anchors.verticalCenter: parent.verticalCenter
                     anchors.left: parent.left
                     anchors.leftMargin: 8
-                    text: "☁️  " + i18n.tr("iCloud & iMessage Photos")
+                    text: "☁️  " + i18n.tr("Photos")
                     font.pixelSize: theme.fontSize - 1
                     color: theme.brightForeground
                 }
@@ -16764,63 +16760,103 @@ ApplicationWindow {
                     }
                 }
             }
+        }
+    }
 
-            // Send with Effect
+    // Send options: pops out above the Send (↑) button on hover
+    Timer {
+        id: sendOptionsHideTimer
+        interval: 350
+        onTriggered: if (!composerActionMouse.containsMouse && !sendOptionsHover.hovered) sendOptionsPopout.visible = false
+    }
+    Rectangle {
+        id: sendOptionsPopout
+        objectName: "sendOptionsPopout"
+        visible: false
+        z: 996
+        width: 196
+        height: sendOptionsCol.implicitHeight + 12
+        radius: 12
+        color: theme.darkerBackground
+        border.color: theme.muted
+        border.width: 1
+        x: {
+            void(root.width); void(visible)
+            var pt = composerPrimaryActionBtn.mapToItem(root.contentItem, composerPrimaryActionBtn.width - width, 0)
+            return Math.max(12, Math.min(root.width - width - 12, pt.x))
+        }
+        y: {
+            void(root.height); void(visible)
+            var pt = composerPrimaryActionBtn.mapToItem(root.contentItem, 0, -height - 6)
+            return Math.max(12, pt.y)
+        }
+        onVisibleChanged: if (!visible) sendOptionsHideTimer.stop()
+
+        HoverHandler {
+            id: sendOptionsHover
+            onHoveredChanged: if (!hovered) sendOptionsHideTimer.restart()
+        }
+
+        ColumnLayout {
+            id: sendOptionsCol
+            anchors.fill: parent
+            anchors.margins: 6
+            spacing: 2
+
             Rectangle {
-                id: effectBtn
                 objectName: "composerEffectBtn"
                 visible: root.editTargetGuid === ""
                 Layout.fillWidth: true
                 height: 30
                 radius: 7
-                color: effectBtnMouse.containsMouse ? theme.selection : "transparent"
+                color: sendEffectOptMouse.containsMouse ? theme.selection : "transparent"
                 Text {
                     anchors.verticalCenter: parent.verticalCenter
                     anchors.left: parent.left
                     anchors.leftMargin: 8
-                    text: "✨  " + i18n.tr("Send with Effect")
+                    text: "✨  " + i18n.tr("Send with Effect…")
                     font.pixelSize: theme.fontSize - 1
                     color: theme.brightForeground
                 }
                 MouseArea {
-                    id: effectBtnMouse
+                    id: sendEffectOptMouse
                     anchors.fill: parent
                     hoverEnabled: true
                     cursorShape: Qt.PointingHandCursor
                     onClicked: {
+                        sendOptionsPopout.visible = false
                         composerAppsMenu.visible = false
-                        effectMenuPopup.visible = !effectMenuPopup.visible
+                        effectMenuPopup.visible = true
                         scheduleMenuPopup.visible = false
                     }
                 }
             }
 
-            // Send Later
             Rectangle {
-                id: scheduleBtn
                 objectName: "composerScheduleBtn"
                 visible: root.editTargetGuid === ""
                 Layout.fillWidth: true
                 height: 30
                 radius: 7
-                color: scheduleBtnMouse.containsMouse ? theme.selection : "transparent"
+                color: sendLaterOptMouse.containsMouse ? theme.selection : "transparent"
                 Text {
                     anchors.verticalCenter: parent.verticalCenter
                     anchors.left: parent.left
                     anchors.leftMargin: 8
-                    text: "🕒  " + i18n.tr("Send Later")
+                    text: "🕒  " + i18n.tr("Send Later…")
                     font.pixelSize: theme.fontSize - 1
                     color: theme.brightForeground
                 }
                 MouseArea {
-                    id: scheduleBtnMouse
+                    id: sendLaterOptMouse
                     anchors.fill: parent
                     hoverEnabled: true
                     cursorShape: Qt.PointingHandCursor
                     onClicked: {
+                        sendOptionsPopout.visible = false
                         composerAppsMenu.visible = false
-                        scheduleMenuPopup.visible = !scheduleMenuPopup.visible
                         effectMenuPopup.visible = false
+                        scheduleMenuPopup.visible = true
                     }
                 }
             }

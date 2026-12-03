@@ -16,6 +16,9 @@
 #include <QScopeGuard>
 #include <QStandardPaths>
 #include <QStringList>
+#include <QPalette>
+#include <QStyle>
+#include <QStyleFactory>
 #include <QDir>
 #include <QFileInfo>
 #include <QTimer>
@@ -58,6 +61,51 @@ static QQuickItem *findVisualItemByName(QQuickItem *item, const QString &objName
         if (QQuickItem *found = findVisualItemByName(child, objName)) return found;
     }
     return nullptr;
+}
+
+// Qt Widgets dialogs (Files… picker, "Save as vCard") don't see the QML theme, so
+// give them Fusion with a palette and light stylesheet built from the same Omarchy colors.
+static void applyWidgetDialogTheme(QApplication &app, const Theme &t) {
+    QPalette p;
+    const QColor disabledText = t.darkForeground();
+    p.setColor(QPalette::Window, t.background());
+    p.setColor(QPalette::WindowText, t.foreground());
+    p.setColor(QPalette::Base, t.darkBackground());
+    p.setColor(QPalette::AlternateBase, t.lighterBackground());
+    p.setColor(QPalette::Text, t.foreground());
+    p.setColor(QPalette::BrightText, t.brightForeground());
+    p.setColor(QPalette::PlaceholderText, disabledText);
+    p.setColor(QPalette::Button, t.lighterBackground());
+    p.setColor(QPalette::ButtonText, t.foreground());
+    p.setColor(QPalette::Highlight, t.accent());
+    p.setColor(QPalette::HighlightedText, t.onAccent());
+    p.setColor(QPalette::ToolTipBase, t.darkerBackground());
+    p.setColor(QPalette::ToolTipText, t.foreground());
+    p.setColor(QPalette::Link, t.accent());
+    p.setColor(QPalette::Light, t.lighterBackground());
+    p.setColor(QPalette::Midlight, t.lighterBackground());
+    p.setColor(QPalette::Mid, t.muted());
+    p.setColor(QPalette::Dark, t.darkerBackground());
+    p.setColor(QPalette::Shadow, t.darkerBackground());
+    for (auto role : {QPalette::WindowText, QPalette::Text, QPalette::ButtonText}) {
+        p.setColor(QPalette::Disabled, role, disabledText);
+    }
+    app.setPalette(p);
+    const QString r = QString::number(qMax(4, t.radius() - 4));
+    app.setStyleSheet(QStringLiteral(
+        "QDialog { background: %1; }"
+        "QLineEdit, QComboBox, QListView, QTreeView { background: %2; color: %3; border: 1px solid %4;"
+        "  border-radius: %8px; padding: 4px 6px; selection-background-color: %5; selection-color: %6; }"
+        "QHeaderView::section { background: %1; color: %7; border: none; border-bottom: 1px solid %4; padding: 4px 6px; }"
+        "QPushButton { background: %9; color: %3; border: 1px solid %4; border-radius: %8px; padding: 5px 14px; }"
+        "QPushButton:hover { border-color: %5; }"
+        "QPushButton:default { background: %5; color: %6; border-color: %5; }"
+        "QPushButton:disabled { color: %7; }"
+        "QToolButton { border: none; border-radius: %8px; padding: 3px; }"
+        "QToolButton:hover { background: %9; }")
+        .arg(t.background().name(), t.darkBackground().name(), t.foreground().name(), t.muted().name(),
+             t.accent().name(), t.onAccent().name(), t.darkForeground().name(), r,
+             t.lighterBackground().name()));
 }
 
 int main(int argc, char *argv[]) {
@@ -231,6 +279,9 @@ int main(int argc, char *argv[]) {
     Translator translator;
     Backend backend(!demoMode);
     backend.setTheme(&theme);
+    if (QStyle *fusion = QStyleFactory::create(QStringLiteral("Fusion"))) app.setStyle(fusion);
+    applyWidgetDialogTheme(app, theme);
+    QObject::connect(&theme, &Theme::changed, &app, [&app, &theme]() { applyWidgetDialogTheme(app, theme); });
     if (demoMode) {
         backend.loadDemoData();
     }

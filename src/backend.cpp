@@ -14675,14 +14675,42 @@ bool Backend::copyImageToClipboard(const QString &localUrlOrPath, const QString 
     return true;
 }
 
+namespace {
+// Qt's own file dialog (not the desktop's) so it picks up the app theme set in main.cpp. It's
+// made a child of the BluePill window so tiling compositors (Hyprland, Sway) float it over the
+// app instead of tiling it beside it, and it opens centered on that window.
+QStringList runThemedFileDialog(QFileDialog &d) {
+    d.setOption(QFileDialog::DontUseNativeDialog);
+    d.setWindowModality(Qt::ApplicationModal);
+    QWindow *owner = QGuiApplication::focusWindow();
+    if (!owner) {
+        for (QWindow *w : QGuiApplication::topLevelWindows()) {
+            if (w->isVisible() && w->type() != Qt::Dialog) { owner = w; break; }
+        }
+    }
+    if (owner) {
+        while (owner->transientParent()) owner = owner->transientParent();
+        d.resize(qBound(560, owner->width() * 3 / 4, 960), qBound(380, owner->height() * 2 / 3, 640));
+        d.winId();  // create the native window so it can take a parent
+        if (QWindow *h = d.windowHandle()) h->setTransientParent(owner);
+        const QRect g = owner->geometry();
+        d.move(g.center() - QPoint(d.width() / 2, d.height() / 2));
+    }
+    if (d.exec() != QDialog::Accepted) return {};
+    return d.selectedFiles();
+}
+} // namespace
+
 QStringList Backend::pickAttachmentFiles() {
     if (QGuiApplication::platformName() == QStringLiteral("offscreen")) return {};
     QString startDir = QStandardPaths::writableLocation(QStandardPaths::PicturesLocation);
     if (startDir.isEmpty() || !QDir(startDir).exists()) startDir = QDir::homePath();
-    return QFileDialog::getOpenFileNames(
-        nullptr, tr("Choose Photos or Files"), startDir,
-        tr("Photos & Videos (*.jpg *.jpeg *.png *.gif *.heic *.heif *.webp *.bmp *.tiff *.mov *.mp4 *.m4v *.webm);;"
-           "All Files (*)"));
+    QFileDialog d(nullptr, tr("Choose Files"), startDir,
+                  tr("All Files (*);;"
+                     "Photos & Videos (*.jpg *.jpeg *.png *.gif *.heic *.heif *.webp *.bmp *.tiff *.mov *.mp4 *.m4v *.webm)"));
+    d.setFileMode(QFileDialog::ExistingFiles);
+    d.setAcceptMode(QFileDialog::AcceptOpen);
+    return runThemedFileDialog(d);
 }
 
 void Backend::importDroppedUrls(const QStringList &urls, const QString &chatGuid) {
@@ -14852,8 +14880,12 @@ bool Backend::saveContactVCardAs(const QString &address, const QString &displayN
     base.replace(QRegularExpression(QStringLiteral(R"([/\\:]+)")), QStringLiteral("_"));
     QString dir = QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation);
     if (dir.isEmpty()) dir = QDir::homePath();
-    const QString out = QFileDialog::getSaveFileName(nullptr, tr("Save Contact"), dir + QLatin1Char('/') + base + QStringLiteral(".vcf"),
-                                                     tr("vCard (*.vcf)"));
+    QFileDialog d(nullptr, tr("Save Contact"), dir + QLatin1Char('/') + base + QStringLiteral(".vcf"), tr("vCard (*.vcf)"));
+    d.setAcceptMode(QFileDialog::AcceptSave);
+    d.setFileMode(QFileDialog::AnyFile);
+    d.setDefaultSuffix(QStringLiteral("vcf"));
+    const QStringList chosen = runThemedFileDialog(d);
+    const QString out = chosen.isEmpty() ? QString() : chosen.first();
     if (out.isEmpty()) return false;
     QSaveFile f(out);
     if (!f.open(QIODevice::WriteOnly)) return false;

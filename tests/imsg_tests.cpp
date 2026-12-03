@@ -2811,12 +2811,23 @@ private slots:
         QCOMPARE(byGuid(QStringLiteral("m-new")).value(QStringLiteral("text")).toString(), QStringLiteral("Final wording"));
 
         // An unsent draft survives editing (saved and cancelled), and effect/schedule are hidden meanwhile
-        QObject *appsMenu = win->findChild<QObject *>(QStringLiteral("composerAppsMenu"));
+        // (Send with Effect / Send Later live in the popout beside the Send button)
+        QObject *appsMenu = win->findChild<QObject *>(QStringLiteral("sendOptionsPopout"));
         QObject *effectBtn = win->findChild<QObject *>(QStringLiteral("composerEffectBtn"));
         QObject *scheduleBtn = win->findChild<QObject *>(QStringLiteral("composerScheduleBtn"));
         QVERIFY(appsMenu && effectBtn && scheduleBtn);
         appsMenu->setProperty("visible", true);
         QVERIFY(effectBtn->property("visible").toBool());
+        {
+            // The popout sits directly above the Send button, right-aligned with it
+            auto *popout = qobject_cast<QQuickItem *>(appsMenu);
+            auto *sendBtn = win->findChild<QQuickItem *>(QStringLiteral("composerPrimaryActionBtn"));
+            QVERIFY(popout && sendBtn);
+            const QPointF btn = sendBtn->mapToItem(popout->parentItem(), QPointF(0, 0));
+            QVERIFY(popout->y() + popout->height() <= btn.y());
+            QVERIFY(qAbs((popout->x() + popout->width()) - (btn.x() + sendBtn->width())) <= 1.0 || popout->x() <= 12.0);
+            if (!qEnvironmentVariableIsEmpty("BLUEPILL_TEST_GRAB")) qobject_cast<QQuickWindow *>(win)->grabWindow().save(qEnvironmentVariable("BLUEPILL_TEST_GRAB"));
+        }
         composer->setProperty("text", QStringLiteral("half-written draft"));
         QMetaObject::invokeMethod(win, "startEditing", Q_ARG(QVariant, QStringLiteral("m-new")), Q_ARG(QVariant, QStringLiteral("Final wording")));
         QCOMPARE(composer->property("text").toString(), QStringLiteral("Final wording"));
@@ -13333,6 +13344,10 @@ private slots:
         QVERIFY(qml.contains(QStringLiteral("objectName: \"topNotifIcon\"")));
         // "+" menu picks files; drops are accepted; contact card has a share menu
         QVERIFY(qml.contains(QStringLiteral("objectName: \"composerPickFilesBtn\"")));
+        // "+" menu is just Files / Photos; effects and Send Later pop out from the Send button
+        QVERIFY(!qml.contains(QStringLiteral("Paste Image (Ctrl+V)")));
+        QVERIFY(qml.contains(QStringLiteral("objectName: \"sendOptionsPopout\"")));
+        QVERIFY(qml.contains(QStringLiteral("objectName: \"composerWaveformIcon\"")));
         QVERIFY(qml.contains(QStringLiteral("objectName: \"conversationDropArea\"")));
         QVERIFY(qml.contains(QStringLiteral("objectName: \"contactShareBtn\"")));
         QVERIFY(!qml.contains(QStringLiteral("\"🎙 Voice Memo\"")));
