@@ -14865,8 +14865,11 @@ QString Backend::writeContactVCardFile(const QString &address, const QString &di
     QString base = displayName.trimmed().isEmpty() ? address.trimmed() : displayName.trimmed();
     base.replace(QRegularExpression(QStringLiteral(R"([^\w.\- ]+)")), QStringLiteral("_"));
     if (base.isEmpty()) base = QStringLiteral("Contact");
-    const QString dir = QDir::tempPath() + QStringLiteral("/bluepill-vcards");
-    QDir().mkpath(dir);
+    // Per-user cache dir: a shared /tmp/bluepill-vcards made 0700 by one user blocks every other
+    QString cacheRoot = QStandardPaths::writableLocation(QStandardPaths::CacheLocation);
+    if (cacheRoot.isEmpty()) cacheRoot = QDir::tempPath() + QStringLiteral("/bluepill-") + QDir::home().dirName();
+    const QString dir = cacheRoot + QStringLiteral("/vcards");
+    if (!QDir().mkpath(dir)) return QString();
 #ifndef Q_OS_WIN
     QFile::setPermissions(dir, QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
 #endif

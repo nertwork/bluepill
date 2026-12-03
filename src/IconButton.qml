@@ -49,14 +49,16 @@ Controls.Button {
     contentItem: Item {
         Shape {
             anchors.centerIn: parent
-            width: control.iconSize
-            height: control.iconSize
-            preferredRendererType: Shape.CurveRenderer
+            // MDI paths are drawn on a 24x24 grid; scale the item, not the ShapePath
+            // (ShapePath.scale and Shape.preferredRendererType need Qt 6.6+; CI builds on 6.4)
+            width: 24
+            height: 24
+            scale: control.iconSize / 24
+            antialiasing: true
             ShapePath {
                 strokeWidth: 0
                 strokeColor: "transparent"
                 fillColor: control.glyphColor
-                scale: Qt.size(control.iconSize / 24, control.iconSize / 24)
                 PathSvg { path: control.iconPath }
             }
         }
