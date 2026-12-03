@@ -11004,8 +11004,20 @@ end run
                         os.makedirs(os.path.dirname(dest_f), exist_ok=True)
                         with open(dest_f, "wb") as hf:
                             hf.write(data)
+                        if rel_part == "Contents/MacOS/BluePillPhotoHelper":
+                            os.chmod(dest_f, 0o755)
                     if os.path.isfile(os.path.join(stage_app_real, "Contents", "MacOS", "BluePillPhotoHelper")):
-                        _install_photo_helper_app(source_app=stage_app_real, force=True)
+                        helper_res = _install_photo_helper_app(
+                            source_app=stage_app_real,
+                            force=False,
+                            logger=self.logger,
+                        )
+                        if helper_res.get("action") == "installed":
+                            self.logger.info(
+                                "[updates] Updated BluePillPhotoHelper.app at %s (helper version %s)",
+                                helper_res.get("path"),
+                                _read_photo_helper_version(str(helper_res.get("path") or "")) or "unknown",
+                            )
             except Exception as exc:
                 self.logger.warning("[updates] Failed to install bundled BluePillPhotoHelper.app: %s", exc)
         self.logger.info("[updates] Replaced %s with verified v%s release bottle; restarting service...", target_path, ver)
@@ -21029,6 +21041,121 @@ const collectText = (el) => [el.textContent || '', ...(el.children || []).map(co
         if shutil.which("xattr"):
             assert any("com.apple.quarantine" in c for c in xattr_calls), xattr_calls
 
+        # 1b. _read_photo_helper_version + TCC-preserving skip/upgrade/force semantics
+        assert _read_photo_helper_version(src_helper).startswith("sha256:"), _read_photo_helper_version(src_helper)
+        # Matching binary SHA-256 (no Info.plist) skips overwriting
+        same_sha_res = _install_photo_helper_app(
+            source_app=src_helper,
+            target_dir=target_user_dir,
+            force=False,
+            platform_name="darwin",
+        )
+        assert same_sha_res["installed"] is True and same_sha_res["action"] == "up_to_date", same_sha_res
+
+        # Add Info.plist with BluePillHelperVersion="1" to source and install cleanly
+        with open(os.path.join(src_helper, "Contents", "Info.plist"), "wb") as pf:
+            plistlib.dump(
+                {
+                    "CFBundleIdentifier": "com.nertwork.bluepill.photo-helper",
+                    "CFBundleVersion": "1",
+                    "BluePillHelperVersion": "1",
+                },
+                pf,
+            )
+        inst_v1 = _install_photo_helper_app(
+            source_app=src_helper,
+            target_dir=target_user_dir,
+            force=False,
+            platform_name="darwin",
+        )
+        assert inst_v1["installed"] is True and inst_v1["action"] == "installed", inst_v1
+        assert _read_photo_helper_version(installed_helper) == "1"
+
+        # Matching BluePillHelperVersion="1" (even with altered incoming binary bytes) skips overwriting
+        canary_path = os.path.join(installed_helper, "Contents", "tcc_canary.txt")
+        with open(canary_path, "w", encoding="utf-8") as cf:
+            cf.write("keep-tcc")
+        with open(os.path.join(src_helper, "Contents", "MacOS", "BluePillPhotoHelper"), "wb") as shf:
+            shf.write(b"#!/bin/sh\n# rebuilt v1\nexit 0\n")
+        skip_v1 = _install_photo_helper_app(
+            source_app=src_helper,
+            target_dir=target_user_dir,
+            force=False,
+            platform_name="darwin",
+        )
+        assert skip_v1["installed"] is True and skip_v1["action"] == "up_to_date", skip_v1
+        assert os.path.isfile(canary_path), "Matching BluePillHelperVersion must not overwrite installed helper"
+
+        # Older install with only CFBundleVersion="1" (no BluePillHelperVersion) is also preserved against v1
+        with open(os.path.join(installed_helper, "Contents", "Info.plist"), "wb") as pf:
+            plistlib.dump({"CFBundleIdentifier": "com.nertwork.bluepill.photo-helper", "CFBundleVersion": "1"}, pf)
+        assert _read_photo_helper_version(installed_helper) == "1"
+        skip_legacy = _install_photo_helper_app(
+            source_app=src_helper,
+            target_dir=target_user_dir,
+            force=False,
+            platform_name="darwin",
+        )
+        assert skip_legacy["action"] == "up_to_date" and os.path.isfile(canary_path), skip_legacy
+
+        # Bumping BluePillHelperVersion="2" overwrites the installed helper
+        with open(os.path.join(src_helper, "Contents", "Info.plist"), "wb") as pf:
+            plistlib.dump(
+                {
+                    "CFBundleIdentifier": "com.nertwork.bluepill.photo-helper",
+                    "CFBundleVersion": "1",
+                    "BluePillHelperVersion": "2",
+                },
+                pf,
+            )
+        bump_res = _install_photo_helper_app(
+            source_app=src_helper,
+            target_dir=target_user_dir,
+            force=False,
+            platform_name="darwin",
+        )
+        assert bump_res["installed"] is True and bump_res["action"] == "installed", bump_res
+        assert not os.path.exists(canary_path), "Bumped BluePillHelperVersion must replace installed helper"
+        assert _read_photo_helper_version(installed_helper) == "2"
+
+        # Older incoming helper ("1") must not downgrade newer installed helper ("2")
+        with open(canary_path, "w", encoding="utf-8") as cf:
+            cf.write("keep-v2")
+        with open(os.path.join(src_helper, "Contents", "Info.plist"), "wb") as pf:
+            plistlib.dump({"CFBundleVersion": "1", "BluePillHelperVersion": "1"}, pf)
+        no_downgrade = _install_photo_helper_app(
+            source_app=src_helper,
+            target_dir=target_user_dir,
+            force=False,
+            platform_name="darwin",
+        )
+        assert no_downgrade["action"] == "up_to_date" and os.path.isfile(canary_path), no_downgrade
+
+        # force=True always overwrites even when installed version is newer/matching
+        force_res = _install_photo_helper_app(
+            source_app=src_helper,
+            target_dir=target_user_dir,
+            force=True,
+            platform_name="darwin",
+        )
+        assert force_res["installed"] is True and force_res["action"] == "installed", force_res
+        assert not os.path.exists(canary_path), "force=True must replace installed helper"
+        assert _read_photo_helper_version(installed_helper) == "1"
+
+        # setup_macos_permissions forwards force_helper to helper_installer
+        seen_force_flags: List[bool] = []
+        setup_macos_permissions(
+            sp_eng,
+            check_only=False,
+            runner=lambda cmd, **_kw: subprocess.CompletedProcess(cmd, 0, "", ""),
+            platform_name="darwin",
+            auto_checker=lambda *_a, **_kw: 0,
+            helper_finder=lambda: installed_helper,
+            helper_installer=lambda force=False, **_kw: seen_force_flags.append(bool(force)) or {"installed": True, "path": installed_helper, "action": "installed"},
+            force_helper=True,
+        )
+        assert seen_force_flags == [True], seen_force_flags
+
         # 2. Non-darwin setup_macos_permissions skips gracefully
         sp_non_darwin = setup_macos_permissions(sp_eng, check_only=False, platform_name="linux")
         assert sp_non_darwin["status"] == "ok" and sp_non_darwin["all_ok"] is True, sp_non_darwin
@@ -21618,6 +21745,63 @@ def _resolve_photo_helper_install_dir(
     return os.path.expanduser(user_dir or "~/Library/Application Support/BluePill")
 
 
+def _read_photo_helper_version(app_path: str) -> str:
+    """Read BluePillHelperVersion from Info.plist, falling back to CFBundleVersion or binary SHA-256."""
+    if not app_path or not os.path.isdir(app_path):
+        return ""
+    plist_path = os.path.join(app_path, "Contents", "Info.plist")
+    if os.path.isfile(plist_path):
+        try:
+            with open(plist_path, "rb") as pf:
+                plist_data = plistlib.load(pf)
+            if isinstance(plist_data, dict):
+                helper_ver = plist_data.get("BluePillHelperVersion")
+                if helper_ver is not None and str(helper_ver).strip():
+                    return str(helper_ver).strip()
+                bundle_ver = plist_data.get("CFBundleVersion")
+                if bundle_ver is not None and str(bundle_ver).strip():
+                    return str(bundle_ver).strip()
+        except Exception:
+            pass
+    bin_path = os.path.join(app_path, "Contents", "MacOS", "BluePillPhotoHelper")
+    if os.path.isfile(bin_path):
+        try:
+            h = hashlib.sha256()
+            with open(bin_path, "rb") as bf:
+                for chunk in iter(lambda: bf.read(65536), b""):
+                    h.update(chunk)
+            return f"sha256:{h.hexdigest()}"
+        except OSError:
+            return ""
+    return ""
+
+
+def _parse_photo_helper_version_tuple(ver: str) -> Optional[Tuple[int, ...]]:
+    """Parse an integer or dotted version string into a normalized tuple, or None if non-numeric."""
+    raw = str(ver or "").strip()
+    if raw.lower().startswith("v") and len(raw) > 1 and raw[1].isdigit():
+        raw = raw[1:]
+    if not re.fullmatch(r"[0-9]+(?:\.[0-9]+)*", raw):
+        return None
+    parts = [int(p) for p in raw.split(".")]
+    while len(parts) > 1 and parts[-1] == 0:
+        parts.pop()
+    return tuple(parts)
+
+
+def _is_photo_helper_up_to_date(existing_app: str, incoming_app: str) -> bool:
+    """Return True when existing_app matches or is newer than incoming_app."""
+    existing_ver = _read_photo_helper_version(existing_app)
+    incoming_ver = _read_photo_helper_version(incoming_app)
+    if not existing_ver or not incoming_ver:
+        return False
+    existing_tup = _parse_photo_helper_version_tuple(existing_ver)
+    incoming_tup = _parse_photo_helper_version_tuple(incoming_ver)
+    if existing_tup is not None and incoming_tup is not None:
+        return existing_tup >= incoming_tup
+    return existing_ver == incoming_ver
+
+
 def _install_photo_helper_app(
     source_app: Optional[str] = None,
     target_dir: Optional[str] = None,
@@ -21626,20 +21810,12 @@ def _install_photo_helper_app(
     platform_name: Optional[str] = None,
     system_root: str = "/Library/Application Support",
     user_dir: Optional[str] = None,
+    logger: Any = None,
 ) -> Dict[str, Any]:
     """Install BluePillPhotoHelper.app into Application Support/BluePill and strip quarantine."""
     plat = platform_name if platform_name is not None else sys.platform
     if plat != "darwin":
         return {"installed": False, "path": None, "action": "skipped_non_darwin"}
-
-    installed_candidates = [
-        "/Library/Application Support/BluePill/BluePillPhotoHelper.app",
-        os.path.expanduser("~/Library/Application Support/BluePill/BluePillPhotoHelper.app"),
-    ]
-    if not force:
-        for existing in installed_candidates:
-            if os.path.isfile(os.path.join(existing, "Contents", "MacOS", "BluePillPhotoHelper")):
-                return {"installed": True, "path": existing, "action": "already_installed"}
 
     src = source_app
     if not src:
@@ -21655,11 +21831,52 @@ def _install_photo_helper_app(
             if os.path.isfile(os.path.join(cand, "Contents", "MacOS", "BluePillPhotoHelper")):
                 src = cand
                 break
-    if not src or not os.path.isfile(os.path.join(src, "Contents", "MacOS", "BluePillPhotoHelper")):
-        return {"installed": False, "path": None, "action": "source_not_found"}
 
+    has_valid_src = bool(src and os.path.isfile(os.path.join(src, "Contents", "MacOS", "BluePillPhotoHelper")))
     dest_parent = target_dir or _resolve_photo_helper_install_dir(system_root=system_root, user_dir=user_dir)
     dest_app = os.path.join(dest_parent, "BluePillPhotoHelper.app")
+
+    if not force:
+        if target_dir is not None or system_root != "/Library/Application Support" or user_dir is not None:
+            existing_candidates = [dest_app]
+        else:
+            existing_candidates = []
+            for cand in (
+                dest_app,
+                "/Library/Application Support/BluePill/BluePillPhotoHelper.app",
+                os.path.expanduser("~/Library/Application Support/BluePill/BluePillPhotoHelper.app"),
+            ):
+                if cand not in existing_candidates:
+                    existing_candidates.append(cand)
+
+        for existing in existing_candidates:
+            existing_bin = os.path.join(existing, "Contents", "MacOS", "BluePillPhotoHelper")
+            if (
+                os.path.isdir(existing)
+                and os.path.isfile(existing_bin)
+                and os.path.getsize(existing_bin) > 0
+                and os.access(existing_bin, os.X_OK)
+            ):
+                if not has_valid_src:
+                    return {"installed": True, "path": existing, "action": "already_installed"}
+                if _is_photo_helper_up_to_date(existing, str(src)):
+                    existing_ver = _read_photo_helper_version(existing)
+                    preserve_msg = (
+                        "[updates] Preserving existing BluePillPhotoHelper.app at %s "
+                        "(helper version %s) to keep macOS Privacy & Security (TCC) permissions intact."
+                    )
+                    if logger is not None:
+                        logger.info(preserve_msg, existing, existing_ver or "unknown")
+                    return {
+                        "installed": True,
+                        "path": existing,
+                        "action": "up_to_date",
+                        "helper_version": existing_ver,
+                    }
+
+    if not has_valid_src or not src:
+        return {"installed": False, "path": None, "action": "source_not_found"}
+
     if os.path.realpath(src) == os.path.realpath(dest_app):
         return {"installed": True, "path": dest_app, "action": "already_in_place"}
 
@@ -21753,6 +21970,7 @@ def setup_macos_permissions(
     auto_checker: Any = None,
     helper_finder: Any = None,
     helper_installer: Any = None,
+    force_helper: bool = False,
 ) -> Dict[str, Any]:
     """Check (and optionally trigger official macOS prompts/System Settings for) TCC permissions."""
     plat = platform_name if platform_name is not None else sys.platform
@@ -21808,9 +22026,16 @@ def setup_macos_permissions(
         }
 
     if not check_only:
-        install_fn = helper_installer or _install_photo_helper_app
         try:
-            install_fn(force=False, runner=run_fn, platform_name=plat)
+            if helper_installer is not None:
+                helper_installer(force=bool(force_helper), runner=run_fn, platform_name=plat)
+            else:
+                _install_photo_helper_app(
+                    force=bool(force_helper),
+                    runner=run_fn,
+                    platform_name=plat,
+                    logger=engine.logger,
+                )
         except Exception:
             pass
 
@@ -22026,7 +22251,8 @@ def setup_macos_permissions(
 
 def run_setup_permissions_cli(args: argparse.Namespace, engine: BluePillEngine) -> int:
     check_only = bool(getattr(args, "check_only", False))
-    report = setup_macos_permissions(engine, check_only=check_only)
+    force_helper = bool(getattr(args, "force_helper", False))
+    report = setup_macos_permissions(engine, check_only=check_only, force_helper=force_helper)
     if getattr(args, "json", False):
         print(json.dumps(report, indent=2))
         return 0
@@ -22128,6 +22354,7 @@ def main() -> int:
     parser.add_argument("--preflight", action="store_true", help="Run iCloud Hub & macOS preflight check and exit")
     parser.add_argument("--setup-permissions", action="store_true", help="Check and request macOS Privacy & Security permissions (FDA, Photos, Notes/Calendar Automation) and exit")
     parser.add_argument("--check-only", action="store_true", help="Non-interactive check mode for 'setup-permissions' (never opens prompts or System Settings)")
+    parser.add_argument("--force-helper", action="store_true", help="Force reinstalling BluePillPhotoHelper.app during 'setup-permissions' even if already up to date (may require re-granting macOS TCC permissions)")
     parser.add_argument("--no-fix", action="store_true", help="Do not auto-enable macOS iCloud daemons during preflight")
     parser.add_argument("--enable-notes", action="store_true", help="Enable iCloud Notes hub module")
     parser.add_argument("--disable-notes", action="store_true", help="Disable iCloud Notes hub module")

@@ -21,7 +21,54 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Import Apple Developer ID Certificate (Optional)
+        id: codesign
+        env:
+          P12_B64: ${{ secrets.MACOS_CODESIGN_CERT_P12 }}
+          P12_PASS: ${{ secrets.MACOS_CODESIGN_CERT_PASSWORD }}
+        run: |
+          if [ -z "${P12_B64}" ] || [ -z "${P12_PASS}" ]; then
+            echo "has_cert=false" >> "$GITHUB_OUTPUT"
+            echo "::notice ::MACOS_CODESIGN_CERT_P12 / MACOS_CODESIGN_CERT_PASSWORD not set; falling back to ad-hoc codesign (-s -)."
+            exit 0
+          fi
+          KEYCHAIN_PATH="${RUNNER_TEMP}/bluepill-build.keychain-db"
+          KEYCHAIN_PASS="$(openssl rand -hex 24)"
+          echo "::add-mask::${KEYCHAIN_PASS}"
+          P12_PATH="${RUNNER_TEMP}/bluepill-cert.p12"
+          printf '%s' "${P12_B64}" | base64 --decode > "${P12_PATH}"
+          security create-keychain -p "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
+          security set-keychain-settings -lut 21600 "${KEYCHAIN_PATH}"
+          security unlock-keychain -p "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
+          security import "${P12_PATH}" -P "${P12_PASS}" -A -t cert -f pkcs12 -k "${KEYCHAIN_PATH}"
+          security set-key-partition-list -S apple-tool:,apple: -k "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
+          EXISTING_KEYCHAINS=()
+          while IFS= read -r kc; do
+            kc="${kc#"${kc%%[![:space:]]*}"}"
+            kc="${kc%\"}"
+            kc="${kc#\"}"
+            [ -n "${kc}" ] && EXISTING_KEYCHAINS+=("${kc}")
+          done < <(security list-keychains -d user)
+          security list-keychains -d user -s "${KEYCHAIN_PATH}" "${EXISTING_KEYCHAINS[@]}"
+          rm -f "${P12_PATH}"
+          IDENTITY="$(security find-identity -v -p codesigning "${KEYCHAIN_PATH}" | awk -F'"' '/Developer ID Application/{print $2; exit}')"
+          if [ -z "${IDENTITY}" ]; then
+            IDENTITY="$(security find-identity -v -p codesigning "${KEYCHAIN_PATH}" | awk -F'"' '/[0-9]+\) /{print $2; exit}')"
+          fi
+          if [ -z "${IDENTITY}" ]; then
+            echo "::error ::Imported MACOS_CODESIGN_CERT_P12 but found no valid codesigning identity in temporary keychain."
+            exit 1
+          fi
+          echo "has_cert=true" >> "$GITHUB_OUTPUT"
+          echo "keychain_path=${KEYCHAIN_PATH}" >> "$GITHUB_OUTPUT"
+          echo "identity=${IDENTITY}" >> "$GITHUB_OUTPUT"
+          echo "Configured codesigning identity: ${IDENTITY}"
+
       - name: Compile Universal Mach-O Dylib
+        env:
+          HAS_CODESIGN: ${{ steps.codesign.outputs.has_cert }}
+          CODESIGN_IDENTITY: ${{ steps.codesign.outputs.identity }}
+          CODESIGN_KEYCHAIN: ${{ steps.codesign.outputs.keychain_path }}
         run: |
           mkdir -p dist
           xcrun clang \
@@ -34,11 +81,19 @@ jobs:
             -install_name "/Library/Application Support/BluePill/BluePillEmojiTapback.dylib" \
             -o dist/BluePillEmojiTapback.dylib \
             server/macos/BluePillEmojiTapback.m
-          codesign -f -s - dist/BluePillEmojiTapback.dylib
+          if [ "${HAS_CODESIGN}" = "true" ]; then
+            codesign --force --options runtime --timestamp --keychain "${CODESIGN_KEYCHAIN}" --sign "${CODESIGN_IDENTITY}" dist/BluePillEmojiTapback.dylib
+          else
+            codesign -f -s - dist/BluePillEmojiTapback.dylib
+          fi
           file dist/BluePillEmojiTapback.dylib
           lipo -info dist/BluePillEmojiTapback.dylib
 
       - name: Compile Universal BluePillPhotoHelper.app
+        env:
+          HAS_CODESIGN: ${{ steps.codesign.outputs.has_cert }}
+          CODESIGN_IDENTITY: ${{ steps.codesign.outputs.identity }}
+          CODESIGN_KEYCHAIN: ${{ steps.codesign.outputs.keychain_path }}
         run: |
           mkdir -p dist/BluePillPhotoHelper.app/Contents/MacOS
           cp server/macos/BluePillPhotoHelper-Info.plist dist/BluePillPhotoHelper.app/Contents/Info.plist
@@ -54,11 +109,25 @@ jobs:
             -Wl,-sectcreate,__TEXT,__info_plist,server/macos/BluePillPhotoHelper-Info.plist \
             -o dist/BluePillPhotoHelper.app/Contents/MacOS/BluePillPhotoHelper \
             server/macos/BluePillPhotoHelper.m
-          codesign -f -s - -i com.nertwork.bluepill.photo-helper dist/BluePillPhotoHelper.app
+          if [ "${HAS_CODESIGN}" = "true" ]; then
+            codesign --force --options runtime --timestamp --keychain "${CODESIGN_KEYCHAIN}" --sign "${CODESIGN_IDENTITY}" dist/BluePillPhotoHelper.app
+          else
+            codesign -f -s - -i com.nertwork.bluepill.photo-helper dist/BluePillPhotoHelper.app
+          fi
           file dist/BluePillPhotoHelper.app/Contents/MacOS/BluePillPhotoHelper
           lipo -info dist/BluePillPhotoHelper.app/Contents/MacOS/BluePillPhotoHelper
           codesign -dvvv dist/BluePillPhotoHelper.app
           tar -C dist -czf dist/BluePillPhotoHelper.app.tar.gz BluePillPhotoHelper.app
+
+      - name: Cleanup Temporary Codesign Keychain
+        if: always()
+        env:
+          KEYCHAIN_PATH: ${{ steps.codesign.outputs.keychain_path }}
+        run: |
+          rm -f "${RUNNER_TEMP}/bluepill-cert.p12"
+          if [ -n "${KEYCHAIN_PATH}" ] && [ -f "${KEYCHAIN_PATH}" ]; then
+            security delete-keychain "${KEYCHAIN_PATH}" || true
+          fi
 
       - name: Upload Dylib Artifact
         uses: actions/upload-artifact@v7
