@@ -15696,6 +15696,134 @@ private slots:
         QVERIFY(heicCachedUrl.endsWith(QStringLiteral("_photo.heic.jpg")));
     }
 
+    void testRightClickActionBarGrabPreventionAndSendReactionError() {
+        // 1. Source-level checks on src/Main.qml
+        QFile qmlFile(QStringLiteral(":/Main.qml"));
+        if (!qmlFile.exists()) qmlFile.setFileName(QStringLiteral("../../src/Main.qml"));
+        if (!qmlFile.exists()) qmlFile.setFileName(QStringLiteral("../src/Main.qml"));
+        QVERIFY(qmlFile.open(QIODevice::ReadOnly | QIODevice::Text));
+        const QString qml = QString::fromUtf8(qmlFile.readAll());
+
+        QVERIFY(qml.contains(QStringLiteral("interactive: root.activeActionMessageGuid === \"\"")));
+        QVERIFY(qml.contains(QStringLiteral("var reactEmoji = reactBtnItem.modelData")));
+        QVERIFY(qml.contains(QStringLiteral("reactEmoji = \"-\" + reactEmoji")));
+        QVERIFY(qml.contains(QStringLiteral("&& root.activeActionMessageGuid === \"\"")));
+
+        const qsizetype actionBarStart = qml.indexOf(QStringLiteral("objectName: \"messageActionMenu\""));
+        const qsizetype actionBarEnd = qml.indexOf(QStringLiteral("objectName: \"messageBubbleRect\""), actionBarStart);
+        QVERIFY(actionBarStart > 0 && actionBarEnd > actionBarStart);
+        const QString actionBarBlock = qml.mid(actionBarStart, actionBarEnd - actionBarStart);
+        QCOMPARE(actionBarBlock.count(QStringLiteral("preventStealing: true")), 10);
+
+        // 2. Runtime QML check: messageListView disables interactive while actionBar is open
+        QTemporaryDir tempDir;
+        QVERIFY(tempDir.isValid());
+        ScopedTestHome testHome(tempDir.path());
+        {
+            Backend demoBackend(false);
+            demoBackend.setStateFilePath(tempDir.filePath(QStringLiteral("state_react_qml.json")));
+            demoBackend.loadDemoData();
+            QVERIFY(!demoBackend.chats().isEmpty());
+            const QString chatGuid = demoBackend.chats().first().toMap().value(QStringLiteral("guid")).toString();
+            demoBackend.selectChat(chatGuid);
+            QCoreApplication::processEvents();
+            QVERIFY(!demoBackend.messages().isEmpty());
+            const QString targetMsgGuid = demoBackend.messages().first().toMap().value(QStringLiteral("guid")).toString();
+
+            Theme theme;
+            Translator i18n;
+            QQmlApplicationEngine engine;
+            engine.rootContext()->setContextProperty(QStringLiteral("backend"), &demoBackend);
+            engine.rootContext()->setContextProperty(QStringLiteral("theme"), &theme);
+            engine.rootContext()->setContextProperty(QStringLiteral("i18n"), &i18n);
+            engine.load(QUrl(QStringLiteral("qrc:/Main.qml")));
+            QVERIFY(!engine.rootObjects().isEmpty());
+            QQuickWindow *win = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+            QVERIFY(win != nullptr);
+            win->resize(1024, 720);
+            win->show();
+            QTest::qWait(80);
+
+            QQuickItem *listView = win->findChild<QQuickItem *>(QStringLiteral("messageTimelineListView"));
+            QVERIFY(listView != nullptr);
+            QCOMPARE(listView->property("interactive").toBool(), true);
+
+            win->setProperty("pinnedActionMessageGuid", targetMsgGuid);
+            QCoreApplication::processEvents();
+            QCOMPARE(win->property("activeActionMessageGuid").toString(), targetMsgGuid);
+            QCOMPARE(listView->property("interactive").toBool(), false);
+
+            QMetaObject::invokeMethod(win, "clearActionMenu");
+            QCoreApplication::processEvents();
+            QCOMPARE(listView->property("interactive").toBool(), true);
+        }
+
+        // 3. Runtime Backend::sendReaction failure emits toastMessage feedback
+        const QByteArray prevUrl = qgetenv("BLUEBUBBLES_URL");
+        const QByteArray prevPass = qgetenv("BLUEBUBBLES_PASSWORD");
+        struct EnvGuard {
+            QByteArray url, pass;
+            ~EnvGuard() {
+                if (url.isEmpty()) qunsetenv("BLUEBUBBLES_URL"); else qputenv("BLUEBUBBLES_URL", url);
+                if (pass.isEmpty()) qunsetenv("BLUEBUBBLES_PASSWORD"); else qputenv("BLUEBUBBLES_PASSWORD", pass);
+            }
+        } envGuard{prevUrl, prevPass};
+
+        QTcpServer server;
+        QVERIFY(server.listen(QHostAddress::LocalHost, 0));
+        int reactCalls = 0;
+        QHash<QTcpSocket *, QByteArray> pending;
+        QObject::connect(&server, &QTcpServer::newConnection, &server, [&]() {
+            while (QTcpSocket *sock = server.nextPendingConnection()) {
+                QObject::connect(sock, &QTcpSocket::readyRead, &server, [&, sock]() {
+                    QByteArray &buf = pending[sock];
+                    buf += sock->readAll();
+                    const int hdrEnd = buf.indexOf("\r\n\r\n");
+                    if (hdrEnd < 0) return;
+                    qsizetype contentLen = 0;
+                    for (const QByteArray &h : buf.left(hdrEnd).split('\n')) {
+                        if (h.trimmed().toLower().startsWith("content-length:"))
+                            contentLen = h.mid(h.indexOf(':') + 1).trimmed().toLongLong();
+                    }
+                    if (buf.size() < hdrEnd + 4 + contentLen) return;
+                    const QByteArray req = pending.take(sock);
+                    const QByteArray reqLine = req.split('\n').value(0).trimmed();
+                    QByteArray status = "200 OK";
+                    QByteArray body = "{\"status\":200,\"message\":\"Success\",\"data\":[]}";
+                    if (reqLine.contains("/api/v1/message/react")) {
+                        ++reactCalls;
+                        status = "500 Internal Server Error";
+                        body = "{\"status\":500,\"error\":\"relay_react_failed\"}";
+                    }
+                    sock->write("HTTP/1.1 " + status + "\r\nContent-Type: application/json\r\nContent-Length: "
+                                + QByteArray::number(body.size()) + "\r\nConnection: close\r\n\r\n" + body);
+                    sock->flush();
+                    sock->disconnectFromHost();
+                });
+            }
+        });
+
+        qputenv("BLUEBUBBLES_URL", QStringLiteral("http://127.0.0.1:%1").arg(server.serverPort()).toUtf8());
+        qputenv("BLUEBUBBLES_PASSWORD", QByteArrayLiteral("test-pass"));
+
+        Backend b(false);
+        b.setStateFilePath(tempDir.filePath(QStringLiteral("state_react_err.json")));
+        b.setConfigFilePath(tempDir.filePath(QStringLiteral("config_react_err.json")));
+        QSignalSpy toasts(&b, &Backend::toastMessage);
+
+        b.sendReaction(QStringLiteral("iMessage;-;test@example.com"), QStringLiteral("msg-react-err-1"), QStringLiteral("👍"));
+        QTRY_COMPARE_WITH_TIMEOUT(reactCalls, 1, 3000);
+        QTRY_VERIFY_WITH_TIMEOUT(!toasts.isEmpty(), 3000);
+        bool sawReactionFailureToast = false;
+        for (const QVariantList &args : toasts) {
+            if (args.first().toString().contains(QStringLiteral("Failed to send reaction"))) {
+                sawReactionFailureToast = true;
+                break;
+            }
+        }
+        QVERIFY(sawReactionFailureToast);
+    }
+
 };
 
 QTEST_MAIN(ImsgTests)

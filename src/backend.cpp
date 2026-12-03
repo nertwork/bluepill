@@ -13629,6 +13629,12 @@ void Backend::sendReaction(const QString &chatGuid, const QString &messageGuid, 
     connect(reply, &QNetworkReply::finished, this, [this, reply, canonicalGuid]() {
         const QByteArray body = reply->readAll();
         const bool ok = (reply->error() == QNetworkReply::NoError);
+        if (!ok) {
+            const int httpStatus = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+            qWarning() << "sendReaction failed:" << httpStatus << reply->errorString()
+                       << QString::fromUtf8(body.left(200));
+            emit toastMessage(tr("Failed to send reaction"));
+        }
         reply->deleteLater();
         if (ok && !body.isEmpty()) {
             const QJsonObject resp = QJsonDocument::fromJson(body).object();

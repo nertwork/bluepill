@@ -896,6 +896,10 @@ class BluePillEngine:
         self._tracked_outgoing_lock = threading.Lock()
         # rowid -> (error, is_sent, is_delivered, date_read, track_until_ts)
         self._tracked_outgoing: Dict[int, Tuple[int, bool, bool, int, float]] = {}
+        self._permissions_lock = threading.Lock()
+        self._permissions_cache: Optional[Dict[str, Any]] = None
+        self._permissions_cache_ts: float = 0.0
+        self._permissions_refreshing: bool = False
         self._load_deleted_state()
         self._load_chat_state()
         self._load_pin_overrides()
@@ -2665,6 +2669,121 @@ class BluePillEngine:
                 pass
         return ""
 
+    @staticmethod
+    def _automation_code_to_status(code: Any) -> str:
+        if code is None:
+            return "unavailable"
+        try:
+            code_int = int(code)
+        except (TypeError, ValueError):
+            return "unknown"
+        if code_int == 0:
+            return "authorized"
+        if code_int == -600:
+            return "not_running"
+        if code_int == -1744:
+            return "notDetermined"
+        if code_int == -1743:
+            return "denied"
+        return f"error_{code_int}"
+
+    def refresh_permissions_cache(
+        self,
+        platform_name: Optional[str] = None,
+        runner: Any = None,
+        auto_checker: Any = None,
+        helper_finder: Any = None,
+    ) -> Dict[str, Any]:
+        """Compute and cache a non-interactive permissions summary for GET /api/v1/server/info."""
+        plat = platform_name if platform_name is not None else sys.platform
+        if plat != "darwin":
+            summary: Dict[str, Any] = {
+                "full_disk_access": True,
+                "photos": "skipped",
+                "notes_automation": "skipped",
+                "calendar_automation": "skipped",
+                "all_ok": True,
+            }
+        else:
+            report = setup_macos_permissions(
+                self,
+                check_only=True,
+                runner=runner,
+                platform_name=plat,
+                auto_checker=auto_checker,
+                helper_finder=helper_finder,
+            )
+            checks = report.get("checks") or {}
+            fda_ok = bool((checks.get("full_disk_access") or {}).get("ok", False))
+            photos_status = str((checks.get("photos_helper") or {}).get("authStatus") or "unknown")
+            notes_code = (checks.get("automation_notes") or {}).get("code")
+            cal_code = (checks.get("automation_calendar") or {}).get("code")
+            summary = {
+                "full_disk_access": fda_ok,
+                "photos": photos_status,
+                "notes_automation": self._automation_code_to_status(notes_code),
+                "calendar_automation": self._automation_code_to_status(cal_code),
+                "all_ok": bool(report.get("all_ok", False)),
+            }
+        with self._permissions_lock:
+            self._permissions_cache = dict(summary)
+            self._permissions_cache_ts = time.monotonic()
+            self._permissions_refreshing = False
+        return dict(summary)
+
+    def _trigger_async_permissions_refresh(self) -> None:
+        with self._permissions_lock:
+            if self._permissions_refreshing:
+                return
+            self._permissions_refreshing = True
+
+        def _worker() -> None:
+            try:
+                self.refresh_permissions_cache()
+            except Exception as exc:
+                with self._permissions_lock:
+                    self._permissions_refreshing = False
+                if hasattr(self, "logger") and self.logger is not None:
+                    self.logger.debug("[permissions] background refresh error: %s", exc)
+
+        threading.Thread(
+            target=_worker,
+            name="bp-permissions-refresh",
+            daemon=True,
+        ).start()
+
+    def get_permissions_summary(self) -> Dict[str, Any]:
+        """Return a non-blocking cached macOS permissions summary."""
+        if sys.platform != "darwin":
+            return {
+                "full_disk_access": True,
+                "photos": "skipped",
+                "notes_automation": "skipped",
+                "calendar_automation": "skipped",
+                "all_ok": True,
+            }
+        fda_now = self.chat_db_readable()
+        need_refresh = False
+        with self._permissions_lock:
+            cached = dict(self._permissions_cache) if self._permissions_cache is not None else None
+            age = (time.monotonic() - self._permissions_cache_ts) if cached is not None else float("inf")
+            if cached is None or age > 60.0:
+                need_refresh = bool(getattr(self, "enable_background_daemons", False))
+        if need_refresh:
+            self._trigger_async_permissions_refresh()
+        if cached is not None:
+            cached["full_disk_access"] = fda_now
+            if not fda_now:
+                cached["all_ok"] = False
+            return cached
+        return {
+            "full_disk_access": fda_now,
+            "photos": "unknown",
+            "notes_automation": "unknown",
+            "calendar_automation": "unknown",
+            "all_ok": False,
+        }
+
     def get_server_info(self) -> Dict[str, Any]:
         priv = self.is_private_api_active()
         acct = self.get_detected_imessage_account()
@@ -2676,6 +2795,7 @@ class BluePillEngine:
             "helper_connected": priv,
             "proxy_service": "bluepill-server",
             "chat_db_readable": self.chat_db_readable(),
+            "permissions": self.get_permissions_summary(),
             "detected_icloud": acct,
             "detected_imessage": acct,
             "macos_time_sync": int(time.time() * 1000),
@@ -21297,6 +21417,132 @@ const collectText = (el) => [el.textContent || '', ...(el.children || []).map(co
         parsed_cli = json.loads(cli_buf.getvalue())
         assert "checks" in parsed_cli and "full_disk_access" in parsed_cli["checks"], parsed_cli
 
+        # 7. _maybe_auto_prompt_macos_permissions startup behavior + /api/v1/server/info permissions summary
+        auto_state_path = os.path.join(sp_dir, "permissions_prompted.json")
+        # 7a. Skips when disabled via BLUEPILL_AUTO_PROMPT_PERMISSIONS or CI=true or selftest_mode=True
+        for dis_val in ("0", "false", "no"):
+            res_dis = _maybe_auto_prompt_macos_permissions(
+                sp_eng,
+                state_path=auto_state_path,
+                runner=_sp_runner,
+                platform_name="darwin",
+                helper_finder=lambda: installed_helper,
+                helper_installer=lambda **_kw: {"installed": True, "path": installed_helper, "action": "up_to_date"},
+                env={"BLUEPILL_AUTO_PROMPT_PERMISSIONS": dis_val},
+                selftest_mode=False,
+            )
+            assert res_dis["skipped"] is True and res_dis["reason"] == "disabled_by_env", res_dis
+        res_ci = _maybe_auto_prompt_macos_permissions(
+            sp_eng,
+            state_path=auto_state_path,
+            runner=_sp_runner,
+            platform_name="darwin",
+            helper_finder=lambda: installed_helper,
+            helper_installer=lambda **_kw: {"installed": True, "path": installed_helper, "action": "up_to_date"},
+            env={"CI": "true"},
+            selftest_mode=False,
+        )
+        assert res_ci["skipped"] is True and res_ci["reason"] == "headless_or_selftest", res_ci
+        res_st = _maybe_auto_prompt_macos_permissions(
+            sp_eng,
+            state_path=auto_state_path,
+            runner=_sp_runner,
+            platform_name="darwin",
+            helper_finder=lambda: installed_helper,
+            helper_installer=lambda **_kw: {"installed": True, "path": installed_helper, "action": "up_to_date"},
+            env={},
+            selftest_mode=True,
+        )
+        assert res_st["skipped"] is True and res_st["reason"] == "headless_or_selftest", res_st
+        assert not os.path.exists(auto_state_path)
+
+        # 7b. First run prompts ONLY for notDetermined/-1744 items and records helper version
+        sp_calls.clear()
+        ask_flags.clear()
+        photo_state["status"] = "notDetermined"
+        tcc_codes["com.apple.Notes"] = -1744
+        tcc_codes["com.apple.iCal"] = -1743
+        inst_checks: List[bool] = []
+        res_first = _maybe_auto_prompt_macos_permissions(
+            sp_eng,
+            state_path=auto_state_path,
+            runner=_sp_runner,
+            platform_name="darwin",
+            auto_checker=None,
+            helper_finder=lambda: installed_helper,
+            helper_installer=lambda force=False, **_kw: inst_checks.append(bool(force)) or {"installed": True, "path": installed_helper, "action": "up_to_date"},
+            env={},
+            selftest_mode=False,
+        )
+        assert res_first["skipped"] is False, res_first
+        assert res_first["prompted"] == ["photos", "automation_notes"], res_first
+        assert inst_checks == [False], inst_checks
+        assert any("--authorize" in c for c in sp_calls), sp_calls
+        assert ("com.apple.Notes", True) in ask_flags and ("com.apple.iCal", True) not in ask_flags, ask_flags
+        assert not any("Privacy_" in tok for c in sp_calls for tok in c), sp_calls
+        assert os.path.isfile(auto_state_path)
+
+        # 7c. Repeat run with same BluePillHelperVersion skips even if items are undetermined
+        sp_calls.clear()
+        ask_flags.clear()
+        photo_state["status"] = "notDetermined"
+        tcc_codes["com.apple.Notes"] = -1744
+        res_repeat = _maybe_auto_prompt_macos_permissions(
+            sp_eng,
+            state_path=auto_state_path,
+            runner=_sp_runner,
+            platform_name="darwin",
+            auto_checker=None,
+            helper_finder=lambda: installed_helper,
+            helper_installer=lambda **_kw: {"installed": True, "path": installed_helper, "action": "up_to_date"},
+            env={},
+            selftest_mode=False,
+        )
+        assert res_repeat["skipped"] is True and res_repeat["reason"] == "already_prompted", res_repeat
+        assert not sp_calls and not ask_flags, (sp_calls, ask_flags)
+
+        # 7d. Bumping BluePillHelperVersion triggers a fresh check and prompts only undetermined items
+        with open(os.path.join(installed_helper, "Contents", "Info.plist"), "wb") as pf:
+            plistlib.dump({"CFBundleVersion": "2", "BluePillHelperVersion": "2"}, pf)
+        sp_calls.clear()
+        ask_flags.clear()
+        photo_state["status"] = "authorized"
+        tcc_codes["com.apple.Notes"] = 0
+        tcc_codes["com.apple.iCal"] = -1744
+        res_bump = _maybe_auto_prompt_macos_permissions(
+            sp_eng,
+            state_path=auto_state_path,
+            runner=_sp_runner,
+            platform_name="darwin",
+            auto_checker=None,
+            helper_finder=lambda: installed_helper,
+            helper_installer=lambda **_kw: {"installed": True, "path": installed_helper, "action": "up_to_date"},
+            env={},
+            selftest_mode=False,
+        )
+        assert res_bump["skipped"] is False and res_bump["prompted"] == ["automation_calendar"], res_bump
+        assert not any("--authorize" in c for c in sp_calls), sp_calls
+        assert ("com.apple.iCal", True) in ask_flags, ask_flags
+
+        # 7e. Cached permissions summary in get_server_info()
+        cached_perm = sp_eng.refresh_permissions_cache(
+            platform_name="darwin",
+            runner=_sp_runner,
+            auto_checker=lambda _b, ask_user_if_needed=False, raise_on_deny=True: 0,
+            helper_finder=lambda: installed_helper,
+        )
+        assert cached_perm == {
+            "full_disk_access": True,
+            "photos": "authorized",
+            "notes_automation": "authorized",
+            "calendar_automation": "authorized",
+            "all_ok": True,
+        }, cached_perm
+        srv_info_perm = sp_eng.get_server_info().get("permissions")
+        assert isinstance(srv_info_perm, dict), srv_info_perm
+        for req_k in ("full_disk_access", "photos", "notes_automation", "calendar_automation", "all_ok"):
+            assert req_k in srv_info_perm, srv_info_perm
+
     info = engine.get_server_info()
     print(
         json.dumps(
@@ -22249,6 +22495,161 @@ def setup_macos_permissions(
     }
 
 
+def _maybe_auto_prompt_macos_permissions(
+    engine: Optional[BluePillEngine] = None,
+    state_path: Optional[str] = None,
+    runner: Any = None,
+    platform_name: Optional[str] = None,
+    auto_checker: Any = None,
+    helper_finder: Any = None,
+    helper_installer: Any = None,
+    env: Optional[Dict[str, str]] = None,
+    selftest_mode: Optional[bool] = None,
+) -> Dict[str, Any]:
+    """Automatically prompt once per BluePillHelperVersion for undetermined macOS TCC permissions on startup."""
+    env_map = env if env is not None else os.environ
+    plat = platform_name if platform_name is not None else sys.platform
+    if plat != "darwin":
+        return {"skipped": True, "reason": f"non_darwin:{plat}", "prompted": []}
+
+    is_ci = BluePillEngine._parse_bool_flag(env_map.get("CI"), default=False)
+    in_selftest = (
+        bool(selftest_mode)
+        if selftest_mode is not None
+        else (
+            BluePillEngine._parse_bool_flag(env_map.get("BLUEPILL_SELFTEST"), default=False)
+            or "--selftest" in sys.argv
+            or (len(sys.argv) > 1 and sys.argv[1] == "selftest")
+        )
+    )
+    if in_selftest or is_ci:
+        return {"skipped": True, "reason": "headless_or_selftest", "prompted": []}
+
+    auto_flag = env_map.get("BLUEPILL_AUTO_PROMPT_PERMISSIONS")
+    if auto_flag is not None and not BluePillEngine._parse_bool_flag(auto_flag, default=True):
+        return {"skipped": True, "reason": "disabled_by_env", "prompted": []}
+
+    run_fn = runner or subprocess.run
+    logger = getattr(engine, "logger", None) if engine is not None else None
+
+    try:
+        if helper_installer is not None:
+            helper_installer(force=False, runner=run_fn, platform_name=plat)
+        else:
+            _install_photo_helper_app(
+                force=False,
+                runner=run_fn,
+                platform_name=plat,
+                logger=logger,
+            )
+    except Exception as exc:
+        if logger is not None:
+            logger.debug("[permissions] startup helper install check skipped: %s", exc)
+
+    find_fn = helper_finder or (
+        engine._find_photo_helper_app if engine is not None else BluePillEngine._find_photo_helper_app
+    )
+    helper_app = find_fn() or ""
+    helper_ver = _read_photo_helper_version(helper_app) if helper_app else ""
+    state_key = helper_ver or f"no-helper:{VERSION}"
+
+    default_state_path = (
+        os.path.join(engine._config_dir, "permissions_prompted.json")
+        if (engine is not None and getattr(engine, "_is_ephemeral", False))
+        else "~/.config/bluepill/permissions_prompted.json"
+    )
+    resolved_state_path = os.path.expanduser(state_path or default_state_path)
+
+    state_data: Dict[str, Any] = {}
+    if os.path.isfile(resolved_state_path):
+        try:
+            with open(resolved_state_path, "r", encoding="utf-8") as sf:
+                loaded = json.load(sf)
+            if isinstance(loaded, dict):
+                state_data = loaded
+        except Exception:
+            state_data = {}
+
+    prompted_versions = state_data.get("prompted_versions")
+    if not isinstance(prompted_versions, dict):
+        prompted_versions = {}
+    if state_key in prompted_versions:
+        return {
+            "skipped": True,
+            "reason": "already_prompted",
+            "helper_version": state_key,
+            "state_path": resolved_state_path,
+            "prompted": [],
+        }
+
+    prompted_items: List[str] = []
+    if helper_app:
+        st_info = _query_photo_helper_status(helper_app, runner=run_fn)
+        if str(st_info.get("authStatus") or "") == "notDetermined":
+            prompted_items.append("photos")
+            _authorize_photo_helper(helper_app, runner=run_fn)
+
+    for item_key, bundle_id in (
+        ("automation_notes", "com.apple.Notes"),
+        ("automation_calendar", "com.apple.iCal"),
+    ):
+        if auto_checker is not None:
+            code = auto_checker(bundle_id, ask_user_if_needed=False, raise_on_deny=False)
+            if code == -1744:
+                prompted_items.append(item_key)
+                auto_checker(bundle_id, ask_user_if_needed=True, raise_on_deny=False)
+        else:
+            code = _check_macos_automation_permission(
+                bundle_id,
+                ask_user_if_needed=False,
+                raise_on_deny=False,
+                helper_app=helper_app,
+                runner=run_fn,
+                platform_name=plat,
+            )
+            if code == -1744:
+                prompted_items.append(item_key)
+                _check_macos_automation_permission(
+                    bundle_id,
+                    ask_user_if_needed=True,
+                    raise_on_deny=False,
+                    helper_app=helper_app,
+                    runner=run_fn,
+                    platform_name=plat,
+                )
+
+    prompted_versions[state_key] = {
+        "prompted_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "helper_path": helper_app,
+        "prompted_items": prompted_items,
+    }
+    state_data["prompted_versions"] = prompted_versions
+    state_data["last_helper_version"] = state_key
+    try:
+        os.makedirs(os.path.dirname(resolved_state_path), exist_ok=True)
+        tmp_state = f"{resolved_state_path}.{os.getpid()}.tmp"
+        with open(tmp_state, "w", encoding="utf-8") as sf:
+            json.dump(state_data, sf, indent=2)
+        os.replace(tmp_state, resolved_state_path)
+    except OSError as exc:
+        if logger is not None:
+            logger.warning("[permissions] failed to persist %s: %s", resolved_state_path, exc)
+
+    if logger is not None and prompted_items:
+        logger.info(
+            "[permissions] Auto-prompted macOS permissions for helper %s: %s",
+            state_key,
+            ", ".join(prompted_items),
+        )
+    return {
+        "skipped": False,
+        "reason": "checked",
+        "helper_version": state_key,
+        "state_path": resolved_state_path,
+        "prompted": prompted_items,
+    }
+
+
 def run_setup_permissions_cli(args: argparse.Namespace, engine: BluePillEngine) -> int:
     check_only = bool(getattr(args, "check_only", False))
     force_helper = bool(getattr(args, "force_helper", False))
@@ -22537,6 +22938,23 @@ def main() -> int:
             f"BluePill Cloud Relay active ({relay_url} -> {local_relay_target})",
             flush=True,
         )
+
+    if sys.platform == "darwin":
+        def _startup_permissions_worker() -> None:
+            try:
+                _maybe_auto_prompt_macos_permissions(engine=engine)
+            except Exception as exc:
+                engine.logger.warning("[permissions] startup auto-prompt warning: %s", exc)
+            try:
+                engine.refresh_permissions_cache()
+            except Exception as exc:
+                engine.logger.debug("[permissions] startup cache refresh warning: %s", exc)
+
+        threading.Thread(
+            target=_startup_permissions_worker,
+            name="bp-startup-permissions",
+            daemon=True,
+        ).start()
 
     try:
         httpd.serve_forever()

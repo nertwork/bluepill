@@ -4049,6 +4049,7 @@ ApplicationWindow {
                     Layout.fillWidth: true
                     Layout.fillHeight: true
                     clip: true
+                    interactive: root.activeActionMessageGuid === ""
                     model: backend.messageListModel
                     spacing: 8
                     topMargin: 42
@@ -4578,7 +4579,7 @@ ApplicationWindow {
                         anchors.topMargin: 4
                         // Only while the mouse moves or the list scrolls; fades out when idle
                         readonly property bool needed: messageListView.count > 0 && (messageListView.contentY > messageListView.originY + messageListView.topMargin + 40)
-                        readonly property bool shown: needed && (messageListView.pointerActive || scrollToTopArrowMouse.containsMouse)
+                        readonly property bool shown: needed && (messageListView.pointerActive || scrollToTopArrowMouse.containsMouse) && root.activeActionMessageGuid === ""
                         visible: needed && opacity > 0
                         enabled: shown
                         opacity: !shown ? 0 : (scrollToTopArrowMouse.containsMouse ? 0.95 : 0.45)
@@ -4621,7 +4622,7 @@ ApplicationWindow {
                         anchors.bottomMargin: 8
                         // Only while the mouse moves or the list scrolls; fades out when idle
                         readonly property bool needed: messageListView.count > 0 && (!messageListView.atYEnd && messageListView.contentHeight > messageListView.height)
-                        readonly property bool shown: needed && (messageListView.pointerActive || scrollToBottomArrowMouse.containsMouse)
+                        readonly property bool shown: needed && (messageListView.pointerActive || scrollToBottomArrowMouse.containsMouse) && root.activeActionMessageGuid === ""
                         visible: needed && opacity > 0
                         enabled: shown
                         opacity: !shown ? 0 : (scrollToBottomArrowMouse.containsMouse ? 0.95 : 0.45)
@@ -5048,6 +5049,7 @@ ApplicationWindow {
                                     MouseArea {
                                         anchors.fill: parent
                                         z: -1
+                                        preventStealing: true
                                         acceptedButtons: Qt.LeftButton | Qt.RightButton
                                         onClicked: function(mouse) { mouse.accepted = true }
                                     }
@@ -5067,9 +5069,12 @@ ApplicationWindow {
                                             Repeater {
                                                 model: ["❤️", "👍", "👎", "😂", "‼️", "❓"]
                                                 delegate: Rectangle {
+                                                    id: reactBtnItem
                                                     required property string modelData
-                                                    width: 30
-                                                    height: 30
+                                                    Layout.preferredWidth: 30
+                                                    Layout.preferredHeight: 30
+                                                    implicitWidth: 30
+                                                    implicitHeight: 30
                                                     radius: 15
                                                     color: reactBtnMouse.containsMouse ? theme.selection : theme.lighterBackground
                                                     border.width: 1
@@ -5077,7 +5082,7 @@ ApplicationWindow {
 
                                                     Text {
                                                         anchors.centerIn: parent
-                                                        text: modelData
+                                                        text: reactBtnItem.modelData
                                                         font.pixelSize: theme.fontSize
                                                     }
 
@@ -5085,11 +5090,20 @@ ApplicationWindow {
                                                         id: reactBtnMouse
                                                         anchors.fill: parent
                                                         hoverEnabled: true
+                                                        preventStealing: true
                                                         cursorShape: Qt.PointingHandCursor
                                                         onClicked: {
                                                             var cGuid = backend.selectedChatGuid
                                                             var mGuid = msgDelegate.modelData.guid
-                                                            var reactEmoji = modelData
+                                                            var reactEmoji = reactBtnItem.modelData
+                                                            var existingReacts = (msgDelegate.modelData && msgDelegate.modelData.reactions) || []
+                                                            for (let ri = 0; ri < existingReacts.length; ++ri) {
+                                                                let r = existingReacts[ri]
+                                                                if (r && r.emoji === reactEmoji && Boolean(r.fromMe)) {
+                                                                    reactEmoji = "-" + reactEmoji
+                                                                    break
+                                                                }
+                                                            }
                                                         root.clearActionMenu()
                                                         backend.sendReaction(cGuid, mGuid, reactEmoji)
                                                         }
@@ -5100,8 +5114,10 @@ ApplicationWindow {
                                             Rectangle {
                                                 id: customReactionAddBtn
                                                 objectName: "customReactionAddBtn"
-                                                width: 30
-                                                height: 30
+                                                Layout.preferredWidth: 30
+                                                Layout.preferredHeight: 30
+                                                implicitWidth: 30
+                                                implicitHeight: 30
                                                 radius: 15
                                                 color: (customReactBtnMouse.containsMouse || (root.showTapbackEmojiPicker && root.tapbackEmojiTargetGuid === msgDelegate.modelData.guid))
                                                        ? theme.selection
@@ -5126,13 +5142,14 @@ ApplicationWindow {
                                                     id: customReactBtnMouse
                                                     anchors.fill: parent
                                                     hoverEnabled: true
+                                                    preventStealing: true
                                                     cursorShape: Qt.PointingHandCursor
                                                     onClicked: {
                                                         var mGuid = msgDelegate.modelData.guid
                                                         if (root.showTapbackEmojiPicker && root.tapbackEmojiTargetGuid === mGuid) {
                                                             root.closeTapbackEmojiPicker()
                                                         } else {
-                                                            var pt = customReactionAddBtn.mapToItem(root.contentItem, 0, customReactionAddBtn.height + 6)
+                                                            let pt = customReactionAddBtn.mapToItem(root.contentItem, 0, customReactionAddBtn.height + 6)
                                                             root.openTapbackEmojiPicker(mGuid, pt.x, pt.y)
                                                         }
                                                     }
@@ -5143,14 +5160,16 @@ ApplicationWindow {
                                         // Subtle Divider
                                         Rectangle {
                                             Layout.fillWidth: true
-                                            height: 1
+                                            Layout.preferredHeight: 1
+                                            implicitHeight: 1
                                             color: theme.subtleBorder
                                         }
 
                                         // Vertical Action Menu Rows
                                         Rectangle {
                                             Layout.fillWidth: true
-                                            height: 30
+                                            Layout.preferredHeight: 30
+                                            implicitHeight: 30
                                             radius: 6
                                             color: replyBtnMouse.containsMouse ? theme.selection : "transparent"
 
@@ -5178,6 +5197,7 @@ ApplicationWindow {
                                                 id: replyBtnMouse
                                                 anchors.fill: parent
                                                 hoverEnabled: true
+                                                preventStealing: true
                                                 cursorShape: Qt.PointingHandCursor
                                                 onClicked: {
                                                     root.cancelEditing()
@@ -5195,7 +5215,8 @@ ApplicationWindow {
                                             objectName: "editMsgBtn"
                                             visible: root.canEditOrUnsend(msgDelegate.modelData) && (msgDelegate.modelData.text || "").trim().length > 0
                                             Layout.fillWidth: true
-                                            height: 30
+                                            Layout.preferredHeight: 30
+                                            implicitHeight: 30
                                             radius: 6
                                             color: editBtnMouse.containsMouse ? theme.selection : "transparent"
 
@@ -5223,6 +5244,7 @@ ApplicationWindow {
                                                 id: editBtnMouse
                                                 anchors.fill: parent
                                                 hoverEnabled: true
+                                                preventStealing: true
                                                 cursorShape: Qt.PointingHandCursor
                                                 onClicked: {
                                                     var mGuid = msgDelegate.modelData.guid
@@ -5236,7 +5258,8 @@ ApplicationWindow {
                                         Rectangle {
                                             visible: (msgDelegate.modelData.text || "").length > 0 || Boolean(msgDelegate.modelData.hasImageAttachment)
                                             Layout.fillWidth: true
-                                            height: 30
+                                            Layout.preferredHeight: 30
+                                            implicitHeight: 30
                                             radius: 6
                                             color: copyBtnMouse.containsMouse ? theme.selection : "transparent"
 
@@ -5266,6 +5289,7 @@ ApplicationWindow {
                                                 id: copyBtnMouse
                                                 anchors.fill: parent
                                                 hoverEnabled: true
+                                                preventStealing: true
                                                 cursorShape: Qt.PointingHandCursor
                                                 onClicked: {
                                                     if (msgText.selectedText && msgText.selectedText.length > 0) {
@@ -5283,7 +5307,8 @@ ApplicationWindow {
                                         Rectangle {
                                             visible: (msgDelegate.modelData.verificationCode || "").length > 0
                                             Layout.fillWidth: true
-                                            height: 30
+                                            Layout.preferredHeight: 30
+                                            implicitHeight: 30
                                             radius: 6
                                             color: codeBtnMouse.containsMouse ? theme.selection : "transparent"
 
@@ -5312,6 +5337,7 @@ ApplicationWindow {
                                                 id: codeBtnMouse
                                                 anchors.fill: parent
                                                 hoverEnabled: true
+                                                preventStealing: true
                                                 cursorShape: Qt.PointingHandCursor
                                                 onClicked: {
                                                     var code = msgDelegate.modelData.verificationCode || ""
@@ -5327,7 +5353,8 @@ ApplicationWindow {
                                             // iMessage allows unsending for 2 minutes after sending
                                             visible: root.canEditOrUnsend(msgDelegate.modelData)
                                             Layout.fillWidth: true
-                                            height: 30
+                                            Layout.preferredHeight: 30
+                                            implicitHeight: 30
                                             radius: 6
                                             color: unsendBtnMouse.containsMouse ? theme.selection : "transparent"
 
@@ -5355,6 +5382,7 @@ ApplicationWindow {
                                                 id: unsendBtnMouse
                                                 anchors.fill: parent
                                                 hoverEnabled: true
+                                                preventStealing: true
                                                 cursorShape: Qt.PointingHandCursor
                                                 onClicked: {
                                                     var mGuid = msgDelegate.modelData.guid
@@ -5368,7 +5396,8 @@ ApplicationWindow {
                                             id: selectMsgBtn
                                             objectName: "selectMsgBtn"
                                             Layout.fillWidth: true
-                                            height: 30
+                                            Layout.preferredHeight: 30
+                                            implicitHeight: 30
                                             radius: 6
                                             color: selectBtnMouse.containsMouse ? theme.selection : "transparent"
 
@@ -5397,6 +5426,7 @@ ApplicationWindow {
                                                 id: selectBtnMouse
                                                 anchors.fill: parent
                                                 hoverEnabled: true
+                                                preventStealing: true
                                                 cursorShape: Qt.PointingHandCursor
                                                 onClicked: {
                                                     var mGuid = msgDelegate.modelData.guid
@@ -5409,7 +5439,8 @@ ApplicationWindow {
                                         Rectangle {
                                             id: deleteMsgBtn
                                             Layout.fillWidth: true
-                                            height: 30
+                                            Layout.preferredHeight: 30
+                                            implicitHeight: 30
                                             radius: 6
                                             color: deleteBtnMouse.containsMouse ? "#3b1d26" : "transparent"
 
@@ -5437,6 +5468,7 @@ ApplicationWindow {
                                                 id: deleteBtnMouse
                                                 anchors.fill: parent
                                                 hoverEnabled: true
+                                                preventStealing: true
                                                 cursorShape: Qt.PointingHandCursor
                                                 onClicked: {
                                                     var mGuid = msgDelegate.modelData.guid
