@@ -8496,6 +8496,8 @@ void Backend::unifySiblingChats(bool *selectedMigrated, bool *chatsMerged) {
 
     if (chatsMerged && *chatsMerged) {
         m_chats = mergedList;
+        // A typing bubble stored under a chat that just merged now belongs to another row
+        if (!m_typingExpiry.isEmpty()) emit typingChanged();
     } else if (mergedList.size() == m_chats.size()) {
         m_chats = mergedList;
     }
@@ -10113,15 +10115,21 @@ void Backend::applyRemoteTyping(const QString &chatGuid, bool display) {
     if (chatGuid.trimmed().isEmpty()) return;
     const QString canonical = typingChatKey(chatGuid);
     // Drop entries stored under a GUID that has since merged into this row
-    bool removed = false;
+    const bool hadCanonical = m_typingExpiry.contains(canonical);
+    bool removedOther = false;
     for (auto it = m_typingExpiry.begin(); it != m_typingExpiry.end();) {
-        if (typingChatKey(it.key()) == canonical) { it = m_typingExpiry.erase(it); removed = true; }
-        else ++it;
+        if (typingChatKey(it.key()) == canonical) {
+            removedOther |= it.key() != canonical;
+            it = m_typingExpiry.erase(it);
+        } else {
+            ++it;
+        }
     }
-    bool changed = removed;
+    bool changed = hadCanonical || removedOther;
     if (display) {
-        // iMessage clears an idle typing bubble after roughly a minute
-        changed = !removed;
+        // iMessage clears an idle typing bubble after roughly a minute.
+        // Re-keying an entry under its merged row counts as a change, a plain repeat doesn't.
+        changed = !hadCanonical || removedOther;
         m_typingExpiry.insert(canonical, QDateTime::currentMSecsSinceEpoch() + 60000);
         if (!m_typingExpiryTimer.isActive()) m_typingExpiryTimer.start();
     }

@@ -63,6 +63,17 @@ ApplicationWindow {
     }
     // The unsent draft that was in the composer when editing started
     property string preEditDraft: ""
+    // Set while the app (not the user) changes the composer text, so it isn't announced as typing
+    property bool quietComposerChange: false
+    function setComposerTextQuietly(text) {
+        root.quietComposerChange = true
+        composerInput.text = text
+        root.quietComposerChange = false
+    }
+    // Text handed back after a failed send, added to a draft without replacing it
+    function withRecoveredText(draft, text) {
+        return (draft || "").trim().length > 0 ? draft + "\n" + text : text
+    }
     function startEditing(guid, text) {
         // One edit at a time: leave Send Later (and any scheduled-message edit) first
         root.disarmSendLater()
@@ -73,14 +84,14 @@ ApplicationWindow {
         effectMenuPopup.visible = false
         scheduleMenuPopup.visible = false
         root.editTargetGuid = guid
-        composerInput.text = text || ""
+        root.setComposerTextQuietly(text || "")
         composerInput.forceActiveFocus()
         composerInput.cursorPosition = composerInput.text.length
     }
     function cancelEditing() {
         if (root.editTargetGuid === "") return
         root.editTargetGuid = ""
-        composerInput.text = root.preEditDraft
+        root.setComposerTextQuietly(root.preEditDraft)
         root.preEditDraft = ""
     }
     property var stagedAttachments: []
@@ -121,6 +132,31 @@ ApplicationWindow {
         { name: "🎆 " + i18n.tr("Fireworks"), id: "com.apple.messages.effect.CKFireworksEffect" },
         { name: "🗣️ " + i18n.tr("Echo"), id: "com.apple.messages.effect.CKEchoEffect" }
     ]
+    // An effect picked from the effects menu: sends the composer text with it now, or, with
+    // Send Later armed, schedules it with the effect (no text yet: the effect waits for Send)
+    function pickSendEffect(effect) {
+        if (backend.selectedChatGuid.length === 0 || root.editTargetGuid !== "") return
+        effectMenuPopup.visible = false
+        var txt = composerInput.text.trim()
+        if (txt.length === 0 || root.armedSendAtMs > 0) {
+            root.pendingSendEffectId = effect.id
+            root.pendingSendEffectName = effect.name
+            if (txt.length === 0) composerInput.forceActiveFocus()
+            else root.sendComposerContent()
+            return
+        }
+        root.pendingSendEffectId = ""
+        root.pendingSendEffectName = ""
+        backend.sendMessageWithEffect(txt, effect.id, root.replyTargetGuid)
+        root.triggerExpressiveEffect(effect.id || effect.name)
+        composerInput.text = ""
+        root.showEmojiPicker = false
+        root.emojiAutocompleteResults = []
+        root.replyTargetGuid = ""
+        root.replyTargetSender = ""
+        root.replyTargetText = ""
+        messageListView.scrollToBottom()
+    }
     function sendEffectName(effectId) {
         for (var i = 0; i < root.sendEffects.length; ++i)
             if (root.sendEffects[i].id === effectId) return root.sendEffects[i].name
@@ -169,7 +205,7 @@ ApplicationWindow {
         root.armedSendAtMs = 0
         root.editingScheduleId = ""
         if (wasEditing) {
-            composerInput.text = root.preScheduleEditDraft
+            root.setComposerTextQuietly(root.preScheduleEditDraft)
             root.setComposerMeta(root.preScheduleEditMeta)
             root.preScheduleEditDraft = ""
             root.preScheduleEditMeta = ({})
@@ -185,6 +221,7 @@ ApplicationWindow {
         }
         root.editingScheduleId = item.id
         root.armedSendAtMs = item.sendAtMs
+        root.setComposerTextQuietly(item.text)
         // Load the schedule's own effect and reply so saving keeps them
         var replyGuid = item.replyToGuid || ""
         var replied = replyGuid.length > 0 ? backend.messages[backend.messageIndexForGuid(replyGuid)] : undefined
@@ -195,7 +232,6 @@ ApplicationWindow {
             replySender: replied ? (replied.senderName || "") : "",
             replyText: replied ? (replied.text || "") : (replyGuid.length > 0 ? i18n.tr("an earlier message") : "")
         })
-        composerInput.text = item.text
         composerInput.cursorPosition = composerInput.text.length
         composerInput.forceActiveFocus()
     }
@@ -632,7 +668,7 @@ ApplicationWindow {
             root.editingScheduleId = ""
             // After an edit, bring back the draft (and its effect and reply) it replaced
             root.setComposerMeta(wasEdit ? root.preScheduleEditMeta : ({}))
-            composerInput.text = wasEdit ? root.preScheduleEditDraft : ""
+            root.setComposerTextQuietly(wasEdit ? root.preScheduleEditDraft : "")
             root.preScheduleEditDraft = ""
             root.preScheduleEditMeta = ({})
             root.showToast("🕒 " + (wasEdit ? i18n.tr("Scheduled message updated") : i18n.tr("Scheduled")) + " · " + when)
@@ -1784,13 +1820,26 @@ ApplicationWindow {
         function onDroppedAttachmentReady(path, chatGuid) {
             root.stageIncomingFiles([path], chatGuid)
         }
-        // The relay rejected a schedule: hand the text back unless the composer is in use
+        // The relay rejected a schedule: hand the text back without replacing anything.
+        // Open chat: into the composer, or into the draft an edit is holding aside.
+        // Another chat: into that chat's saved draft, so it's there on return.
         function onScheduledMessageFailed(chatGuid, text) {
-            if (root.editTargetGuid === "" && composerInput.text.trim().length === 0
-                    && backend.isSameConversation(chatGuid, backend.selectedChatGuid)) {
-                composerInput.text = text
-                composerInput.cursorPosition = composerInput.text.length
+            if (!text || text.length === 0) return
+            if (backend.isSameConversation(chatGuid, backend.selectedChatGuid)) {
+                if (root.editTargetGuid !== "") {
+                    root.preEditDraft = root.withRecoveredText(root.preEditDraft, text)
+                } else if (root.editingScheduleId !== "") {
+                    root.preScheduleEditDraft = root.withRecoveredText(root.preScheduleEditDraft, text)
+                } else {
+                    root.setComposerTextQuietly(root.withRecoveredText(composerInput.text, text))
+                    composerInput.cursorPosition = composerInput.text.length
+                }
+                return
             }
+            var key = backend.resolveCanonicalChatGuid(chatGuid) || chatGuid
+            var drafts = root.chatDrafts || ({})
+            drafts[key] = root.withRecoveredText(root.resolveSavedDraftForChat(key), text)
+            root.chatDrafts = drafts
         }
         function onSelectedChatChanged() {
             var newGuid = backend.selectedChatGuid || ""
@@ -1809,6 +1858,12 @@ ApplicationWindow {
                         root.closeContactInfo()
                     }
                 }
+            }
+            // Leaving a chat mid-edit of a scheduled message: put the stashed draft back first,
+            // so the draft saved for that chat isn't the scheduled text. This comes before the
+            // reply and effect are cleared below, so the restored ones don't follow into the new chat.
+            if (root.editingScheduleId !== "" && root.lastDraftChatGuid !== newGuid) root.disarmSendLater()
+            if (!sameConv) {
                 root.cancelEditing()
                 root.replyTargetGuid = ""
                 root.replyTargetSender = ""
@@ -1816,9 +1871,6 @@ ApplicationWindow {
                 root.pendingSendEffectId = ""
                 root.pendingSendEffectName = ""
             }
-            // Leaving a chat mid-edit of a scheduled message: put the stashed draft back first,
-            // so the draft saved for that chat isn't the scheduled text
-            if (root.editingScheduleId !== "" && root.lastDraftChatGuid !== newGuid) root.disarmSendLater()
             if (root.lastDraftChatGuid !== "" && root.lastDraftChatGuid !== newGuid) {
                 var drafts = root.chatDrafts || ({})
                 var canonPrev = backend.resolveCanonicalChatGuid(root.lastDraftChatGuid) || root.lastDraftChatGuid
@@ -1857,7 +1909,7 @@ ApplicationWindow {
                 root.stagePendingSharedContact(newGuid)
                 var savedDraft = root.resolveSavedDraftForChat(newGuid)
                 if (composerInput.text !== savedDraft) {
-                    composerInput.text = savedDraft
+                    root.setComposerTextQuietly(savedDraft)
                 }
                 if (sameConv && newGuid.length > 0 && (root.stagedAttachments.length > 0 || root.stagedAttachmentPath.length > 0) && root.isStagedAttachmentForChat(newGuid)) {
                     root.stagedAttachmentChatGuid = newGuid
@@ -8310,7 +8362,7 @@ ApplicationWindow {
                                     }
                                     // Let the other side see our typing bubble (only for real keystrokes,
                                     // not drafts restored when switching chats)
-                                    if (activeFocus && backend.selectedChatGuid.length > 0)
+                                    if (activeFocus && !root.quietComposerChange && backend.selectedChatGuid.length > 0)
                                         backend.notifyComposerTyping(backend.selectedChatGuid, text.trim().length > 0)
                                 }
                                 onCursorPositionChanged: root.updateEmojiAutocomplete()
@@ -17161,26 +17213,8 @@ ApplicationWindow {
                         enabled: !parent.hasStagedAttachment
                         cursorShape: parent.hasStagedAttachment ? Qt.ArrowCursor : Qt.PointingHandCursor
                         onClicked: {
-                            if (backend.selectedChatGuid.length === 0 || parent.hasStagedAttachment || root.editTargetGuid !== "") return;
-                            effectMenuPopup.visible = false;
-                            var txt = composerInput.text.trim();
-                            if (txt.length === 0) {
-                                root.pendingSendEffectId = modelData.id;
-                                root.pendingSendEffectName = modelData.name;
-                                composerInput.forceActiveFocus();
-                                return;
-                            }
-                            root.pendingSendEffectId = "";
-                            root.pendingSendEffectName = "";
-                            backend.sendMessageWithEffect(txt, modelData.id, root.replyTargetGuid);
-                            root.triggerExpressiveEffect(modelData.id || modelData.name);
-                            composerInput.text = "";
-                            root.showEmojiPicker = false;
-                            root.emojiAutocompleteResults = [];
-                            root.replyTargetGuid = "";
-                            root.replyTargetSender = "";
-                            root.replyTargetText = "";
-                            messageListView.scrollToBottom();
+                            if (parent.hasStagedAttachment) return;
+                            root.pickSendEffect(modelData);
                         }
                     }
                 }

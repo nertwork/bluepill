@@ -2933,6 +2933,40 @@ private slots:
         QMetaObject::invokeMethod(win, "cancelEditing");
         b.cancelScheduledMessage(b.scheduledMessages().first().toMap().value(QStringLiteral("id")).toString());
 
+        // An effect picked while Send Later is armed goes with the scheduled message, not out now
+        const int sentBefore = b.messages().size();
+        composer->setProperty("text", QStringLiteral("with an effect, later"));
+        QMetaObject::invokeMethod(win, "armSendLater", Q_ARG(QVariant, when));
+        const QVariantMap loudEffect{{QStringLiteral("id"), loud}, {QStringLiteral("name"), QStringLiteral("Loud")}};
+        QMetaObject::invokeMethod(win, "pickSendEffect", Q_ARG(QVariant, QVariant(loudEffect)));
+        QCOMPARE(b.messages().size(), sentBefore);
+        QCOMPARE(b.scheduledMessages().size(), 1);
+        QCOMPARE(b.scheduledMessages().first().toMap().value(QStringLiteral("effectId")).toString(), loud);
+
+        // Leaving the chat mid-edit of a schedule: the draft's reply and effect don't follow to the next chat
+        win->setProperty("pendingSendEffectId", gentle);
+        win->setProperty("replyTargetGuid", QStringLiteral("m-old"));
+        composer->setProperty("text", QStringLiteral("draft in the first chat"));
+        QMetaObject::invokeMethod(win, "editScheduledMessage", Q_ARG(QVariant, QVariant(b.scheduledMessages().first().toMap())));
+        const QString otherChat = QStringLiteral("iMessage;-;+15555550111");
+        b.selectChat(otherChat);
+        QCOMPARE(win->property("editingScheduleId").toString(), QString());
+        QCOMPARE(win->property("pendingSendEffectId").toString(), QString());
+        QCOMPARE(win->property("replyTargetGuid").toString(), QString());
+        QCOMPARE(composer->property("text").toString(), QString());
+
+        // A schedule the relay rejects for a chat that isn't open comes back in that chat's draft
+        emit b.scheduledMessageFailed(chatGuid, QStringLiteral("rejected text"));
+        QCOMPARE(composer->property("text").toString(), QString());
+        b.selectChat(chatGuid);
+        QCOMPARE(composer->property("text").toString(), QStringLiteral("draft in the first chat\nrejected text"));
+        // In the open chat it's added to what's there, not swapped in
+        composer->setProperty("text", QStringLiteral("typing something"));
+        emit b.scheduledMessageFailed(chatGuid, QStringLiteral("rejected again"));
+        QCOMPARE(composer->property("text").toString(), QStringLiteral("typing something\nrejected again"));
+        composer->setProperty("text", QString());
+        b.cancelScheduledMessage(b.scheduledMessages().first().toMap().value(QStringLiteral("id")).toString());
+
         // Attachments can't be scheduled: nothing is dropped silently, the composer stays armed
         QMetaObject::invokeMethod(win, "stageAttachment", Q_ARG(QVariant, QStringLiteral("/tmp/example.png")),
                                   Q_ARG(QVariant, QStringLiteral("example.png")), Q_ARG(QVariant, chatGuid));
@@ -13862,6 +13896,46 @@ private slots:
         b.stopComposerTyping();
         QTRY_COMPARE_WITH_TIMEOUT(log.size(), 5, 5000);
         QCOMPARE(log.last(), QStringLiteral("DELETE"));
+    }
+
+    void testTypingFollowsSiblingMerge() {
+        QTemporaryDir tempDir;
+        QVERIFY(tempDir.isValid());
+        ScopedTestHome testHome(tempDir.path());
+        Backend b(false);
+        b.setStateFilePath(tempDir.filePath(QStringLiteral("state_typing_merge.json")));
+        const QString staleGuid = QStringLiteral("RCS;+;chat111111111111111111");
+        const QString activeGuid = QStringLiteral("RCS;+;chat222222222222222222");
+        const QString ogid = QStringLiteral("31443445000000000000000000000001");
+        auto chat = [&](const QString &guid, const QString &ident, int rowId) {
+            return QJsonObject{{QStringLiteral("guid"), guid}, {QStringLiteral("chatIdentifier"), ident},
+                               {QStringLiteral("displayName"), QStringLiteral("Weekend Hike Crew")}, {QStringLiteral("style"), 43},
+                               {QStringLiteral("originalGroupId"), ogid}, {QStringLiteral("originalROWID"), rowId}};
+        };
+        b.ingestChatsMetadataForTest(QJsonArray{chat(activeGuid, QStringLiteral("chat222222222222222222"), 4050)});
+        b.selectChat(activeGuid);
+
+        // Typing arrives under a sibling the client doesn't know yet, then the sibling merges in
+        b.handleTypingIndicatorForTest(staleGuid, true);
+        QSignalSpy typingSpy(&b, &Backend::typingChanged);
+        b.ingestChatsMetadataForTest(QJsonArray{chat(staleGuid, QStringLiteral("chat111111111111111111"), 3882),
+                                                chat(activeGuid, QStringLiteral("chat222222222222222222"), 4050)});
+        QVERIFY(b.isSameConversation(staleGuid, activeGuid));
+        // Observers hear about it (QML's typing bindings read typingChatGuids, which notifies on
+        // typingChanged), and the open conversation now shows the bubble
+        QVERIFY(typingSpy.count() >= 1);
+        QVERIFY(b.isChatTyping(b.selectedChatGuid()));
+
+        // A repeat start under the merged row re-keys the entry, which is a change; a plain repeat isn't
+        typingSpy.clear();
+        b.handleTypingIndicatorForTest(b.selectedChatGuid(), true);
+        QCOMPARE(typingSpy.count(), 1);
+        QVERIFY(b.typingChatGuids().contains(b.selectedChatGuid()));
+        b.handleTypingIndicatorForTest(b.selectedChatGuid(), true);
+        QCOMPARE(typingSpy.count(), 1);
+        b.handleTypingIndicatorForTest(staleGuid, false);
+        QVERIFY(!b.isChatTyping(b.selectedChatGuid()));
+        QCOMPARE(typingSpy.count(), 2);
     }
 
     void testDemoBackgroundSendKeepsHistory() {
