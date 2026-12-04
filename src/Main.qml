@@ -63,7 +63,9 @@ ApplicationWindow {
     }
     // The unsent draft that was in the composer when editing started
     property string preEditDraft: ""
-    // Set while the app (not the user) changes the composer text, so it isn't announced as typing
+    // Set while the app (not the user) changes the composer text, so it isn't announced as typing.
+    // Every restore of a draft or caption goes through setComposerTextQuietly(); text the user
+    // inserts (emoji, autocomplete, spelling fixes) is a real edit and is announced.
     property bool quietComposerChange: false
     function setComposerTextQuietly(text) {
         root.quietComposerChange = true
@@ -523,11 +525,7 @@ ApplicationWindow {
     function restoreRejectedCaptionForSelectedChat() {
         var cap = root.rejectedCaptionForSelectedChat()
         if (!cap || root.editTargetGuid !== "") return
-        if (composerInput.text.trim().length === 0) {
-            composerInput.text = cap
-        } else {
-            composerInput.text = composerInput.text + "\n" + cap
-        }
+        root.setComposerTextQuietly(root.withRecoveredText(composerInput.text, cap))
         root.clearRejectedCaptionForSelectedChat()
         if (!firstRunOnboardingModal.visible) {
             composerInput.forceActiveFocus()
@@ -1802,7 +1800,7 @@ ApplicationWindow {
             root.lastDraftChatGuid = currentGuid
             var savedDraft = root.resolveSavedDraftForChat(currentGuid)
             if (savedDraft.length > 0 && composerInput.text !== savedDraft) {
-                composerInput.text = savedDraft
+                root.setComposerTextQuietly(savedDraft)
             }
         }
     }
@@ -2034,7 +2032,7 @@ ApplicationWindow {
             var isCurrentChat = activeGuid.length > 0 && (chatGuid === activeGuid || backend.isSameConversation(chatGuid, activeGuid))
             var canon = backend.resolveCanonicalChatGuid(chatGuid) || chatGuid
             if (isCurrentChat && root.editTargetGuid === "" && composerInput.text.trim().length === 0) {
-                composerInput.text = unsentCaption
+                root.setComposerTextQuietly(unsentCaption)
                 if (!firstRunOnboardingModal.visible) {
                     composerInput.forceActiveFocus()
                 }

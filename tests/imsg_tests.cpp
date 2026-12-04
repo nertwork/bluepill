@@ -13555,6 +13555,12 @@ private slots:
         QVERIFY(qml.contains(QStringLiteral("objectName: \"rowTypingIndicator\"")));
         QVERIFY(qml.contains(QStringLiteral("objectName: \"timelineTypingIndicator\"")));
         QVERIFY(qml.contains(QStringLiteral("backend.notifyComposerTyping(")));
+        // Drafts and captions the app puts back are never announced as typing: they all go
+        // through setComposerTextQuietly(), not a plain assignment
+        QVERIFY(qml.contains(QStringLiteral("!root.quietComposerChange")));
+        static const QRegularExpression directRestore(QStringLiteral(
+            "composerInput\\.text\\s*=\\s*(savedDraft|unsentCaption|cap\\b|item\\.text|text \\|\\||root\\.pre|wasEdit)"));
+        QVERIFY2(!directRestore.match(qml).hasMatch(), qPrintable(directRestore.match(qml).captured(0)));
         // Sync button and gear removed; bell drawn in the theme color
         QVERIFY(!qml.contains(QStringLiteral("objectName: \"topSyncBtn\"")));
         QVERIFY(!qml.contains(QStringLiteral("objectName: \"topServerConfigBtn\"")));
