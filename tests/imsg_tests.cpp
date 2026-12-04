@@ -2887,6 +2887,50 @@ private slots:
         QCOMPARE(b.scheduledMessages().first().toMap().value(QStringLiteral("replyToGuid")).toString(), QStringLiteral("m-new"));
         QCOMPARE(win->property("pendingSendEffectId").toString(), QString());
         QCOMPARE(win->property("replyTargetGuid").toString(), QString());
+        // Editing it loads its own effect and reply, so saving keeps them; the draft's come back after
+        const QString gentle = QStringLiteral("com.apple.MobileSMS.expressivesend.gentle");
+        win->setProperty("pendingSendEffectId", gentle);
+        win->setProperty("replyTargetGuid", QStringLiteral("m-old"));
+        composer->setProperty("text", QStringLiteral("draft with its own effect"));
+        QMetaObject::invokeMethod(win, "editScheduledMessage", Q_ARG(QVariant, QVariant(b.scheduledMessages().first().toMap())));
+        QCOMPARE(win->property("pendingSendEffectId").toString(), loud);
+        QVERIFY(!win->property("pendingSendEffectName").toString().isEmpty());
+        QCOMPARE(win->property("replyTargetGuid").toString(), QStringLiteral("m-new"));
+        composer->setProperty("text", QStringLiteral("with style, edited"));
+        QMetaObject::invokeMethod(win, "sendComposerContent");
+        QCOMPARE(b.scheduledMessages().first().toMap().value(QStringLiteral("text")).toString(), QStringLiteral("with style, edited"));
+        QCOMPARE(b.scheduledMessages().first().toMap().value(QStringLiteral("effectId")).toString(), loud);
+        QCOMPARE(b.scheduledMessages().first().toMap().value(QStringLiteral("replyToGuid")).toString(), QStringLiteral("m-new"));
+        QCOMPARE(composer->property("text").toString(), QStringLiteral("draft with its own effect"));
+        QCOMPARE(win->property("pendingSendEffectId").toString(), gentle);
+        QCOMPARE(win->property("replyTargetGuid").toString(), QStringLiteral("m-old"));
+        // ...and cancelling the edit restores them too
+        QMetaObject::invokeMethod(win, "editScheduledMessage", Q_ARG(QVariant, QVariant(b.scheduledMessages().first().toMap())));
+        QMetaObject::invokeMethod(win, "disarmSendLater");
+        QCOMPARE(win->property("pendingSendEffectId").toString(), gentle);
+        QCOMPARE(win->property("replyTargetGuid").toString(), QStringLiteral("m-old"));
+        win->setProperty("pendingSendEffectId", QString());
+        win->setProperty("pendingSendEffectName", QString());
+        win->setProperty("replyTargetGuid", QString());
+        composer->setProperty("text", QString());
+
+        // Editing a sent message and editing a schedule exclude each other
+        auto *sendLaterBar = win->findChild<QQuickItem *>(QStringLiteral("scheduledSendBar"));
+        QVERIFY(sendLaterBar);
+        QMetaObject::invokeMethod(win, "startEditing", Q_ARG(QVariant, QStringLiteral("m-new")), Q_ARG(QVariant, QStringLiteral("Final wording!")));
+        QMetaObject::invokeMethod(win, "editScheduledMessage", Q_ARG(QVariant, QVariant(b.scheduledMessages().first().toMap())));
+        QCOMPARE(win->property("editTargetGuid").toString(), QString());
+        QVERIFY(!win->property("editingScheduleId").toString().isEmpty());
+        QVERIFY(sendLaterBar->isVisible());
+        QMetaObject::invokeMethod(win, "sendComposerContent");  // saves the schedule, never edits m-new
+        QCOMPARE(byGuid(QStringLiteral("m-new")).value(QStringLiteral("text")).toString(), QStringLiteral("Final wording!"));
+        QCOMPARE(b.scheduledMessages().first().toMap().value(QStringLiteral("text")).toString(), QStringLiteral("with style, edited"));
+        QMetaObject::invokeMethod(win, "editScheduledMessage", Q_ARG(QVariant, QVariant(b.scheduledMessages().first().toMap())));
+        QMetaObject::invokeMethod(win, "startEditing", Q_ARG(QVariant, QStringLiteral("m-new")), Q_ARG(QVariant, QStringLiteral("Final wording!")));
+        QCOMPARE(win->property("editingScheduleId").toString(), QString());
+        QCOMPARE(win->property("armedSendAtMs").toDouble(), 0.0);
+        QVERIFY(!sendLaterBar->isVisible());
+        QMetaObject::invokeMethod(win, "cancelEditing");
         b.cancelScheduledMessage(b.scheduledMessages().first().toMap().value(QStringLiteral("id")).toString());
 
         // Attachments can't be scheduled: nothing is dropped silently, the composer stays armed
@@ -13456,6 +13500,14 @@ private slots:
         backend.handleSocketIoPayloadForTest(incoming);
         QVERIFY(!backend.isChatTyping(guid));
 
+        // A typing bubble stored under a chat that later merges into another row stays visible there
+        backend.handleTypingIndicatorForTest(QStringLiteral("SMS;-;merge-a"), true);
+        backend.addChatAliasForTest(QStringLiteral("SMS;-;merge-a"), QStringLiteral("iMessage;-;merge-b"));
+        QVERIFY(backend.isChatTyping(QStringLiteral("iMessage;-;merge-b")));
+        backend.handleTypingIndicatorForTest(QStringLiteral("iMessage;-;merge-b"), false);
+        QVERIFY(!backend.isChatTyping(QStringLiteral("iMessage;-;merge-b")));
+        QVERIFY(!backend.isChatTyping(QStringLiteral("SMS;-;merge-a")));
+
         // Composer typing in demo mode never hits the network and is safe to call
         backend.notifyComposerTyping(guid, true);
         backend.notifyComposerTyping(guid, false);
@@ -13732,6 +13784,110 @@ private slots:
         sawToast = false;
         for (const QVariantList &args : toasts) sawToast |= args.first().toString().contains(QStringLiteral("Couldn't cancel"));
         QVERIFY(sawToast);
+    }
+
+    void testTypingStopWaitsForItsStart() {
+        QTemporaryDir tempDir;
+        QVERIFY(tempDir.isValid());
+        ScopedTestHome testHome(tempDir.path());
+        const QByteArray prevUrl = qgetenv("BLUEBUBBLES_URL");
+        const QByteArray prevPass = qgetenv("BLUEBUBBLES_PASSWORD");
+        struct EnvGuard {
+            QByteArray url, pass;
+            ~EnvGuard() {
+                if (url.isEmpty()) qunsetenv("BLUEBUBBLES_URL"); else qputenv("BLUEBUBBLES_URL", url);
+                if (pass.isEmpty()) qunsetenv("BLUEBUBBLES_PASSWORD"); else qputenv("BLUEBUBBLES_PASSWORD", pass);
+            }
+        } envGuard{prevUrl, prevPass};
+
+        // Relay stub that answers typing POSTs slowly; it logs typing requests as they arrive
+        // and when the POST is answered
+        QTcpServer server;
+        QVERIFY(server.listen(QHostAddress::LocalHost, 0));
+        QStringList log;
+        QHash<QTcpSocket *, QByteArray> pending;
+        QObject::connect(&server, &QTcpServer::newConnection, &server, [&]() {
+            while (QTcpSocket *sock = server.nextPendingConnection()) {
+                QObject::connect(sock, &QTcpSocket::readyRead, &server, [&, sock]() {
+                    QByteArray &buf = pending[sock];
+                    buf += sock->readAll();
+                    const int hdrEnd = buf.indexOf("\r\n\r\n");
+                    if (hdrEnd < 0) return;
+                    qsizetype contentLen = 0;
+                    for (const QByteArray &h : buf.left(hdrEnd).split('\n'))
+                        if (h.trimmed().toLower().startsWith("content-length:")) contentLen = h.mid(h.indexOf(':') + 1).trimmed().toLongLong();
+                    if (buf.size() < hdrEnd + 4 + contentLen) return;
+                    const QByteArray req = pending.take(sock);
+                    const QByteArray line = req.split('\n').value(0).trimmed();
+                    const QByteArray body = "{\"status\":200,\"message\":\"Success\",\"data\":[]}";
+                    auto answer = [sock, body]() {
+                        sock->write("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
+                                    + QByteArray::number(body.size()) + "\r\nConnection: close\r\n\r\n" + body);
+                        sock->flush();
+                        sock->disconnectFromHost();
+                    };
+                    const bool typing = line.contains("/typing");
+                    if (typing) log << QString::fromLatin1(line.left(line.indexOf(' ')));
+                    if (typing && line.startsWith("POST")) {
+                        QTimer::singleShot(400, sock, [&log, answer]() { log << QStringLiteral("POST answered"); answer(); });
+                        return;
+                    }
+                    answer();
+                });
+            }
+        });
+        qputenv("BLUEBUBBLES_URL", QStringLiteral("http://127.0.0.1:%1").arg(server.serverPort()).toUtf8());
+        qputenv("BLUEBUBBLES_PASSWORD", QByteArrayLiteral("test-pass"));
+
+        Backend b(false);
+        b.setStateFilePath(tempDir.filePath(QStringLiteral("state_typing_order.json")));
+        b.setConfigFilePath(tempDir.filePath(QStringLiteral("config_typing_order.json")));
+        const QString chat = QStringLiteral("iMessage;-;+15555550100");
+
+        // Type, then clear the composer at once: the stop goes out only after the start is answered
+        b.notifyComposerTyping(chat, true);
+        b.notifyComposerTyping(chat, false);
+        QTRY_COMPARE_WITH_TIMEOUT(log.size(), 3, 5000);
+        QCOMPARE(log, (QStringList{QStringLiteral("POST"), QStringLiteral("POST answered"), QStringLiteral("DELETE")}));
+
+        // While one request is in flight, only the newest queued state for the chat is sent
+        QTest::qWait(300);  // let the DELETE above finish first
+        log.clear();
+        b.notifyComposerTyping(chat, true);   // in flight
+        b.notifyComposerTyping(chat, false);  // queued...
+        b.notifyComposerTyping(chat, true);   // ...replaced by this start
+        QTRY_COMPARE_WITH_TIMEOUT(log.size(), 4, 5000);
+        QTest::qWait(600);
+        QCOMPARE(log, (QStringList{QStringLiteral("POST"), QStringLiteral("POST answered"), QStringLiteral("POST"), QStringLiteral("POST answered")}));
+        b.stopComposerTyping();
+        QTRY_COMPARE_WITH_TIMEOUT(log.size(), 5, 5000);
+        QCOMPARE(log.last(), QStringLiteral("DELETE"));
+    }
+
+    void testDemoBackgroundSendKeepsHistory() {
+        QTemporaryDir tempDir;
+        QVERIFY(tempDir.isValid());
+        ScopedTestHome testHome(tempDir.path());
+        Backend b(false);
+        b.setStateFilePath(tempDir.filePath(QStringLiteral("state_demo_bg.json")));
+        b.setConfigFilePath(tempDir.filePath(QStringLiteral("config_demo_bg.json")));
+        b.loadDemoData();
+        QVERIFY(b.chats().size() >= 2);
+        const QString first = b.chats().first().toMap().value(QStringLiteral("guid")).toString();
+        b.selectChat(first);
+        // A message that goes out to a chat with no demo history while another chat is open
+        // (as a due Send Later message does) is still there when that chat is opened
+        QString other;
+        for (const QVariant &v : b.chats()) {
+            const QString g = v.toMap().value(QStringLiteral("guid")).toString();
+            if (g != b.selectedChatGuid()) { other = g; break; }
+        }
+        QVERIFY(!other.isEmpty());
+        b.sendMessage(other, QStringLiteral("sent in the background"));
+        b.selectChat(other);
+        bool found = false;
+        for (const QVariant &v : b.messages()) found |= v.toMap().value(QStringLiteral("text")).toString() == QStringLiteral("sent in the background");
+        QVERIFY(found);
     }
 
     void testTogglePinChatPostsToServerAndRollsBackOnError() {

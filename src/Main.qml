@@ -64,6 +64,8 @@ ApplicationWindow {
     // The unsent draft that was in the composer when editing started
     property string preEditDraft: ""
     function startEditing(guid, text) {
+        // One edit at a time: leave Send Later (and any scheduled-message edit) first
+        root.disarmSendLater()
         root.replyTargetGuid = ""
         root.replyTargetSender = ""
         root.replyTargetText = ""
@@ -105,8 +107,37 @@ ApplicationWindow {
     // Send Later: when armed, Send schedules the composer text for this time instead of sending it
     property double armedSendAtMs: 0
     property string editingScheduleId: ""
-    // The unsent draft that was in the composer when a scheduled message was opened for editing
+    // The unsent draft that was in the composer when a scheduled message was opened for editing,
+    // and its effect and reply target (the edit loads the schedule's own)
     property string preScheduleEditDraft: ""
+    property var preScheduleEditMeta: ({})
+    readonly property var sendEffects: [
+        { name: "💥 " + i18n.tr("Slam"), id: "com.apple.MobileSMS.expressivesend.impact" },
+        { name: "📢 " + i18n.tr("Loud"), id: "com.apple.MobileSMS.expressivesend.loud" },
+        { name: "🪶 " + i18n.tr("Gentle"), id: "com.apple.MobileSMS.expressivesend.gentle" },
+        { name: "🕵️ " + i18n.tr("Invisible Ink"), id: "com.apple.MobileSMS.expressivesend.invisibleink" },
+        { name: "🎉 " + i18n.tr("Confetti"), id: "com.apple.messages.effect.CKConfettiEffect" },
+        { name: "✨ " + i18n.tr("Lasers"), id: "com.apple.messages.effect.CKLasersEffect" },
+        { name: "🎆 " + i18n.tr("Fireworks"), id: "com.apple.messages.effect.CKFireworksEffect" },
+        { name: "🗣️ " + i18n.tr("Echo"), id: "com.apple.messages.effect.CKEchoEffect" }
+    ]
+    function sendEffectName(effectId) {
+        for (var i = 0; i < root.sendEffects.length; ++i)
+            if (root.sendEffects[i].id === effectId) return root.sendEffects[i].name
+        return effectId
+    }
+    function composerMeta() {
+        return { effectId: root.pendingSendEffectId, effectName: root.pendingSendEffectName,
+                 replyGuid: root.replyTargetGuid, replySender: root.replyTargetSender, replyText: root.replyTargetText }
+    }
+    function setComposerMeta(m) {
+        m = m || {}
+        root.pendingSendEffectId = m.effectId || ""
+        root.pendingSendEffectName = m.effectName || ""
+        root.replyTargetGuid = m.replyGuid || ""
+        root.replyTargetSender = m.replySender || ""
+        root.replyTargetText = m.replyText || ""
+    }
     property double scheduleNowMs: Date.now()
     Timer {
         interval: 15000
@@ -139,14 +170,31 @@ ApplicationWindow {
         root.editingScheduleId = ""
         if (wasEditing) {
             composerInput.text = root.preScheduleEditDraft
+            root.setComposerMeta(root.preScheduleEditMeta)
             root.preScheduleEditDraft = ""
+            root.preScheduleEditMeta = ({})
         }
     }
     function editScheduledMessage(item) {
         if (!item) return
-        if (root.editingScheduleId === "") root.preScheduleEditDraft = composerInput.text
+        // One edit at a time: drop a sent-message edit so Send can't apply this text to it
+        root.cancelEditing()
+        if (root.editingScheduleId === "") {
+            root.preScheduleEditDraft = composerInput.text
+            root.preScheduleEditMeta = root.composerMeta()
+        }
         root.editingScheduleId = item.id
         root.armedSendAtMs = item.sendAtMs
+        // Load the schedule's own effect and reply so saving keeps them
+        var replyGuid = item.replyToGuid || ""
+        var replied = replyGuid.length > 0 ? backend.messages[backend.messageIndexForGuid(replyGuid)] : undefined
+        root.setComposerMeta({
+            effectId: item.effectId || "",
+            effectName: item.effectId ? root.sendEffectName(item.effectId) : "",
+            replyGuid: replyGuid,
+            replySender: replied ? (replied.senderName || "") : "",
+            replyText: replied ? (replied.text || "") : (replyGuid.length > 0 ? i18n.tr("an earlier message") : "")
+        })
         composerInput.text = item.text
         composerInput.cursorPosition = composerInput.text.length
         composerInput.forceActiveFocus()
@@ -582,13 +630,11 @@ ApplicationWindow {
             var when = root.relativeSendLabel(root.armedSendAtMs)
             root.armedSendAtMs = 0
             root.editingScheduleId = ""
-            root.pendingSendEffectId = ""
-            root.pendingSendEffectName = ""
-            root.replyTargetGuid = ""
-            root.replyTargetSender = ""
-            root.replyTargetText = ""
+            // After an edit, bring back the draft (and its effect and reply) it replaced
+            root.setComposerMeta(wasEdit ? root.preScheduleEditMeta : ({}))
             composerInput.text = wasEdit ? root.preScheduleEditDraft : ""
             root.preScheduleEditDraft = ""
+            root.preScheduleEditMeta = ({})
             root.showToast("🕒 " + (wasEdit ? i18n.tr("Scheduled message updated") : i18n.tr("Scheduled")) + " · " + when)
             messageListView.scrollToBottom()
             return
@@ -7171,7 +7217,7 @@ ApplicationWindow {
                 Rectangle {
                     id: scheduledSendBar
                     objectName: "scheduledSendBar"
-                    visible: backend.selectedChatGuid.length > 0 && root.armedSendAtMs > 0
+                    visible: backend.selectedChatGuid.length > 0 && root.armedSendAtMs > 0 && root.editTargetGuid === ""
                     Layout.fillWidth: true
                     Layout.preferredHeight: 34
                     color: theme.darkBackground
@@ -17089,16 +17135,7 @@ ApplicationWindow {
             }
 
             Repeater {
-                model: [
-                    { name: "💥 " + i18n.tr("Slam"), id: "com.apple.MobileSMS.expressivesend.impact" },
-                    { name: "📢 " + i18n.tr("Loud"), id: "com.apple.MobileSMS.expressivesend.loud" },
-                    { name: "🪶 " + i18n.tr("Gentle"), id: "com.apple.MobileSMS.expressivesend.gentle" },
-                    { name: "🕵️ " + i18n.tr("Invisible Ink"), id: "com.apple.MobileSMS.expressivesend.invisibleink" },
-                    { name: "🎉 " + i18n.tr("Confetti"), id: "com.apple.messages.effect.CKConfettiEffect" },
-                    { name: "✨ " + i18n.tr("Lasers"), id: "com.apple.messages.effect.CKLasersEffect" },
-                    { name: "🎆 " + i18n.tr("Fireworks"), id: "com.apple.messages.effect.CKFireworksEffect" },
-                    { name: "🗣️ " + i18n.tr("Echo"), id: "com.apple.messages.effect.CKEchoEffect" }
-                ]
+                model: root.sendEffects
                 delegate: Rectangle {
                     required property var modelData
                     readonly property bool hasStagedAttachment: (root.stagedAttachments.length > 0 || root.stagedAttachmentPath.length > 0) && root.isStagedAttachmentForChat(backend.selectedChatGuid)

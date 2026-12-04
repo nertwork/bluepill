@@ -10088,28 +10088,42 @@ void Backend::backgroundSync() {
     fetchScheduledMessages();
 }
 
-bool Backend::isChatTyping(const QString &chatGuid) const {
-    if (chatGuid.isEmpty() || m_typingExpiry.isEmpty()) return false;
-    return m_typingExpiry.contains(resolveCanonicalChatGuid(chatGuid));
-}
-
-void Backend::applyRemoteTyping(const QString &chatGuid, bool display) {
+// The sidebar row a chat GUID belongs to now. The helper reports the service-specific GUID,
+// and chats can merge after a typing event was stored, so stored keys go through this too.
+QString Backend::typingChatKey(const QString &chatGuid) const {
     const QString raw = chatGuid.trimmed();
-    if (raw.isEmpty()) return;
     QString canonical = resolveCanonicalChatGuid(raw);
-    // The helper reports the service-specific GUID; fold it into the merged sidebar row
     for (const ChatEntry &c : std::as_const(m_chats)) {
         if (c.guid == canonical) break;
         if (c.siblingGuids.contains(raw) || c.siblingGuids.contains(canonical)) { canonical = c.guid; break; }
     }
-    bool changed = false;
+    return canonical;
+}
+
+bool Backend::isChatTyping(const QString &chatGuid) const {
+    if (chatGuid.trimmed().isEmpty() || m_typingExpiry.isEmpty()) return false;
+    const QString key = typingChatKey(chatGuid);
+    if (m_typingExpiry.contains(key)) return true;
+    for (auto it = m_typingExpiry.cbegin(); it != m_typingExpiry.cend(); ++it)
+        if (typingChatKey(it.key()) == key) return true;
+    return false;
+}
+
+void Backend::applyRemoteTyping(const QString &chatGuid, bool display) {
+    if (chatGuid.trimmed().isEmpty()) return;
+    const QString canonical = typingChatKey(chatGuid);
+    // Drop entries stored under a GUID that has since merged into this row
+    bool removed = false;
+    for (auto it = m_typingExpiry.begin(); it != m_typingExpiry.end();) {
+        if (typingChatKey(it.key()) == canonical) { it = m_typingExpiry.erase(it); removed = true; }
+        else ++it;
+    }
+    bool changed = removed;
     if (display) {
         // iMessage clears an idle typing bubble after roughly a minute
-        changed = !m_typingExpiry.contains(canonical);
+        changed = !removed;
         m_typingExpiry.insert(canonical, QDateTime::currentMSecsSinceEpoch() + 60000);
         if (!m_typingExpiryTimer.isActive()) m_typingExpiryTimer.start();
-    } else {
-        changed = m_typingExpiry.remove(canonical) > 0;
     }
     if (changed) emit typingChanged();
 }
@@ -10117,11 +10131,33 @@ void Backend::applyRemoteTyping(const QString &chatGuid, bool display) {
 void Backend::sendTypingState(const QString &chatGuid, bool typing) {
     if (chatGuid.isEmpty() || m_demoMode || m_serverUrl.isEmpty() || m_password.isEmpty()) return;
     const QString sendGuid = resolveActiveSendChatGuid(resolveCanonicalChatGuid(chatGuid));
-    const QString encoded = QString::fromUtf8(QUrl::toPercentEncoding(sendGuid));
-    QNetworkRequest req = makeRequest(QStringLiteral("/api/v1/chat/%1/typing").arg(encoded));
-    if (req.url().isEmpty()) return;
-    QNetworkReply *reply = typing ? m_sendNam.post(req, QByteArray("{}")) : m_sendNam.deleteResource(req);
-    connect(reply, &QNetworkReply::finished, reply, &QNetworkReply::deleteLater);
+    if (sendGuid.isEmpty()) return;
+    // Only the newest state per chat matters, so a queued request for the same chat is replaced
+    for (int i = 0; i < m_typingRequestQueue.size(); ++i) {
+        if (m_typingRequestQueue[i].first == sendGuid) { m_typingRequestQueue.removeAt(i); break; }
+    }
+    m_typingRequestQueue.append(qMakePair(sendGuid, typing));
+    sendNextTypingRequest();
+}
+
+// Requests on a QNetworkAccessManager can run in parallel and finish in any order, so a stop
+// sent right after a start could reach the helper first and leave the bubble showing.
+// Waiting for each reply before sending the next keeps them in the order they were issued.
+void Backend::sendNextTypingRequest() {
+    while (!m_typingRequestInFlight && !m_typingRequestQueue.isEmpty()) {
+        const auto [sendGuid, typing] = m_typingRequestQueue.takeFirst();
+        const QString encoded = QString::fromUtf8(QUrl::toPercentEncoding(sendGuid));
+        QNetworkRequest req = makeRequest(QStringLiteral("/api/v1/chat/%1/typing").arg(encoded));
+        if (req.url().isEmpty()) continue;
+        req.setTransferTimeout(5000);  // a stuck request shouldn't hold up the next state for long
+        QNetworkReply *reply = typing ? m_sendNam.post(req, QByteArray("{}")) : m_sendNam.deleteResource(req);
+        m_typingRequestInFlight = true;
+        connect(reply, &QNetworkReply::finished, this, [this, reply]() {
+            reply->deleteLater();
+            m_typingRequestInFlight = false;
+            sendNextTypingRequest();
+        });
+    }
 }
 
 void Backend::notifyComposerTyping(const QString &chatGuid, bool hasText) {
@@ -13203,10 +13239,15 @@ void Backend::sendMessage(const QString &chatGuid, const QString &text, const QS
         optimistic.insert(QStringLiteral("expressiveEffect"), formatExpressiveEffectName(cleanEffectId));
         optimistic.insert(QStringLiteral("sendEffectLabel"), formatExpressiveEffectLabel(cleanEffectId));
     }
-    if (m_demoMode && m_demoChatMessages.contains(canonicalGuid)) {
+    const bool sendingToSelectedChat = canonicalGuid == m_selectedChatGuid || chatGuid == m_selectedChatGuid;
+    if (m_demoMode) {
+        // Demo history is the only copy, so keep the message even when another chat is open
+        // (a Send Later message can go out in the background)
+        if (!m_demoChatMessages.contains(canonicalGuid))
+            m_demoChatMessages.insert(canonicalGuid, sendingToSelectedChat ? m_messages : QVariantList());
         m_demoChatMessages[canonicalGuid].append(optimistic);
     }
-    if (canonicalGuid == m_selectedChatGuid || chatGuid == m_selectedChatGuid) {
+    if (sendingToSelectedChat) {
         m_messages.append(optimistic);
         enforceLatestOutgoingReceiptsInTimeline();
         emit messagesChanged();

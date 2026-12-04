@@ -733,6 +733,7 @@ public:
     Q_INVOKABLE void notifyComposerTyping(const QString &chatGuid, bool hasText);
     Q_INVOKABLE void stopComposerTyping();
     void handleTypingIndicatorForTest(const QString &chatGuid, bool display) { applyRemoteTyping(chatGuid, display); }
+    void addChatAliasForTest(const QString &from, const QString &to) { m_canonicalChatAliases.insert(from, to); }
     // A Mac contact's fields for Edit Contact: firstName, lastName, phone, email, and
     // rows ({label, value}) for every populated field. found=false when unknown.
     Q_INVOKABLE QVariantMap contactDetails(const QString &address) const;
@@ -1234,8 +1235,13 @@ private:
     QHash<QString, qint64> m_typingExpiry;      // canonical chat guid -> expiry (ms since epoch)
     QString m_outgoingTypingChatGuid;            // chat we've told the relay we're typing in
     qint64 m_outgoingTypingSentMs = 0;
+    // Typing start/stop go to the relay one at a time, so a stop can't overtake its start
+    QList<QPair<QString, bool>> m_typingRequestQueue;
+    bool m_typingRequestInFlight = false;
     void applyRemoteTyping(const QString &chatGuid, bool display);
+    QString typingChatKey(const QString &chatGuid) const;
     void sendTypingState(const QString &chatGuid, bool typing);
+    void sendNextTypingRequest();
     void backgroundSync();
     void applyScheduledMessagesResponse(const QByteArray &body);
     void upsertScheduledMessage(const QVariantMap &raw);

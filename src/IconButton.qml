@@ -43,7 +43,7 @@ Controls.Button {
             return "transparent"
         }
         border.width: control.visualFocus ? 1 : 0
-        border.color: theme.accent
+        border.color: control.variant === "primary" ? theme.onAccent : theme.accent  // contrasts with the accent fill
     }
 
     contentItem: Item {
