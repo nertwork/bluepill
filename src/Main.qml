@@ -104,6 +104,8 @@ ApplicationWindow {
     // Send Later: when armed, Send schedules the composer text for this time instead of sending it
     property double armedSendAtMs: 0
     property string editingScheduleId: ""
+    // The unsent draft that was in the composer when a scheduled message was opened for editing
+    property string preScheduleEditDraft: ""
     property double scheduleNowMs: Date.now()
     Timer {
         interval: 15000
@@ -134,10 +136,14 @@ ApplicationWindow {
         var wasEditing = root.editingScheduleId !== ""
         root.armedSendAtMs = 0
         root.editingScheduleId = ""
-        if (wasEditing) composerInput.text = ""
+        if (wasEditing) {
+            composerInput.text = root.preScheduleEditDraft
+            root.preScheduleEditDraft = ""
+        }
     }
     function editScheduledMessage(item) {
         if (!item) return
+        if (root.editingScheduleId === "") root.preScheduleEditDraft = composerInput.text
         root.editingScheduleId = item.id
         root.armedSendAtMs = item.sendAtMs
         composerInput.text = item.text
@@ -489,8 +495,21 @@ ApplicationWindow {
             composerInput.forceActiveFocus()
         }
     }
-    // Contact shared from a card with "Send in Messages…": staged in the next conversation picked
+    // Contact shared from a card with "Send in Messages…": staged in the next conversation picked.
+    // Esc cancels it, and it expires after two minutes so it can't surface in a later chat.
     property string pendingSharedContactPath: ""
+    Timer {
+        id: pendingSharedContactTimer
+        interval: 120000
+        running: root.pendingSharedContactPath.length > 0
+        onTriggered: root.pendingSharedContactPath = ""
+    }
+    function stagePendingSharedContact(chatGuid) {
+        if (!chatGuid || chatGuid.length === 0 || root.pendingSharedContactPath.length === 0) return
+        var sharePath = root.pendingSharedContactPath
+        root.pendingSharedContactPath = ""
+        Qt.callLater(function() { root.stageIncomingFiles([sharePath], chatGuid) })
+    }
 
     function clearStagedAttachment() {
         var prevGuid = stagedAttachmentChatGuid
@@ -542,12 +561,33 @@ ApplicationWindow {
                 root.showToast(i18n.tr("Type a message to send later"))
                 return
             }
+            // The relay schedules text (with an effect and reply); it can't hold attachments
+            if ((root.stagedAttachments.length > 0 || root.stagedAttachmentPath.length > 0)
+                    && root.isStagedAttachmentForChat(backend.selectedChatGuid)) {
+                root.showToast("⚠ " + i18n.tr("Send Later can't include attachments yet. Send them now, or remove them first"))
+                return
+            }
+            // Armed long enough ago that the chosen time has passed: ask again rather than send now
+            if (root.armedSendAtMs <= Date.now() + 30000) {
+                root.showToast("🕒 " + i18n.tr("That time has passed. Pick a new time"))
+                composerAppsMenu.visible = false
+                effectMenuPopup.visible = false
+                scheduleMenuPopup.visible = true
+                return
+            }
             var wasEdit = root.editingScheduleId !== ""
-            backend.scheduleMessage(schedText, root.armedSendAtMs, root.editingScheduleId)
+            backend.scheduleMessage(schedText, root.armedSendAtMs, root.editingScheduleId,
+                                    root.pendingSendEffectId, root.replyTargetGuid)
             var when = root.relativeSendLabel(root.armedSendAtMs)
             root.armedSendAtMs = 0
             root.editingScheduleId = ""
-            composerInput.text = ""
+            root.pendingSendEffectId = ""
+            root.pendingSendEffectName = ""
+            root.replyTargetGuid = ""
+            root.replyTargetSender = ""
+            root.replyTargetText = ""
+            composerInput.text = wasEdit ? root.preScheduleEditDraft : ""
+            root.preScheduleEditDraft = ""
             root.showToast("🕒 " + (wasEdit ? i18n.tr("Scheduled message updated") : i18n.tr("Scheduled")) + " · " + when)
             messageListView.scrollToBottom()
             return
@@ -707,6 +747,9 @@ ApplicationWindow {
     function focusAndScrollChat() {
         messageListView.scrollToBottom()
         composerInput.forceActiveFocus()
+        // Picking the conversation that's already open doesn't change the selection, so a contact
+        // waiting to be shared is staged here too
+        root.stagePendingSharedContact(backend.selectedChatGuid)
     }
 
     function scrollMessagesPageUp() {
@@ -1694,6 +1737,14 @@ ApplicationWindow {
         function onDroppedAttachmentReady(path, chatGuid) {
             root.stageIncomingFiles([path], chatGuid)
         }
+        // The relay rejected a schedule: hand the text back unless the composer is in use
+        function onScheduledMessageFailed(chatGuid, text) {
+            if (root.editTargetGuid === "" && composerInput.text.trim().length === 0
+                    && backend.isSameConversation(chatGuid, backend.selectedChatGuid)) {
+                composerInput.text = text
+                composerInput.cursorPosition = composerInput.text.length
+            }
+        }
         function onSelectedChatChanged() {
             var newGuid = backend.selectedChatGuid || ""
             var sameConv = (root.lastDraftChatGuid === newGuid) || (root.lastDraftChatGuid !== "" && newGuid !== "" && backend.isSameConversation(root.lastDraftChatGuid, newGuid))
@@ -1718,6 +1769,9 @@ ApplicationWindow {
                 root.pendingSendEffectId = ""
                 root.pendingSendEffectName = ""
             }
+            // Leaving a chat mid-edit of a scheduled message: put the stashed draft back first,
+            // so the draft saved for that chat isn't the scheduled text
+            if (root.editingScheduleId !== "" && root.lastDraftChatGuid !== newGuid) root.disarmSendLater()
             if (root.lastDraftChatGuid !== "" && root.lastDraftChatGuid !== newGuid) {
                 var drafts = root.chatDrafts || ({})
                 var canonPrev = backend.resolveCanonicalChatGuid(root.lastDraftChatGuid) || root.lastDraftChatGuid
@@ -1753,11 +1807,7 @@ ApplicationWindow {
                 // Send Later is armed per conversation
                 root.armedSendAtMs = 0
                 root.editingScheduleId = ""
-                if (newGuid.length > 0 && root.pendingSharedContactPath.length > 0) {
-                    var sharePath = root.pendingSharedContactPath
-                    root.pendingSharedContactPath = ""
-                    Qt.callLater(function() { root.stageIncomingFiles([sharePath], newGuid) })
-                }
+                root.stagePendingSharedContact(newGuid)
                 var savedDraft = root.resolveSavedDraftForChat(newGuid)
                 if (composerInput.text !== savedDraft) {
                     composerInput.text = savedDraft
@@ -2207,6 +2257,11 @@ ApplicationWindow {
         // Editing first: the staged attachment is hidden meanwhile and must survive
         if (root.editTargetGuid !== "") {
             root.cancelEditing()
+        } else if (root.pendingSharedContactPath !== "") {
+            root.pendingSharedContactPath = ""
+            root.showToast("✕ " + i18n.tr("Contact share cancelled"))
+        } else if (root.armedSendAtMs > 0) {
+            root.disarmSendLater()
         } else if ((root.stagedAttachments.length > 0 || root.stagedAttachmentPath !== "") && root.isStagedAttachmentForChat(backend.selectedChatGuid)) {
             root.clearStagedAttachment()
             root.showToast("✕ " + i18n.tr("Attachment cancelled"))
@@ -8543,7 +8598,7 @@ ApplicationWindow {
                                       : (root.editTargetGuid !== "" ? "✓" : "↑")
                                 font.pixelSize: parent.canSendNow ? (theme.fontSize + 3) : (theme.fontSize + 1)
                                 font.bold: parent.canSendNow
-                                color: (backend.recordingVoice || parent.canSendNow) ? "#ffffff" : theme.foreground
+                                color: (backend.recordingVoice || (parent.canSendNow && root.selectedChatIsGreen)) ? "#ffffff" : (parent.canSendNow ? theme.onAccent : theme.foreground)
                             }
 
                             MouseArea {
@@ -16873,7 +16928,7 @@ ApplicationWindow {
         color: theme.darkerBackground
         border.color: theme.muted
         border.width: 1
-        x: Math.max(12, leftSidebarPane.width + 12)
+        x: Math.max(12, Math.min(root.width - width - 12, leftSidebarPane.width + 12))
         y: Math.max(12, root.height - height - 64)
 
         ColumnLayout {
@@ -17821,6 +17876,7 @@ ApplicationWindow {
     // Schedule Message Menu Popup
     Rectangle {
         id: scheduleMenuPopup
+        objectName: "scheduleMenuPopup"
         visible: false
         z: 995
         width: 220
@@ -17829,7 +17885,7 @@ ApplicationWindow {
         color: theme.darkerBackground
         border.color: theme.muted
         border.width: 1
-        x: Math.max(12, leftSidebarPane.width + 12)
+        x: Math.max(12, Math.min(root.width - width - 12, leftSidebarPane.width + 12))
         y: Math.max(12, root.height - height - 64)
 
         ColumnLayout {
@@ -18353,7 +18409,8 @@ ApplicationWindow {
         objectName: "conversationDropArea"
         anchors.fill: parent
         z: 990
-        enabled: backend.selectedChatGuid.length > 0
+        // Off while a modal or popup is open, so drops can't land in a hidden conversation
+        enabled: backend.selectedChatGuid.length > 0 && !root._blockingModalOrPopupOpen && !root.showContactInfo
         property rect paneRect: Qt.rect(0, 0, 0, 0)
         function droppedUrls(drop) {
             var out = []
@@ -18375,8 +18432,9 @@ ApplicationWindow {
             return out
         }
         onEntered: function(drag) {
-            var accept = drag.hasUrls || drag.hasHtml || drag.hasText
-            if (!accept) { drag.accepted = false; return }
+            // Only files, dragged web images and links: plain text drags (e.g. selected words into
+            // the composer or search field) pass through untouched
+            if (droppedUrls(drag).length === 0) { drag.accepted = false; return }
             drag.acceptProposedAction()
             var p = conversationPane.mapToItem(root.contentItem, 0, 0)
             paneRect = Qt.rect(p.x, p.y, conversationPane.width, conversationPane.height)

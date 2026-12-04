@@ -65,7 +65,7 @@ static QQuickItem *findVisualItemByName(QQuickItem *item, const QString &objName
 
 // Qt Widgets dialogs (Files… picker, "Save as vCard") don't see the QML theme, so
 // give them Fusion with a palette and light stylesheet built from the same Omarchy colors.
-static void applyWidgetDialogTheme(QApplication &app, const Theme &t) {
+[[maybe_unused]] static void applyWidgetDialogTheme(QApplication &app, const Theme &t) {
     QPalette p;
     const QColor disabledText = t.darkForeground();
     p.setColor(QPalette::Window, t.background());
@@ -279,9 +279,12 @@ int main(int argc, char *argv[]) {
     Translator translator;
     Backend backend(!demoMode);
     backend.setTheme(&theme);
+#if !defined(Q_OS_WIN) && !defined(Q_OS_MACOS)
+    // Linux only: Windows and macOS keep their native file dialogs (see runThemedFileDialog)
     if (QStyle *fusion = QStyleFactory::create(QStringLiteral("Fusion"))) app.setStyle(fusion);
     applyWidgetDialogTheme(app, theme);
     QObject::connect(&theme, &Theme::changed, &app, [&app, &theme]() { applyWidgetDialogTheme(app, theme); });
+#endif
     if (demoMode) {
         backend.loadDemoData();
     }

@@ -788,7 +788,9 @@ public:
     Q_INVOKABLE void refreshAudioDevices();
     Q_INVOKABLE void sendMessageWithEffect(const QString &text, const QString &effectId, const QString &replyToGuid = QString());
     // Send Later: a new schedule for the open chat, or (with scheduleId) an edit of an existing one
-    Q_INVOKABLE void scheduleMessage(const QString &text, qint64 sendAtMs, const QString &scheduleId = QString());
+    // effectId / replyToGuid ride along with the schedule (the relay sends them at sendAtMs)
+    Q_INVOKABLE void scheduleMessage(const QString &text, qint64 sendAtMs, const QString &scheduleId = QString(),
+                                     const QString &effectId = QString(), const QString &replyToGuid = QString());
     Q_INVOKABLE void cancelScheduledMessage(const QString &scheduleId);
     // Pending scheduled messages for one conversation, soonest first
     Q_INVOKABLE QVariantList scheduledMessagesForChat(const QString &chatGuid) const;
@@ -1047,6 +1049,8 @@ signals:
     void voiceRecordingChanged();
     void audioDevicesChanged();
     void scheduledMessagesChanged();
+    // The relay rejected a new or edited schedule; its text is handed back so it isn't lost
+    void scheduledMessageFailed(const QString &chatGuid, const QString &text);
     void updateStateChanged();
     void cloudSignInStateChanged();
     void cloudSignInCompleted(const QString &email, const QString &serverUrl);
@@ -1236,6 +1240,9 @@ private:
     void applyScheduledMessagesResponse(const QByteArray &body);
     void upsertScheduledMessage(const QVariantMap &raw);
     bool removeScheduledMessage(const QString &scheduleId);
+    // Schedules whose POST / DELETE is still in flight, so a background fetch can't undo them
+    QSet<QString> m_pendingScheduleIds;
+    QSet<QString> m_pendingCancelScheduleIds;
     void dispatchDueLocalScheduledMessages();
     QTimer m_scheduleDispatchTimer;
     int m_popSoundPlayCountForTest = 0;

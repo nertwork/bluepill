@@ -25,7 +25,7 @@ Controls.Button {
     display: Controls.AbstractButton.IconOnly
 
     readonly property color glyphColor: {
-        if (variant === "primary") return "#ffffff"
+        if (variant === "primary") return theme.onAccent  // readable on light and dark accents
         if (variant === "danger" && (hovered || down)) return theme.red
         if (active || hovered || down) return theme.accent
         return theme.foreground
