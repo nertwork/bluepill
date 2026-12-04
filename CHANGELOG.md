@@ -5,7 +5,7 @@ All notable changes to **BluePill** (`bluepill` / `imsg`) are documented in this
 ## [Unreleased]
 
 ### Added
-- **Outgoing Typing Indicator Endpoints:** `POST` / `DELETE /api/v1/chat/<guid>/typing` on `bluepill-server` forward `start-typing` / `stop-typing` to the Private API helper (`:45670`), so the person you are messaging sees your typing bubble. The routes match BlueBubbles Server's, and the response reports whether the helper accepted the command (`dispatched`).
+- **Outgoing Typing Indicator Endpoints:** `POST` / `DELETE /api/v1/chat/<guid>/typing` on `bluepill-server` forward `start-typing` / `stop-typing` to the Private API helper (`:45670`), so the person you are messaging sees your typing bubble. The routes match BlueBubbles Server's, and the response's `dispatched` flag says whether the command was written to the helper's socket (the relay doesn't wait for the helper to act on it). A blank chat GUID returns `400`.
 
 ## [1.2.21] - 2026-12-03
 
