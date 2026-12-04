@@ -90,6 +90,7 @@ ApplicationWindow {
         minus: "M19,13H5V11H19V13Z",
         plus: "M19,13H13V19H11V13H5V11H11V5H13V11H19V13Z",
         arrowUp: "M13,20H11V8L5.5,13.5L4.08,12.08L12,4.16L19.92,12.08L18.5,13.5L13,8V20Z",
+        check: "M21,7L9,19L3.5,13.5L4.91,12.09L9,16.17L19.59,5.59L21,7Z",
         copy: "M19,21H8V7H19M19,5H8A2,2 0 0,0 6,7V21A2,2 0 0,0 8,23H19A2,2 0 0,0 21,21V7A2,2 0 0,0 19,5M16,1H4A2,2 0 0,0 2,3V17H4V3H16V1Z",
         fs: "M5,5H10V7H7V10H5V5M14,5H19V10H17V7H14V5M17,14H19V19H14V17H17V14M10,17V19H5V14H7V17H10Z",
         fsExit: "M14,14H19V16H16V19H14V14M5,14H10V19H8V16H5V14M8,5H10V10H5V8H8V5M19,8V10H14V5H16V8H19Z",
@@ -8592,13 +8593,26 @@ ApplicationWindow {
 
                             Text {
                                 anchors.centerIn: parent
-                                visible: backend.recordingVoice || parent.canSendNow
-                                text: backend.recordingVoice
-                                      ? "⏹"
-                                      : (root.editTargetGuid !== "" ? "✓" : "↑")
-                                font.pixelSize: parent.canSendNow ? (theme.fontSize + 3) : (theme.fontSize + 1)
-                                font.bold: parent.canSendNow
-                                color: (backend.recordingVoice || (parent.canSendNow && root.selectedChatIsGreen)) ? "#ffffff" : (parent.canSendNow ? theme.onAccent : theme.foreground)
+                                visible: backend.recordingVoice
+                                text: "⏹"
+                                font.pixelSize: theme.fontSize + 1
+                                color: "#ffffff"
+                            }
+                            // Same icon as the photo viewer's ↑ (IconButton "primary"), at the same proportion
+                            Shape {
+                                objectName: "composerSendGlyph"
+                                anchors.centerIn: parent
+                                visible: !backend.recordingVoice && parent.canSendNow
+                                width: 24
+                                height: 24
+                                scale: 19 / 24
+                                antialiasing: true
+                                ShapePath {
+                                    strokeWidth: 0
+                                    strokeColor: "transparent"
+                                    fillColor: root.selectedChatIsGreen ? "#ffffff" : theme.onAccent
+                                    PathSvg { path: root.editTargetGuid !== "" ? root.icons.check : root.icons.arrowUp }
+                                }
                             }
 
                             MouseArea {

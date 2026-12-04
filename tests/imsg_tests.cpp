@@ -13489,6 +13489,9 @@ private slots:
         QVERIFY(qml.contains(QStringLiteral("objectName: \"composerScheduledOutline\"")));
         QVERIFY(qml.contains(QStringLiteral("objectName: \"scheduledMessageBubble\"")));
         QVERIFY(qml.contains(QStringLiteral("objectName: \"composerWaveformIcon\"")));
+        // The composer's Send draws the same arrow icon as the photo viewer's ↑
+        QVERIFY(qml.contains(QStringLiteral("objectName: \"composerSendGlyph\"")));
+        QVERIFY(qml.contains(QStringLiteral("PathSvg { path: root.editTargetGuid !== \"\" ? root.icons.check : root.icons.arrowUp }")));
         QVERIFY(qml.contains(QStringLiteral("objectName: \"conversationDropArea\"")));
         // Plain text drags pass through, and drops are off under modals
         QVERIFY(qml.contains(QStringLiteral("if (droppedUrls(drag).length === 0) { drag.accepted = false; return }")));
