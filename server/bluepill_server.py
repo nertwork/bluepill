@@ -15621,7 +15621,7 @@ class BluePillHTTPHandler(BaseHTTPRequestHandler):
             self._send_json(200, self.engine.mark_chat_read(chat_guid, is_read))
             return
 
-        m_typing = re.match(r"^/api/v1/chat/([^/]+)/typing$", path)
+        m_typing = re.match(r"^/api/v1/chat/([^/]*)/typing$", path)  # "*" so an empty GUID reaches the 400
         if m_typing:
             chat_guid = urllib.parse.unquote(m_typing.group(1)).strip()
             if not chat_guid:
@@ -15812,7 +15812,7 @@ class BluePillHTTPHandler(BaseHTTPRequestHandler):
             return
         path = parsed.path.rstrip("/")
         # Must stay above the generic /chat/<guid>/<message> delete below (covered by --selftest)
-        m_typing = re.match(r"^/api/v1/chat/([^/]+)/typing$", path)
+        m_typing = re.match(r"^/api/v1/chat/([^/]*)/typing$", path)  # "*" so an empty GUID reaches the 400
         if m_typing:
             chat_guid = urllib.parse.unquote(m_typing.group(1)).strip()
             if not chat_guid:
@@ -19756,7 +19756,7 @@ const collectText = (el) => [el.textContent || '', ...(el.children || []).map(co
                 assert st_t2 == 200 and body_t2["data"] == {"chatGuid": typing_guid, "typing": False, "dispatched": True}, body_t2
                 assert typing_sent == [("start-typing", {"chatGuid": typing_guid}), ("stop-typing", {"chatGuid": typing_guid})], typing_sent
                 assert typing_deleted == [], typing_deleted
-                for bad in ("%20", "%09"):
+                for bad in ("", "%20", "%09"):
                     assert _post_json(f"/api/v1/chat/{bad}/typing", {})[0] == 400
                     assert _delete_json(f"/api/v1/chat/{bad}/typing")[0] == 400
                 assert len(typing_sent) == 2 and typing_deleted == [], (typing_sent, typing_deleted)
