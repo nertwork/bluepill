@@ -13914,17 +13914,33 @@ private slots:
         };
         b.ingestChatsMetadataForTest(QJsonArray{chat(activeGuid, QStringLiteral("chat222222222222222222"), 4050)});
         b.selectChat(activeGuid);
+        const QString selectedBefore = b.selectedChatGuid();
 
-        // Typing arrives under a sibling the client doesn't know yet, then the sibling merges in
+        Theme theme;
+        Translator translator;
+        QQmlApplicationEngine engine;
+        engine.rootContext()->setContextProperty(QStringLiteral("backend"), &b);
+        engine.rootContext()->setContextProperty(QStringLiteral("theme"), &theme);
+        engine.rootContext()->setContextProperty(QStringLiteral("i18n"), &translator);
+        engine.load(QUrl(QStringLiteral("qrc:/Main.qml")));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto *indicator = engine.rootObjects().first()->findChild<QQuickItem *>(QStringLiteral("timelineTypingIndicator"));
+        QVERIFY(indicator && indicator->parentItem());
+        QQuickItem *typingRow = indicator->parentItem();  // shown while the open conversation is typing
+
+        // Typing arrives under a sibling the client doesn't know yet: not this conversation (yet)
         b.handleTypingIndicatorForTest(staleGuid, true);
+        QVERIFY(!typingRow->property("visible").toBool());
         QSignalSpy typingSpy(&b, &Backend::typingChanged);
+        // ...then the sibling merges into the open conversation
         b.ingestChatsMetadataForTest(QJsonArray{chat(staleGuid, QStringLiteral("chat111111111111111111"), 3882),
                                                 chat(activeGuid, QStringLiteral("chat222222222222222222"), 4050)});
         QVERIFY(b.isSameConversation(staleGuid, activeGuid));
-        // Observers hear about it (QML's typing bindings read typingChatGuids, which notifies on
-        // typingChanged), and the open conversation now shows the bubble
+        QCOMPARE(b.selectedChatGuid(), selectedBefore);
         QVERIFY(typingSpy.count() >= 1);
         QVERIFY(b.isChatTyping(b.selectedChatGuid()));
+        // The timeline's typing bubble appears without another typing event
+        QVERIFY(typingRow->property("visible").toBool());
 
         // A repeat start under the merged row re-keys the entry, which is a change; a plain repeat isn't
         typingSpy.clear();

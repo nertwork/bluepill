@@ -635,7 +635,7 @@ ApplicationWindow {
             var editGuid = root.editTargetGuid
             var edited = composerInput.text.trim()
             root.editTargetGuid = ""
-            composerInput.text = root.preEditDraft
+            root.setComposerTextQuietly(root.preEditDraft)
             root.preEditDraft = ""
             if (edited.length > 0) backend.editMessage(editGuid, edited)
             return
