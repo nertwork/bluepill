@@ -2151,6 +2151,10 @@ ApplicationWindow {
         composerInput.text = full.slice(0, pos) + emojiChar + full.slice(pos)
         composerInput.cursorPosition = pos + emojiChar.length
         composerInput.forceActiveFocus()
+        // A picked emoji is a real edit, but focus was in the picker when the text changed,
+        // so the composer's own handler skipped it (repeat calls are throttled in the backend)
+        if (backend.selectedChatGuid.length > 0)
+            backend.notifyComposerTyping(backend.selectedChatGuid, composerInput.text.trim().length > 0)
     }
 
     function escapeHtml(text) {
@@ -7582,6 +7586,7 @@ ApplicationWindow {
 
                                 TextField {
                                     id: emojiSearchField
+                                    objectName: "emojiSearchField"
                                     anchors.fill: parent
                                     anchors.leftMargin: 8
                                     topPadding: 4

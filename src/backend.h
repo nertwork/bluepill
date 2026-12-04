@@ -734,6 +734,7 @@ public:
     Q_INVOKABLE void stopComposerTyping();
     void handleTypingIndicatorForTest(const QString &chatGuid, bool display) { applyRemoteTyping(chatGuid, display); }
     void addChatAliasForTest(const QString &from, const QString &to) { m_canonicalChatAliases.insert(from, to); }
+    QString outgoingTypingChatGuidForTest() const { return m_outgoingTypingChatGuid; }
     // A Mac contact's fields for Edit Contact: firstName, lastName, phone, email, and
     // rows ({label, value}) for every populated field. found=false when unknown.
     Q_INVOKABLE QVariantMap contactDetails(const QString &address) const;

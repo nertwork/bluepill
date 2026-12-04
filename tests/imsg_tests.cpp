@@ -2933,6 +2933,21 @@ private slots:
         QMetaObject::invokeMethod(win, "cancelEditing");
         b.cancelScheduledMessage(b.scheduledMessages().first().toMap().value(QStringLiteral("id")).toString());
 
+        // Picking an emoji is a real edit: it announces typing even though focus was in the picker
+        b.stopComposerTyping();
+        QCOMPARE(b.outgoingTypingChatGuidForTest(), QString());
+        composer->setProperty("text", QString());
+        win->setProperty("showEmojiPicker", true);
+        auto *emojiSearch = win->findChild<QQuickItem *>(QStringLiteral("emojiSearchField"));
+        QVERIFY(emojiSearch);
+        emojiSearch->forceActiveFocus();  // as opening the picker does
+        QVERIFY(!composer->property("activeFocus").toBool());
+        QMetaObject::invokeMethod(win, "insertEmojiAtCursor", Q_ARG(QVariant, QStringLiteral("🙂")));
+        win->setProperty("showEmojiPicker", false);
+        QCOMPARE(b.outgoingTypingChatGuidForTest(), b.resolveCanonicalChatGuid(chatGuid));
+        b.stopComposerTyping();
+        composer->setProperty("text", QString());
+
         // An effect picked while Send Later is armed goes with the scheduled message, not out now
         const int sentBefore = b.messages().size();
         composer->setProperty("text", QStringLiteral("with an effect, later"));
