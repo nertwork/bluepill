@@ -15623,7 +15623,10 @@ class BluePillHTTPHandler(BaseHTTPRequestHandler):
 
         m_typing = re.match(r"^/api/v1/chat/([^/]+)/typing$", path)
         if m_typing:
-            chat_guid = urllib.parse.unquote(m_typing.group(1))
+            chat_guid = urllib.parse.unquote(m_typing.group(1)).strip()
+            if not chat_guid:
+                self._send_json(400, None, "Missing chatGuid")
+                return
             self._send_json(200, self.engine.set_typing(chat_guid, True))
             return
 
@@ -15808,9 +15811,13 @@ class BluePillHTTPHandler(BaseHTTPRequestHandler):
             self._send_json(401, None, "Unauthorized")
             return
         path = parsed.path.rstrip("/")
+        # Must stay above the generic /chat/<guid>/<message> delete below (covered by --selftest)
         m_typing = re.match(r"^/api/v1/chat/([^/]+)/typing$", path)
         if m_typing:
-            chat_guid = urllib.parse.unquote(m_typing.group(1))
+            chat_guid = urllib.parse.unquote(m_typing.group(1)).strip()
+            if not chat_guid:
+                self._send_json(400, None, "Missing chatGuid")
+                return
             self._send_json(200, self.engine.set_typing(chat_guid, False))
             return
         m_chat_msg = re.match(r"^/api/v1/chat/([^/]+)/([^/]+)$", path)
@@ -19721,6 +19728,41 @@ const collectText = (el) => [el.textContent || '', ...(el.children || []).map(co
 
             st_p2, body_p2 = _post_json("/api/v1/chat/pin", {"chatGuid": "SMS;-;+14155550188", "pinned": True})
             assert st_p2 == 200 and body_p2["data"]["isPinned"] is True, body_p2
+
+            # Outgoing typing: POST/DELETE /chat/<guid>/typing reach the helper as start-/stop-typing,
+            # and DELETE never falls through to the generic /chat/<guid>/<message> delete
+            typing_sent: List[Tuple[str, Dict[str, Any]]] = []
+            typing_deleted: List[Tuple[str, str]] = []
+            orig_send_helper = feat_eng._send_helper_payload
+            orig_delete_message = feat_eng.delete_message
+            feat_eng._send_helper_payload = lambda a, d: (typing_sent.append((a, dict(d))) or True)  # type: ignore[method-assign]
+            feat_eng.delete_message = lambda c, m: (typing_deleted.append((c, m)) or {"deleted": True})  # type: ignore[method-assign]
+            try:
+                def _delete_json(ep: str) -> Tuple[int, Dict[str, Any]]:
+                    req = urllib.request.Request(
+                        f"http://127.0.0.1:{feat_port}{ep}?password=feat-secret", method="DELETE"
+                    )
+                    try:
+                        with urllib.request.urlopen(req, timeout=5.0) as resp:
+                            return resp.status, json.loads(resp.read().decode("utf-8"))
+                    except urllib.error.HTTPError as err:
+                        return err.code, json.loads(err.read().decode("utf-8"))
+
+                typing_guid = "iMessage;-;+15555550100"
+                enc_typing = urllib.parse.quote(typing_guid, safe="")
+                st_t1, body_t1 = _post_json(f"/api/v1/chat/{enc_typing}/typing", {})
+                assert st_t1 == 200 and body_t1["data"] == {"chatGuid": typing_guid, "typing": True, "dispatched": True}, body_t1
+                st_t2, body_t2 = _delete_json(f"/api/v1/chat/{enc_typing}/typing")
+                assert st_t2 == 200 and body_t2["data"] == {"chatGuid": typing_guid, "typing": False, "dispatched": True}, body_t2
+                assert typing_sent == [("start-typing", {"chatGuid": typing_guid}), ("stop-typing", {"chatGuid": typing_guid})], typing_sent
+                assert typing_deleted == [], typing_deleted
+                for bad in ("%20", "%09"):
+                    assert _post_json(f"/api/v1/chat/{bad}/typing", {})[0] == 400
+                    assert _delete_json(f"/api/v1/chat/{bad}/typing")[0] == 400
+                assert len(typing_sent) == 2 and typing_deleted == [], (typing_sent, typing_deleted)
+            finally:
+                feat_eng._send_helper_payload = orig_send_helper  # type: ignore[method-assign]
+                feat_eng.delete_message = orig_delete_message  # type: ignore[method-assign]
 
             # Verify pin state persists across engine reload
             feat_eng2 = BluePillEngine(
