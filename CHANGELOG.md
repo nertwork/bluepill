@@ -2,6 +2,14 @@
 
 All notable changes to **BluePill** (`bluepill` / `imsg`) are documented in this file.
 
+## [Unreleased]
+
+### Fixed
+- **iMessage and SMS Threads for One Contact Merge (`server/bluepill_server.py`, `src/backend.cpp`):** Messages keeps a separate 1:1 chat per service (`iMessage;-;X`, `SMS;-;X`, `RCS;-;X`), so a text that fell back to SMS showed up as its own thread. The relay now returns them as one chat (with `siblingChatGuids` and `activeSendChatGuid`), message queries, read state and search cover both, and the client merges them too when talking to an older relay. Sends go to the iMessage chat unless its last outgoing message failed, as in group chats.
+- **Connection No Longer Flaps on a Chat That Fails to Load (`src/backend.cpp`):** When the relay answers a chat's history load with an HTTP error, the client no longer marks the relay disconnected and retries every 1.5 s; it backs off up to 60 s per chat, and only transport failures and the background poll decide the connection state.
+- **Relay Answers Instead of Dropping the Connection (`server/bluepill_server.py`):** An unexpected exception in a request handler used to close the connection without a response (an opaque `502 local_bluepill_unreachable` through the Cloud Relay) and print the traceback only to stderr. The server now logs the traceback to its log (visible via `/api/v1/server/logs`) and returns `500` (`internal_error`), or `507` (`mac_disk_full`) when SQLite or the OS reports the Mac's disk is full; the client shows a toast for the latter.
+- **Tailnet Relays Stay Connected (`src/backend.cpp`):** An `http://` relay on a custom tailnet domain is trusted for 5 minutes per check. After that every request was refused and the app showed Disconnected until Settings was saved again. The host is now re-verified when its check lapses (failed checks retry after a minute), and the poll waits for the check instead of sending a refused request.
+
 ## [1.3.0] - 2026-12-03
 
 ### Added

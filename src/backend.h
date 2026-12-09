@@ -885,6 +885,13 @@ public:
     void indexCachedAttachmentsOnDiskForTest() { indexCachedAttachmentsOnDisk(); }
     QString pendingOpenAttachmentGuidForTest() const { return m_pendingOpenGuid; }
     bool tailnetCheckPendingForTest() const { return tailnetCheckPending(); }
+    QStringList hostsNeedingTailnetVerificationForTest() const { return hostsNeedingTailnetVerification(); }
+    void setTailnetHostCheckedAgoForTest(const QString &host, qint64 agoMs) {
+        m_tailnetHostCheckedAtMs.insert(host.toLower(), QDateTime::currentMSecsSinceEpoch() - agoMs);
+    }
+    static void expireVerifiedTailnetHostForTest(const QString &host);
+    void loadChatMessagesForTest(const QString &chatGuid) { loadChatMessages(chatGuid); }
+    int chatLoadFailureCountForTest(const QString &chatGuid) const { return m_chatLoadFailureCounts.value(chatGuid, 0); }
 
     // Pure testable helpers
     static QString normalizeHandle(const QString &raw);
@@ -1185,6 +1192,12 @@ private:
     // A 503 "chat_db_unreadable" from the relay: reachable, but it can't read Messages.
     // Returns true (and updates the status) when the reply is that error.
     bool handleChatDbUnreadableReply(QNetworkReply *reply);
+    // A chat history load failed. Only a transport failure says the relay is down: an HTTP
+    // error is the relay answering (a bug or a full disk on the Mac), so it must not flip
+    // the connection state. Returns how long to wait before retrying that chat.
+    int handleChatLoadFailure(QNetworkReply *reply, const QString &chatGuid, const QString &context);
+    QHash<QString, int> m_chatLoadFailureCounts;  // chat guid -> consecutive failed loads
+    qint64 m_lastMacDiskFullToastMs = 0;
     void setMacNeedsFullDiskAccess(bool needed);
     void maybeResumeHistoryAfterDenial();
     void applyRemoteIcloudNotes(const QJsonArray &data, const QString &acknowledgedNoteId = QString(), quint64 acknowledgedMutationSeq = 0);
@@ -1211,8 +1224,15 @@ private:
     bool tailnetCheckPending() const;
     QList<std::function<void()>> m_tailnetVerifyWaiters;
     bool m_resumeAfterTailnetCheck = false;
-    QSet<QString> m_tailnetHostsChecked;      // checked this session (verified or not)
+    // host -> when its last tailnet check finished (verified or not). A verification only
+    // lasts kVerifiedTailnetHostTtlMs, so an unverified host is re-checked after
+    // kTailnetRecheckIntervalMs instead of being refused until Settings is saved again.
+    QHash<QString, qint64> m_tailnetHostCheckedAtMs;
     QSet<QString> m_tailnetHostsInFlight;
+    static constexpr qint64 kTailnetRecheckIntervalMs = 60 * 1000;
+    static constexpr qint64 kVerifiedTailnetHostTtlMs = 5 * 60 * 1000;
+    // Starts a tailnet re-check when one is due. True while requests must wait for it.
+    bool deferForTailnetCheck();
     int m_verifiedTailnetHostsRevision = 0;
     void probeTailscaleRelay(const QString &key, const QString &baseUrl, bool allowIpFallback);
     QHash<QString, qint64> m_chatServiceDates;  // chat guid -> date of message that set entry.service

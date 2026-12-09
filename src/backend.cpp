@@ -5041,7 +5041,14 @@ void Backend::markVerifiedTailnetHost(const QString &host) {
     const QString h = host.trimmed().toLower();
     if (h.isEmpty()) return;
     std::lock_guard<std::mutex> lk(verifiedTailnetHostMutex());
-    verifiedTailnetHostCache().insert(h, QDateTime::currentMSecsSinceEpoch() + (5LL * 60LL * 1000LL));
+    verifiedTailnetHostCache().insert(h, QDateTime::currentMSecsSinceEpoch() + kVerifiedTailnetHostTtlMs);
+}
+
+void Backend::expireVerifiedTailnetHostForTest(const QString &host) {
+    const QString h = host.trimmed().toLower();
+    std::lock_guard<std::mutex> lk(verifiedTailnetHostMutex());
+    auto &cache = verifiedTailnetHostCache();
+    if (cache.contains(h)) cache.insert(h, QDateTime::currentMSecsSinceEpoch() - 1);
 }
 
 void Backend::clearVerifiedTailnetHostsForTest() {
@@ -5057,7 +5064,11 @@ QStringList Backend::hostsNeedingTailnetVerification() const {
         const QString host = u.host().toLower();
         if (host.isEmpty() || !QHostAddress(host).isNull()) continue;  // IPs are judged directly
         if (isTrustedPasswordTransportUrl(u)) continue;                // localhost, *.ts.net, *.local, verified
-        if (m_tailnetHostsChecked.contains(host) || hosts.contains(host)) continue;
+        if (hosts.contains(host)) continue;
+        // isTrustedPasswordTransportUrl() above is false once a verification expires, so a
+        // host checked a while ago is due again (re-verified) instead of refused forever.
+        const qint64 checkedAt = m_tailnetHostCheckedAtMs.value(host, 0);
+        if (checkedAt > 0 && QDateTime::currentMSecsSinceEpoch() - checkedAt < kTailnetRecheckIntervalMs) continue;
         hosts.append(host);
     }
     return hosts;
@@ -5081,7 +5092,8 @@ void Backend::verifyTailnetHosts(const QStringList &hosts, std::function<void()>
         return;
     }
     auto finishWithoutCheck = [this, todo, done]() {
-        for (const QString &h : todo) m_tailnetHostsChecked.insert(h);
+        const qint64 now = QDateTime::currentMSecsSinceEpoch();
+        for (const QString &h : todo) m_tailnetHostCheckedAtMs.insert(h, now);
         if (done) done();
         notifyTailnetVerifyWaiters();
     };
@@ -5105,7 +5117,7 @@ void Backend::verifyTailnetHosts(const QStringList &hosts, std::function<void()>
         for (const QString &host : todo) {
             QHostInfo::lookupHost(host, this, [this, host, nodeIps, remaining, done](const QHostInfo &info) {
                 m_tailnetHostsInFlight.remove(host);
-                m_tailnetHostsChecked.insert(host);
+                m_tailnetHostCheckedAtMs.insert(host, QDateTime::currentMSecsSinceEpoch());
                 if (info.error() == QHostInfo::NoError && addressesAreTailnetNodes(info.addresses(), nodeIps)) {
                     markVerifiedTailnetHost(host);
                     ++m_verifiedTailnetHostsRevision;
@@ -5147,6 +5159,12 @@ void Backend::notifyTailnetVerifyWaiters() {
 
 bool Backend::tailnetCheckPending() const {
     return !m_tailnetHostsInFlight.isEmpty() || !hostsNeedingTailnetVerification().isEmpty();
+}
+
+bool Backend::deferForTailnetCheck() {
+    const QStringList due = hostsNeedingTailnetVerification();
+    if (!due.isEmpty()) verifyTailnetHosts(due, nullptr);
+    return tailnetCheckPending();
 }
 
 void Backend::verifyTailnetHostForUrl(const QString &url) {
@@ -5384,10 +5402,7 @@ void Backend::saveServerConfig(const QString &serverUrl, const QString &secondar
         std::lock_guard<std::mutex> lk(verifiedTailnetHostMutex());
         verifiedTailnetHostCache().clear();
     }
-    m_tailnetHostsChecked.clear();
-    for (const QString &u : {normPrimary, normSecondary}) {
-        m_tailnetHostsChecked.remove(QUrl(u).host().toLower());  // re-check edited hosts
-    }
+    m_tailnetHostCheckedAtMs.clear();  // re-check every host right away
 
     if (m_serverUrl != normPrimary) {
         bumpServerEndpointGeneration();
@@ -6462,6 +6477,10 @@ QNetworkRequest Backend::makeRequest(const QString &pathAndQuery) const {
 
 void Backend::attemptReconnect() {
     if (m_demoMode || m_serverUrl.isEmpty() || m_password.isEmpty()) return;
+    if (deferForTailnetCheck()) {
+        if (!m_reconnectTimer.isActive()) m_reconnectTimer.start(1500);
+        return;
+    }
     if (m_lastKnownServerStatus.isEmpty()) {
         fetchServerInfo();
     } else {
@@ -6561,6 +6580,32 @@ bool Backend::handleChatDbUnreadableReply(QNetworkReply *reply) {
     handleNetworkSuccess();
     setMacNeedsFullDiskAccess(true);
     return true;
+}
+
+int Backend::handleChatLoadFailure(QNetworkReply *reply, const QString &chatGuid, const QString &context) {
+    const int httpStatus = reply ? reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt() : 0;
+    int failures = 1;
+    if (!chatGuid.isEmpty()) {
+        failures = m_chatLoadFailureCounts.value(chatGuid, 0) + 1;
+        m_chatLoadFailureCounts.insert(chatGuid, failures);
+    }
+    if (httpStatus <= 0) {
+        handleNetworkFailure(context);  // no answer at all: the relay may really be down
+    } else {
+        const QJsonObject root = QJsonDocument::fromJson(reply->readAll()).object();
+        qWarning().noquote() << context << "for" << chatGuid << "failed: HTTP" << httpStatus
+                             << root.value(QStringLiteral("error")).toString()
+                             << root.value(QStringLiteral("message")).toString();
+        const qint64 now = QDateTime::currentMSecsSinceEpoch();
+        if (root.value(QStringLiteral("error")).toString() == QStringLiteral("mac_disk_full") &&
+            now - m_lastMacDiskFullToastMs > 10 * 60 * 1000) {
+            m_lastMacDiskFullToastMs = now;
+            emit toastMessage(QStringLiteral("⚠ The Mac relay is out of disk space, so some chats can't load. Free up space on the Mac."));
+        }
+    }
+    // 1.5s, 3s, 6s ... capped at a minute, so a chat the relay can't serve isn't hammered
+    const int shift = qBound(0, failures - 1, 6);
+    return qMin(1500 << shift, 60000);
 }
 
 void Backend::handleNetworkSuccess() {
@@ -7902,6 +7947,9 @@ bool Backend::isMessageUnread(const QJsonObject &m, qint64 watermark, qint64 unr
 
 void Backend::pollDelta() {
     if (m_demoMode || m_serverUrl.isEmpty() || m_password.isEmpty()) return;
+    // A custom-domain tailnet host's verification expires; re-check it instead of sending
+    // requests makeRequest() would refuse (which read as the relay being down).
+    if (deferForTailnetCheck()) return;
 
     ++m_pollTickCount;
     if (m_pollTickCount % 4 == 0) {
@@ -8158,7 +8206,12 @@ QString Backend::computeGroupMergeKey(const ChatEntry &entry) const {
                        || (m_chatStyles.value(g, 45) == 43)
                        || entry.chatIdentifier.startsWith(QStringLiteral("chat"));
     if (!isGrp) {
-        return QString();
+        // Messages keeps one 1:1 chat per service (iMessage;-;X, SMS;-;X, RCS;-;X) and shows
+        // them as one conversation; an older relay sends them separately, so merge here too.
+        QString ident = entry.chatIdentifier.trimmed();
+        const int sep = g.indexOf(QStringLiteral(";-;"));
+        if (ident.isEmpty() && sep >= 0) ident = g.mid(sep + 3).trimmed();
+        return (sep >= 0 && !ident.isEmpty()) ? QStringLiteral("dm:") + ident.toLower() : QString();
     }
 
     QString origGrpId = entry.originalGroupId.trimmed();
@@ -11541,8 +11594,8 @@ void Backend::loadChatMessages(const QString &chatGuid) {
                 if (fallbackReply->error() != QNetworkReply::NoError) {
                     // Can't read chat.db: retry slowly until Full Disk Access is granted
                     const bool denied = handleChatDbUnreadableReply(fallbackReply);
-                    if (!denied) handleNetworkFailure(QStringLiteral("loadChatMessages"));
-                    QTimer::singleShot(denied ? 10000 : 1500, this, [this, chatGuid, reqSeq]() {
+                    const int retryMs = denied ? 10000 : handleChatLoadFailure(fallbackReply, chatGuid, QStringLiteral("loadChatMessages"));
+                    QTimer::singleShot(retryMs, this, [this, chatGuid, reqSeq]() {
                         if (reqSeq == m_messageRequestSeq && m_selectedChatGuid == chatGuid && !m_activeMessagesReply) {
                             loadChatMessages(chatGuid);
                         }
@@ -11550,6 +11603,7 @@ void Backend::loadChatMessages(const QString &chatGuid) {
                     return;
                 }
                 handleNetworkSuccess();
+                m_chatLoadFailureCounts.remove(chatGuid);
                 const QJsonArray arr = QJsonDocument::fromJson(fallbackReply->readAll()).object().value(QStringLiteral("data")).toArray();
                 reconcileChatMessages(chatGuid, arr, true, obsSeqAtDispatch);
                 const bool prevHasMore = m_chatHasMoreMessages.value(chatGuid, false);
@@ -11566,6 +11620,7 @@ void Backend::loadChatMessages(const QString &chatGuid) {
             return;
         }
         handleNetworkSuccess();
+        m_chatLoadFailureCounts.remove(chatGuid);
         const QJsonArray arr = QJsonDocument::fromJson(reply->readAll()).object().value(QStringLiteral("data")).toArray();
         reconcileChatMessages(chatGuid, arr, true, obsSeqAtDispatch);
         const bool prevHasMore = m_chatHasMoreMessages.value(chatGuid, false);
@@ -12060,7 +12115,7 @@ void Backend::loadOlderMessages() {
         emit olderMessagesChanged();
 
         if (reply->error() != QNetworkReply::NoError) {
-            if (!handleChatDbUnreadableReply(reply)) handleNetworkFailure(QStringLiteral("loadOlderMessages"));
+            if (!handleChatDbUnreadableReply(reply)) handleChatLoadFailure(reply, QString(), QStringLiteral("loadOlderMessages"));
             return;
         }
         handleNetworkSuccess();

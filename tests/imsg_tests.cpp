@@ -4619,9 +4619,14 @@ private slots:
         b.ingestMessagesForTest(QJsonArray{msgIn("p-im", imGuid, t), msgIn("p-sms", smsGuid, t + 5000)}, true);
         QStringList guids;
         for (const QVariant &v : b.chats()) guids << v.toMap().value(QStringLiteral("guid")).toString();
-        QCOMPARE(guids, (QStringList{smsGuid, imGuid}));  // SMS first
-        // An iMessage pin resolves to the iMessage chat, not the first chat with that number
+        // One conversation, as in Messages: the iMessage chat is canonical even though the SMS one is newer
+        QCOMPARE(guids, (QStringList{imGuid}));
+        QCOMPARE(b.resolveCanonicalChatGuidForTest(smsGuid), imGuid);
+        // A pin on either service's chat lands on that conversation
         b.setMacPins({QVariantMap{{"guid", imGuid}, {"chatIdentifier", "+15555550142"}}});
+        QCOMPARE(b.pinnedChats().size(), 1);
+        QCOMPARE(b.pinnedChats().first().toMap().value(QStringLiteral("guid")).toString(), imGuid);
+        b.setMacPins({QVariantMap{{"guid", smsGuid}, {"chatIdentifier", "+15555550142"}}});
         QCOMPARE(b.pinnedChats().size(), 1);
         QCOMPARE(b.pinnedChats().first().toMap().value(QStringLiteral("guid")).toString(), imGuid);
 
@@ -4806,6 +4811,211 @@ private slots:
         backend.selectChat(QStringLiteral("iMessage;-;+15555550100"));
         QVERIFY(refusals.isEmpty());
         QTRY_VERIFY_WITH_TIMEOUT(!backend.tailnetCheckPendingForTest(), 15000);
+    }
+
+    void testTailnetHostIsReverifiedAfterVerificationExpires() {
+        // A custom-domain tailnet relay over http:// is trusted for 5 minutes per check. The
+        // host used to stay "checked" after that, so every request was refused ("Disconnected")
+        // until Settings was saved again.
+        QTemporaryDir binDir;
+        QVERIFY(binDir.isValid());
+#ifdef Q_OS_WIN
+        QFile fake(binDir.filePath(QStringLiteral("tailscale.bat")));
+        QVERIFY(fake.open(QIODevice::WriteOnly));
+        fake.write("@echo off\r\nping -n 2 127.0.0.1 >nul\r\necho {\"BackendState\":\"Running\",\"Self\":{\"TailscaleIPs\":[\"100.100.1.1\"]},\"Peer\":{}}\r\n");
+        fake.close();
+        const QByteArray pathSep = ";";
+#else
+        QFile fake(binDir.filePath(QStringLiteral("tailscale")));
+        QVERIFY(fake.open(QIODevice::WriteOnly));
+        fake.write("#!/bin/sh\nsleep 0.4\necho '{\"BackendState\":\"Running\",\"Self\":{\"TailscaleIPs\":[\"100.100.1.1\"]},\"Peer\":{}}'\n");
+        fake.close();
+        fake.setPermissions(QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+        const QByteArray pathSep = ":";
+#endif
+        const char *credVars[] = {"BLUEPILL_SERVER_URL", "IMSG_SERVER_URL", "BLUEBUBBLES_URL",
+                                  "BLUEPILL_SECONDARY_URL", "IMSG_SECONDARY_URL", "BLUEBUBBLES_SECONDARY_URL",
+                                  "BLUEPILL_PASSWORD", "IMSG_PASSWORD", "BLUEBUBBLES_PASSWORD"};
+        QMap<QByteArray, QByteArray> savedEnv;
+        for (const char *k : credVars) {
+            if (qEnvironmentVariableIsSet(k)) savedEnv.insert(QByteArray(k), qgetenv(k));
+            qunsetenv(k);
+        }
+        const QByteArray savedPath = qgetenv("PATH");
+        qputenv("PATH", QDir::toNativeSeparators(binDir.path()).toLocal8Bit() + pathSep + savedPath);
+        qputenv("BLUEPILL_SERVER_URL", "http://relaybox.tail.example.org:1235");
+        qputenv("BLUEPILL_PASSWORD", "CHANGE_ME_TO_A_SECURE_TOKEN");
+        qunsetenv("BLUEPILL_DISABLE_TAILSCALE_DISCOVERY");
+        auto restore = qScopeGuard([&]() {
+            qputenv("PATH", savedPath);
+            for (const char *k : credVars) qunsetenv(k);
+            for (auto it = savedEnv.cbegin(); it != savedEnv.cend(); ++it) qputenv(it.key().constData(), it.value());
+            qputenv("BLUEPILL_DISABLE_TAILSCALE_DISCOVERY", "1");
+        });
+        static QStringList refusals;
+        refusals.clear();
+        const QtMessageHandler prev = qInstallMessageHandler([](QtMsgType, const QMessageLogContext &, const QString &msg) {
+            if (msg.contains(QStringLiteral("refusing untrusted/cleartext"))) refusals.append(msg);
+        });
+        auto restoreHandler = qScopeGuard([prev]() { qInstallMessageHandler(prev); });
+
+        const QString host = QStringLiteral("relaybox.tail.example.org");
+        Backend b(false);
+        QCOMPARE(b.hostsNeedingTailnetVerificationForTest(), QStringList{host});
+        Backend::markVerifiedTailnetHost(host);
+        b.setTailnetHostCheckedAgoForTest(host, 0);
+        QVERIFY(b.hostsNeedingTailnetVerificationForTest().isEmpty());
+        QVERIFY(b.makeRequestForTest(QStringLiteral("/api/v1/ping")).url().isValid());
+
+        // Five minutes on, the verification lapses: the host is due for a fresh check
+        b.setTailnetHostCheckedAgoForTest(host, 5 * 60 * 1000);
+        Backend::expireVerifiedTailnetHostForTest(host);
+        QVERIFY(!b.makeRequestForTest(QStringLiteral("/api/v1/ping")).url().isValid());
+        refusals.clear();
+        QCOMPARE(b.hostsNeedingTailnetVerificationForTest(), QStringList{host});
+
+        // A check that just failed isn't rerun on every poll, but is retried a minute later
+        b.setTailnetHostCheckedAgoForTest(host, 1000);
+        QVERIFY(b.hostsNeedingTailnetVerificationForTest().isEmpty());
+        b.setTailnetHostCheckedAgoForTest(host, 61 * 1000);
+        QCOMPARE(b.hostsNeedingTailnetVerificationForTest(), QStringList{host});
+
+        // The poll starts that check and skips its tick instead of sending a refused request
+        b.pollDeltaForTest();
+        QVERIFY(b.tailnetCheckPendingForTest());
+        QVERIFY(refusals.isEmpty());
+        QTRY_VERIFY_WITH_TIMEOUT(!b.tailnetCheckPendingForTest(), 15000);
+    }
+
+    void testChatLoadHttpErrorKeepsRelayConnected() {
+        // Loading one chat failed with an HTTP error (the relay answered: here, the Mac's
+        // disk was full). That used to mark the relay disconnected and retry every 1.5s, so
+        // the status flapped between Connected and Disconnected while the chat was open.
+        QTemporaryDir tempDir;
+        QVERIFY(tempDir.isValid());
+        ScopedTestHome testHome(tempDir.path());
+        const char *credVars[] = {"BLUEPILL_SERVER_URL", "IMSG_SERVER_URL", "BLUEBUBBLES_URL",
+                                  "BLUEPILL_PASSWORD", "IMSG_PASSWORD", "BLUEBUBBLES_PASSWORD"};
+        QMap<QByteArray, QByteArray> savedEnv;
+        for (const char *k : credVars) {
+            if (qEnvironmentVariableIsSet(k)) savedEnv.insert(QByteArray(k), qgetenv(k));
+            qunsetenv(k);
+        }
+        auto restoreEnv = qScopeGuard([&]() {
+            for (const char *k : credVars) qunsetenv(k);
+            for (auto it = savedEnv.cbegin(); it != savedEnv.cend(); ++it) qputenv(it.key().constData(), it.value());
+        });
+
+        const QByteArray brokenChat = "iMessage;-;+15555550130";
+        int chatLoads = 0;
+        QHash<QTcpSocket *, QByteArray> pending;
+        QTcpServer server;
+        QVERIFY(server.listen(QHostAddress::LocalHost, 0));
+        QObject::connect(&server, &QTcpServer::newConnection, &server, [&]() {
+            while (QTcpSocket *sock = server.nextPendingConnection()) {
+                QObject::connect(sock, &QTcpSocket::readyRead, sock, [&, sock]() {
+                    QByteArray &buf = pending[sock];
+                    buf += sock->readAll();
+                    const int headerEnd = buf.indexOf("\r\n\r\n");
+                    if (headerEnd < 0) return;
+                    qsizetype contentLength = 0;
+                    for (const QByteArray &h : buf.left(headerEnd).split('\n')) {
+                        if (h.trimmed().toLower().startsWith("content-length:"))
+                            contentLength = h.mid(h.indexOf(':') + 1).trimmed().toLongLong();
+                    }
+                    if (buf.size() < headerEnd + 4 + contentLength) return;
+                    const QByteArray req = pending.take(sock);
+                    const QByteArray reqLine = req.split('\n').value(0).trimmed();
+                    QByteArray status = "200 OK";
+                    QByteArray body = "{\"status\":200,\"message\":\"Success\",\"data\":[]}";
+                    const bool chatLoad = (reqLine.contains("/api/v1/message/query") && req.contains(brokenChat)) ||
+                                          (reqLine.contains("/api/v1/chat/") && reqLine.contains("/message"));
+                    if (reqLine.contains("/api/v1/server/info")) {
+                        body = "{\"status\":200,\"message\":\"Success\",\"data\":{\"server_version\":\"1.3.1\",\"os_version\":\"14.8\",\"private_api\":false,\"chat_db_readable\":true}}";
+                    } else if (chatLoad) {
+                        ++chatLoads;
+                        status = "507 Insufficient Storage";
+                        body = "{\"status\":507,\"message\":\"The Mac running bluepill-server is out of disk space\",\"data\":null,\"error\":\"mac_disk_full\"}";
+                    }
+                    sock->write("HTTP/1.1 " + status + "\r\nContent-Type: application/json\r\nContent-Length: "
+                                + QByteArray::number(body.size()) + "\r\nConnection: close\r\n\r\n" + body);
+                    sock->flush();
+                    sock->disconnectFromHost();
+                });
+            }
+        });
+        qputenv("BLUEBUBBLES_URL", QStringLiteral("http://127.0.0.1:%1").arg(server.serverPort()).toUtf8());
+        qputenv("BLUEBUBBLES_PASSWORD", QByteArrayLiteral("test-pass"));
+
+        Backend b(false);
+        b.setStateFilePath(tempDir.filePath(QStringLiteral("state_chatload.json")));
+        b.setConfigFilePath(tempDir.filePath(QStringLiteral("config_chatload.json")));
+        QSignalSpy toasts(&b, &Backend::toastMessage);
+        b.pollDeltaForTest();
+        QTRY_VERIFY_WITH_TIMEOUT(b.connected(), 3000);
+
+        bool everDisconnected = false;
+        QObject::connect(&b, &Backend::statusChanged, &b, [&]() { if (!b.connected()) everDisconnected = true; });
+        b.selectChat(QString::fromUtf8(brokenChat));
+        // POST, then the GET fallback, fail; the chat is retried with growing delays
+        QTRY_VERIFY_WITH_TIMEOUT(b.chatLoadFailureCountForTest(QString::fromUtf8(brokenChat)) >= 2, 8000);
+        for (int i = 0; i < 4; ++i) {
+            b.pollDeltaForTest();
+            QTest::qWait(100);
+        }
+        QVERIFY(b.connected());
+        QVERIFY(!everDisconnected);
+        QVERIFY2(!b.serverStatus().startsWith(QStringLiteral("Disconnected")), qPrintable(b.serverStatus()));
+        // Backoff: 1.5s then 3s, so well under one load per poll tick
+        QVERIFY2(chatLoads <= 6, qPrintable(QString::number(chatLoads)));
+        int diskToasts = 0;
+        for (const QList<QVariant> &args : toasts) {
+            if (args.value(0).toString().contains(QStringLiteral("out of disk space"))) ++diskToasts;
+        }
+        QCOMPARE(diskToasts, 1);
+    }
+
+    void testOneToOneIMessageAndSmsChatsShowAsOneConversation() {
+        // Messages keeps iMessage;-;X and SMS;-;X as separate chats for one contact. A text
+        // that fell back to SMS used to show up in its own thread.
+        QTemporaryDir tempDir;
+        QVERIFY(tempDir.isValid());
+        Backend b(false);
+        b.setStateFilePath(tempDir.filePath(QStringLiteral("state_dm.json")));
+        b.setConfigFilePath(tempDir.filePath(QStringLiteral("config_dm.json")));
+        const QString imsg = QStringLiteral("iMessage;-;+15555550140");
+        const QString sms = QStringLiteral("SMS;-;+15555550140");
+        const QString other = QStringLiteral("iMessage;-;+15555550141");
+        const QJsonObject smsChat{
+            {QStringLiteral("guid"), sms},
+            {QStringLiteral("chatIdentifier"), QStringLiteral("+15555550140")},
+            {QStringLiteral("style"), 45},
+            {QStringLiteral("lastMessageDate"), 2000LL}
+        };
+        b.ingestChatsMetadataForTest(QJsonArray{
+            QJsonObject{{QStringLiteral("guid"), imsg}, {QStringLiteral("chatIdentifier"), QStringLiteral("+15555550140")},
+                        {QStringLiteral("style"), 45}, {QStringLiteral("lastMessageDate"), 1000LL}},
+            smsChat,
+            QJsonObject{{QStringLiteral("guid"), other}, {QStringLiteral("chatIdentifier"), QStringLiteral("+15555550141")},
+                        {QStringLiteral("style"), 45}, {QStringLiteral("lastMessageDate"), 500LL}}
+        });
+        QCOMPARE(b.totalChatCount(), 2);
+        QCOMPARE(b.resolveCanonicalChatGuidForTest(sms), imsg);
+        QCOMPARE(b.resolveCanonicalChatGuidForTest(other), other);
+        QStringList listed;
+        for (const QVariant &v : b.chats()) listed << v.toMap().value(QStringLiteral("guid")).toString();
+        QVERIFY2(listed.contains(imsg) && !listed.contains(sms) && listed.contains(other), qPrintable(listed.join(',')));
+
+        // A text sent as SMS lands in the merged conversation
+        b.ingestMessagesForTest(QJsonArray{QJsonObject{
+            {QStringLiteral("guid"), QStringLiteral("dm-sms-1")},
+            {QStringLiteral("text"), QStringLiteral("sent as text")},
+            {QStringLiteral("isFromMe"), true},
+            {QStringLiteral("isSent"), true},
+            {QStringLiteral("dateCreated"), QDateTime::currentMSecsSinceEpoch() - 60000},
+            {QStringLiteral("chats"), QJsonArray{smsChat}}
+        }}, false);
+        QVERIFY(!b.cachedMessageForTest(imsg, QStringLiteral("dm-sms-1")).isEmpty());
     }
 
     void testResavingUnchangedSettingsKeepsEndpointsAndPendingEdits() {

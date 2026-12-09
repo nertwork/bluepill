@@ -22,6 +22,7 @@ import ctypes
 import ctypes.util
 from email.parser import BytesParser
 from email.policy import default as email_default_policy
+import errno
 import fcntl
 import getpass
 import glob
@@ -52,6 +53,7 @@ import tarfile
 import tempfile
 import threading
 import time
+import traceback
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -486,6 +488,23 @@ class ChatDbUnreadableError(sqlite3.DatabaseError):
 def _is_chat_db_access_denied(exc: BaseException) -> bool:
     text = str(exc).lower()
     return "authorization denied" in text or "unable to open database" in text
+
+
+MAC_DISK_FULL_MESSAGE = (
+    "The Mac running bluepill-server is out of disk space, so it can't read Messages "
+    "(SQLite needs temporary space for sorted queries). Free up space on the Mac."
+)
+
+
+def _is_disk_full_error(exc: BaseException) -> bool:
+    """True for SQLITE_FULL / ENOSPC: the Mac's disk (or its temp space) is full."""
+    if isinstance(exc, OSError) and getattr(exc, "errno", None) == errno.ENOSPC:
+        return True
+    if isinstance(exc, sqlite3.DatabaseError):
+        if getattr(exc, "sqlite_errorcode", None) == 13:  # SQLITE_FULL
+            return True
+        return "database or disk is full" in str(exc).lower()
+    return False
 
 
 _AE_CHECK_LOCK = threading.Lock()
@@ -3666,7 +3685,10 @@ end run
         guid = str(chat_row["guid"] or "")
         is_group = (style == 43) or (";+;" in guid)
         if not is_group:
-            return ""
+            # Messages keeps one 1:1 chat per service (iMessage;-;X, SMS;-;X, RCS;-;X) but
+            # shows them as one conversation; key them on the shared chat identifier.
+            ident = cls._one_to_one_identifier(chat_row)
+            return f"dm:{ident.lower()}" if ident else ""
         ogid = str(chat_row["original_group_id"] or "").strip() if "original_group_id" in chat_row.keys() else ""
         if ogid:
             return f"orig:{ogid}"
@@ -3682,6 +3704,16 @@ end run
                     return f"nameparts:{disp.lower()}:{','.join(sorted(norm_set))}"
         return ""
 
+    @staticmethod
+    def _one_to_one_identifier(chat_row: Any) -> str:
+        keys = chat_row.keys()
+        ident = str(chat_row["chat_identifier"] or "").strip() if "chat_identifier" in keys else ""
+        if not ident:
+            guid = str(chat_row["guid"] or "")
+            if ";-;" in guid:
+                ident = guid.split(";-;", 1)[1].strip()
+        return ident
+
     def _get_sibling_chat_rows(self, conn: sqlite3.Connection, chat_guid: str) -> List[sqlite3.Row]:
         cg = (chat_guid or "").strip()
         if not cg:
@@ -3692,7 +3724,8 @@ end run
         base = conn.execute(
             f"""
             SELECT c.ROWID AS rowid, c.guid AS guid, c.style AS style, c.service_name AS service_name,
-                   c.display_name AS display_name, c.is_archived AS is_archived, {gid_expr}, {ogid_expr}
+                   c.display_name AS display_name, c.is_archived AS is_archived,
+                   c.chat_identifier AS chat_identifier, {gid_expr}, {ogid_expr}
             FROM chat c
             WHERE c.guid = ?
             LIMIT 1
@@ -3703,95 +3736,103 @@ end run
             return []
         style = int(base["style"] or 45)
         is_group = (style == 43) or (";+;" in cg)
-        if not is_group:
-            return [base]
-        ogid = str(base["original_group_id"] or "").strip()
-        gid = str(base["group_id"] or "").strip()
         where_parts: List[str] = ["c.guid = ?"]
         params: List[Any] = [cg]
-        if ogid and "original_group_id" in cols:
-            where_parts.append("(c.original_group_id = ? AND (c.style = 43 OR c.guid LIKE '%;+;%'))")
-            params.append(ogid)
-        elif gid and "group_id" in cols:
-            where_parts.append("(c.group_id = ? AND (c.style = 43 OR c.guid LIKE '%;+;%'))")
-            params.append(gid)
-        elif cg.startswith(("RCS;+;", "SMS;+;")):
-            disp = str(base["display_name"] or "").strip()
-            if disp:
-                base_parts = conn.execute(
-                    """
-                    SELECT h.id AS address
-                    FROM chat_handle_join chj
-                    JOIN handle h ON h.ROWID = chj.handle_id
-                    WHERE chj.chat_id = ?
-                    """,
-                    (int(base["rowid"]),),
-                ).fetchall()
-                base_set = {k for k in (self._norm_handle_key(str(r["address"] or "")) for r in base_parts) if k}
-                if len(base_set) >= 2:
-                    if "original_group_id" in cols and "group_id" in cols:
-                        cand_rows = conn.execute(
-                            """
-                            SELECT c.ROWID AS rowid
-                            FROM chat c
-                            WHERE LOWER(TRIM(c.display_name)) = LOWER(?)
-                              AND (c.guid LIKE 'RCS;+;%' OR c.guid LIKE 'SMS;+;%' )
-                              AND COALESCE(TRIM(c.original_group_id), '') = ''
-                              AND COALESCE(TRIM(c.group_id), '') = ''
-                            """,
-                            (disp,),
-                        ).fetchall()
-                    elif "original_group_id" in cols:
-                        cand_rows = conn.execute(
-                            """
-                            SELECT c.ROWID AS rowid
-                            FROM chat c
-                            WHERE LOWER(TRIM(c.display_name)) = LOWER(?)
-                              AND (c.guid LIKE 'RCS;+;%' OR c.guid LIKE 'SMS;+;%' )
-                              AND COALESCE(TRIM(c.original_group_id), '') = ''
-                            """,
-                            (disp,),
-                        ).fetchall()
-                    elif "group_id" in cols:
-                        cand_rows = conn.execute(
-                            """
-                            SELECT c.ROWID AS rowid
-                            FROM chat c
-                            WHERE LOWER(TRIM(c.display_name)) = LOWER(?)
-                              AND (c.guid LIKE 'RCS;+;%' OR c.guid LIKE 'SMS;+;%' )
-                              AND COALESCE(TRIM(c.group_id), '') = ''
-                            """,
-                            (disp,),
-                        ).fetchall()
-                    else:
-                        cand_rows = conn.execute(
-                            """
-                            SELECT c.ROWID AS rowid
-                            FROM chat c
-                            WHERE LOWER(TRIM(c.display_name)) = LOWER(?)
-                              AND (c.guid LIKE 'RCS;+;%' OR c.guid LIKE 'SMS;+;%' )
-                            """,
-                            (disp,),
-                        ).fetchall()
-                    matched_ids: List[int] = []
-                    for cr in cand_rows:
-                        crid = int(cr["rowid"])
-                        cparts = conn.execute(
-                            """
-                            SELECT h.id AS address
-                            FROM chat_handle_join chj
-                            JOIN handle h ON h.ROWID = chj.handle_id
-                            WHERE chj.chat_id = ?
-                            """,
-                            (crid,),
-                        ).fetchall()
-                        cset = {k for k in (self._norm_handle_key(str(r["address"] or "")) for r in cparts) if k}
-                        if cset == base_set:
-                            matched_ids.append(crid)
-                    if matched_ids:
-                        ph = ",".join("?" for _ in matched_ids)
-                        where_parts.append(f"c.ROWID IN ({ph})")
-                        params.extend(matched_ids)
+        if not is_group:
+            # The same contact's iMessage/SMS/RCS 1:1 chats are one conversation.
+            ident = self._one_to_one_identifier(base)
+            if not ident:
+                return [base]
+            where_parts.append(
+                "(c.chat_identifier = ? COLLATE NOCASE AND COALESCE(c.style, 45) <> 43 AND c.guid NOT LIKE '%;+;%')"
+            )
+            params.append(ident)
+        else:
+            ogid = str(base["original_group_id"] or "").strip()
+            gid = str(base["group_id"] or "").strip()
+            if ogid and "original_group_id" in cols:
+                where_parts.append("(c.original_group_id = ? AND (c.style = 43 OR c.guid LIKE '%;+;%'))")
+                params.append(ogid)
+            elif gid and "group_id" in cols:
+                where_parts.append("(c.group_id = ? AND (c.style = 43 OR c.guid LIKE '%;+;%'))")
+                params.append(gid)
+            elif cg.startswith(("RCS;+;", "SMS;+;")):
+                disp = str(base["display_name"] or "").strip()
+                if disp:
+                    base_parts = conn.execute(
+                        """
+                        SELECT h.id AS address
+                        FROM chat_handle_join chj
+                        JOIN handle h ON h.ROWID = chj.handle_id
+                        WHERE chj.chat_id = ?
+                        """,
+                        (int(base["rowid"]),),
+                    ).fetchall()
+                    base_set = {k for k in (self._norm_handle_key(str(r["address"] or "")) for r in base_parts) if k}
+                    if len(base_set) >= 2:
+                        if "original_group_id" in cols and "group_id" in cols:
+                            cand_rows = conn.execute(
+                                """
+                                SELECT c.ROWID AS rowid
+                                FROM chat c
+                                WHERE LOWER(TRIM(c.display_name)) = LOWER(?)
+                                  AND (c.guid LIKE 'RCS;+;%' OR c.guid LIKE 'SMS;+;%' )
+                                  AND COALESCE(TRIM(c.original_group_id), '') = ''
+                                  AND COALESCE(TRIM(c.group_id), '') = ''
+                                """,
+                                (disp,),
+                            ).fetchall()
+                        elif "original_group_id" in cols:
+                            cand_rows = conn.execute(
+                                """
+                                SELECT c.ROWID AS rowid
+                                FROM chat c
+                                WHERE LOWER(TRIM(c.display_name)) = LOWER(?)
+                                  AND (c.guid LIKE 'RCS;+;%' OR c.guid LIKE 'SMS;+;%' )
+                                  AND COALESCE(TRIM(c.original_group_id), '') = ''
+                                """,
+                                (disp,),
+                            ).fetchall()
+                        elif "group_id" in cols:
+                            cand_rows = conn.execute(
+                                """
+                                SELECT c.ROWID AS rowid
+                                FROM chat c
+                                WHERE LOWER(TRIM(c.display_name)) = LOWER(?)
+                                  AND (c.guid LIKE 'RCS;+;%' OR c.guid LIKE 'SMS;+;%' )
+                                  AND COALESCE(TRIM(c.group_id), '') = ''
+                                """,
+                                (disp,),
+                            ).fetchall()
+                        else:
+                            cand_rows = conn.execute(
+                                """
+                                SELECT c.ROWID AS rowid
+                                FROM chat c
+                                WHERE LOWER(TRIM(c.display_name)) = LOWER(?)
+                                  AND (c.guid LIKE 'RCS;+;%' OR c.guid LIKE 'SMS;+;%' )
+                                """,
+                                (disp,),
+                            ).fetchall()
+                        matched_ids: List[int] = []
+                        for cr in cand_rows:
+                            crid = int(cr["rowid"])
+                            cparts = conn.execute(
+                                """
+                                SELECT h.id AS address
+                                FROM chat_handle_join chj
+                                JOIN handle h ON h.ROWID = chj.handle_id
+                                WHERE chj.chat_id = ?
+                                """,
+                                (crid,),
+                            ).fetchall()
+                            cset = {k for k in (self._norm_handle_key(str(r["address"] or "")) for r in cparts) if k}
+                            if cset == base_set:
+                                matched_ids.append(crid)
+                        if matched_ids:
+                            ph = ",".join("?" for _ in matched_ids)
+                            where_parts.append(f"c.ROWID IN ({ph})")
+                            params.extend(matched_ids)
         rows = conn.execute(
             f"""
             SELECT c.ROWID AS rowid, c.guid AS guid, c.style AS style, c.service_name AS service_name,
@@ -15209,19 +15250,56 @@ class BluePillHTTPHandler(BaseHTTPRequestHandler):
                     exc.message,
                     head_only=(getattr(self, "command", "") == "HEAD"),
                 )
+        except (BrokenPipeError, ConnectionResetError):
+            raise  # the client went away; nothing to answer
         except sqlite3.DatabaseError as exc:
-            if getattr(self, "_response_started", False) or not self._is_chat_db_denial(exc):
-                raise
-            # server/info must not report a stale "readable" right after a denial
-            self.engine._chat_db_readable_cache = (False, time.time())
-            self.engine.logger.warning("[chatdb] %s", CHAT_DB_UNREADABLE_MESSAGE)
+            if not getattr(self, "_response_started", False) and self._is_chat_db_denial(exc):
+                # server/info must not report a stale "readable" right after a denial
+                self.engine._chat_db_readable_cache = (False, time.time())
+                self.engine.logger.warning("[chatdb] %s", CHAT_DB_UNREADABLE_MESSAGE)
+                self._send_json(
+                    503,
+                    None,
+                    CHAT_DB_UNREADABLE_MESSAGE,
+                    extra={"error": "chat_db_unreadable"},
+                    head_only=(getattr(self, "command", "") == "HEAD"),
+                )
+                return
+            self._answer_unhandled_error(exc)
+        except Exception as exc:  # noqa: BLE001 - last resort so the client gets an answer
+            self._answer_unhandled_error(exc)
+
+    def _answer_unhandled_error(self, exc: BaseException) -> None:
+        # Without this, http.server drops the connection with no response and prints the
+        # traceback only to stderr; through the Cloud Relay that surfaces as an opaque 502.
+        safe_path = sanitize_path_for_log(getattr(self, "path", ""))
+        disk_full = _is_disk_full_error(exc)
+        status = 507 if disk_full else 500
+        if disk_full:
+            self.engine.logger.error("[http] %s %s status=%d %s (%s)", getattr(self, "command", "HTTP"), safe_path, status, MAC_DISK_FULL_MESSAGE, exc)
+        else:
+            self.engine.logger.error(
+                "[http] %s %s status=%d unhandled %s: %s\n%s",
+                getattr(self, "command", "HTTP"),
+                safe_path,
+                status,
+                type(exc).__name__,
+                exc,
+                "".join(traceback.format_exception(type(exc), exc, exc.__traceback__)).rstrip(),
+            )
+        if getattr(self, "_response_started", False):
+            self.close_connection = True
+            return
+        try:
             self._send_json(
-                503,
+                status,
                 None,
-                CHAT_DB_UNREADABLE_MESSAGE,
-                extra={"error": "chat_db_unreadable"},
+                MAC_DISK_FULL_MESSAGE if disk_full else f"Internal server error: {type(exc).__name__}",
+                extra={"error": "mac_disk_full" if disk_full else "internal_error"},
                 head_only=(getattr(self, "command", "") == "HEAD"),
             )
+        except OSError:
+            self.close_connection = True
 
     def do_GET(self) -> None:
         self._run_guarded(self._handle_get)
@@ -19659,6 +19737,106 @@ const collectText = (el) => [el.textContent || '', ...(el.children || []).map(co
         assert res_prompt["readable"] is False and res_prompt["openedSettings"] is True and len(calls_fda) == 1, res_prompt
         assert calls_fda[0][0] == ["open", "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles"], calls_fda[0]
         assert calls_fda[0][1] == {"check": False, "timeout": 5}, calls_fda[0]
+
+    # --- Selftest: 1:1 iMessage/SMS chats for one contact are one conversation;
+    #     unhandled handler errors answer 500/507 instead of dropping the connection ---
+    with tempfile.TemporaryDirectory() as dm_dir:
+        dm_db = os.path.join(dm_dir, "chat.db")
+        dconn = sqlite3.connect(dm_db)
+        dconn.executescript(
+            """
+            CREATE TABLE chat (ROWID INTEGER PRIMARY KEY, guid TEXT, chat_identifier TEXT, style INTEGER, display_name TEXT, group_id TEXT, original_group_id TEXT, service_name TEXT, is_archived INTEGER, last_read_message_timestamp INTEGER, properties BLOB);
+            CREATE TABLE handle (ROWID INTEGER PRIMARY KEY, id TEXT, service TEXT, country TEXT);
+            CREATE TABLE chat_handle_join (chat_id INTEGER, handle_id INTEGER);
+            CREATE TABLE message (ROWID INTEGER PRIMARY KEY, guid TEXT, text TEXT, attributedBody BLOB, subject TEXT, handle_id INTEGER, error INTEGER, date INTEGER, date_read INTEGER, date_delivered INTEGER, is_from_me INTEGER, is_read INTEGER, is_delivered INTEGER, is_sent INTEGER, item_type INTEGER, service TEXT, date_edited INTEGER, date_retracted INTEGER, expressive_send_style_id TEXT, associated_message_guid TEXT, associated_message_type INTEGER, associated_message_emoji TEXT, reply_to_guid TEXT, thread_originator_guid TEXT, thread_originator_part TEXT, was_delivered_quietly INTEGER, did_notify_recipient INTEGER, has_dd_results INTEGER, is_audio_message INTEGER, is_archive INTEGER, other_handle INTEGER, group_title TEXT, group_action_type INTEGER, cache_roomnames TEXT, cache_has_attachments INTEGER);
+            CREATE TABLE chat_message_join (chat_id INTEGER, message_id INTEGER, message_date INTEGER);
+            CREATE TABLE attachment (ROWID INTEGER PRIMARY KEY, guid TEXT, original_guid TEXT, created_date INTEGER, uti TEXT, mime_type TEXT, transfer_name TEXT, total_bytes INTEGER, transfer_state INTEGER, is_outgoing INTEGER, hide_attachment INTEGER, is_sticker INTEGER, filename TEXT);
+            CREATE TABLE message_attachment_join (message_id INTEGER, attachment_id INTEGER);
+            INSERT INTO handle VALUES (1, '+15555550100', 'iMessage', 'us'), (2, '+15555550100', 'SMS', 'us'), (3, '+15555550111', 'iMessage', 'us');
+            INSERT INTO chat VALUES (10, 'SMS;-;+15555550100', '+15555550100', 45, '', 'G-DM', 'OG-SMS', 'SMS', 0, 0, NULL);
+            INSERT INTO chat VALUES (11, 'iMessage;-;+15555550100', '+15555550100', 45, '', 'G-DM', 'G-DM', 'iMessage', 0, 0, NULL);
+            INSERT INTO chat VALUES (12, 'iMessage;-;+15555550111', '+15555550111', 45, '', '', '', 'iMessage', 0, 0, NULL);
+            INSERT INTO chat_handle_join VALUES (10, 2), (11, 1), (12, 3);
+            INSERT INTO message (ROWID, guid, text, handle_id, error, date, is_from_me, is_sent, service) VALUES
+                (100, 'dm-imsg', 'over iMessage', 1, 0, 700000000000000000, 1, 1, 'iMessage'),
+                (101, 'dm-sms', 'sent as text', 2, 0, 700000001000000000, 1, 1, 'SMS'),
+                (102, 'other', 'someone else', 3, 0, 700000002000000000, 0, 0, 'iMessage');
+            INSERT INTO chat_message_join VALUES (11, 100, 700000000000000000), (10, 101, 700000001000000000), (12, 102, 700000002000000000);
+            """
+        )
+        dconn.commit()
+        dconn.close()
+        dm_eng = BluePillEngine(
+            db_path=dm_db,
+            addressbook_glob=os.path.join(dm_dir, "none_*.abcddb"),
+            pinning_plist_path=os.path.join(dm_dir, "pins.plist"),
+            bb_config_db_path=os.path.join(dm_dir, "none_bb.db"),
+            password="dm-secret",
+            enable_background_daemons=False,
+        )
+        dm_eng._is_ephemeral = True
+        dm_eng._config_dir = dm_dir
+        dm_eng.chat_state_path = os.path.join(dm_dir, "chat_state.json")
+        dm_eng.pin_overrides_path = os.path.join(dm_dir, "pin_overrides.json")
+        dm_eng.local_contacts_path = os.path.join(dm_dir, "contacts.json")
+
+        dm_chats = dm_eng.query_chats(limit=20)
+        dm_by_guid = {c["guid"]: c for c in dm_chats}
+        assert len(dm_chats) == 2, dm_chats
+        assert "SMS;-;+15555550100" not in dm_by_guid, "the SMS split must fold into the iMessage chat"
+        merged_dm = dm_by_guid["iMessage;-;+15555550100"]
+        assert set(merged_dm["siblingChatGuids"]) == {"iMessage;-;+15555550100", "SMS;-;+15555550100"}, merged_dm
+        assert merged_dm["activeSendChatGuid"] == "iMessage;-;+15555550100", merged_dm
+        assert dm_by_guid["iMessage;-;+15555550111"]["siblingChatGuids"] == ["iMessage;-;+15555550111"], dm_by_guid
+        for dm_guid in ("iMessage;-;+15555550100", "SMS;-;+15555550100"):
+            dm_msgs = dm_eng.query_messages({"chatGuid": dm_guid, "limit": 10})
+            assert {m["guid"] for m in dm_msgs} == {"dm-imsg", "dm-sms"}, (dm_guid, dm_msgs)
+        assert dm_eng._resolve_active_send_chat_guid("SMS;-;+15555550100") == "iMessage;-;+15555550100"
+        assert dm_eng._resolve_active_send_chat_guid("iMessage;-;+15555550111") == "iMessage;-;+15555550111"
+
+        prev_handler_engine = BluePillHTTPHandler.engine
+        BluePillHTTPHandler.engine = dm_eng
+        dm_srv = FastThreadingHTTPServer(("127.0.0.1", 0), BluePillHTTPHandler)
+        dm_port = dm_srv.server_address[1]
+        threading.Thread(target=dm_srv.serve_forever, daemon=True).start()
+        try:
+            def _dm_query() -> Tuple[int, Dict[str, Any]]:
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{dm_port}/api/v1/message/query?password=dm-secret",
+                    data=json.dumps({"chatGuid": "iMessage;-;+15555550100", "limit": 5}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                try:
+                    with urllib.request.urlopen(req, timeout=5.0) as resp:
+                        return resp.status, json.loads(resp.read().decode("utf-8"))
+                except urllib.error.HTTPError as err:
+                    return err.code, json.loads(err.read().decode("utf-8"))
+
+            real_query_messages = dm_eng.query_messages
+
+            def _disk_full(*_a: Any, **_k: Any) -> Any:
+                raise sqlite3.OperationalError("database or disk is full")
+
+            def _boom(*_a: Any, **_k: Any) -> Any:
+                raise RuntimeError("selftest boom")
+
+            dm_eng.query_messages = _disk_full  # type: ignore[method-assign]
+            st_full, body_full = _dm_query()
+            assert st_full == 507 and body_full.get("error") == "mac_disk_full", (st_full, body_full)
+            dm_eng.query_messages = _boom  # type: ignore[method-assign]
+            st_boom, body_boom = _dm_query()
+            assert st_boom == 500 and body_boom.get("error") == "internal_error", (st_boom, body_boom)
+            with _LOG_LOCK:
+                recent_logs = "\n".join(list(LOG_RING)[-20:])
+            assert "selftest boom" in recent_logs and "Traceback" in recent_logs, recent_logs
+            dm_eng.query_messages = real_query_messages  # type: ignore[method-assign]
+            st_ok, body_ok = _dm_query()
+            assert st_ok == 200 and len(body_ok["data"]) == 2, (st_ok, body_ok)
+        finally:
+            dm_srv.shutdown()
+            dm_srv.server_close()
+            BluePillHTTPHandler.engine = prev_handler_engine
 
     # --- Selftest: #33 serviceName, #46 POST /api/v1/contact, #48 pin/unpin ---
     with tempfile.TemporaryDirectory() as feat_dir:
