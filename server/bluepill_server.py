@@ -14168,6 +14168,7 @@ class BluePillTunnelClient:
         self._send_lock = threading.Lock()
         self._sock: Optional[socket.socket] = None
         self._connected_at: Optional[float] = None
+        self._last_rx: float = 0.0
         self._supports_chunked_res: bool = False
         self._max_ws_bytes: int = 15_728_640
         self._executor = ThreadPoolExecutor(max_workers=16, thread_name_prefix="bp-relay-http")
@@ -14259,7 +14260,10 @@ class BluePillTunnelClient:
             sock.close()
             raise ConnectionError("Invalid Sec-WebSocket-Accept from server")
 
-        sock.settimeout(self.read_timeout if self.read_timeout > 0 else None)
+        # Keep tunnel socket in blocking mode so concurrent SSLSocket recv()/sendall()
+        # does not trigger macOS O_NONBLOCK EAGAIN (Errno 35). Read liveness is
+        # enforced by the last_rx watchdog in _heartbeat_loop().
+        sock.settimeout(None)
         if leftover:
             return _BufferedSocket(sock, bytes(leftover))  # type: ignore[return-value]
         return sock
@@ -14509,31 +14513,74 @@ class BluePillTunnelClient:
         except OSError as exc:
             self.logger.debug("[relay] Failed to send http_res %s: %s", req_id, exc)
 
-    def _heartbeat_loop(self, sock: socket.socket, conn_closed: threading.Event) -> None:
+    def _heartbeat_loop(
+        self,
+        sock: socket.socket,
+        conn_closed: threading.Event,
+        read_timed_out: Optional[threading.Event] = None,
+    ) -> None:
+        next_hb_at = 0.0
+        poll_interval = self.heartbeat_interval
+        if self.read_timeout > 0:
+            poll_interval = min(self.heartbeat_interval, max(0.05, self.read_timeout / 3.0))
         while not self._stop_event.is_set() and not conn_closed.is_set():
-            local_ok, server_version, latency_ms = self._probe_local()
-            hb = {
-                "type": "heartbeat",
-                "local_ok": local_ok,
-                "server_version": server_version or VERSION,
-                "latency_ms": latency_ms,
-            }
-            try:
-                self._send_json(sock, hb)
-            except OSError:
-                break
-            conn_closed.wait(self.heartbeat_interval)
+            now = time.monotonic()
+            if now >= next_hb_at:
+                local_ok, server_version, latency_ms = self._probe_local()
+                hb = {
+                    "type": "heartbeat",
+                    "local_ok": local_ok,
+                    "server_version": server_version or VERSION,
+                    "latency_ms": latency_ms,
+                }
+                try:
+                    self._send_json(sock, hb)
+                except OSError:
+                    break
+                next_hb_at = time.monotonic() + self.heartbeat_interval
+            if self.read_timeout > 0:
+                idle_s = time.monotonic() - self._last_rx
+                if idle_s >= self.read_timeout:
+                    self.logger.warning(
+                        "[relay] Tunnel read timeout (no frames received for %.1fs); closing socket to reconnect",
+                        idle_s,
+                    )
+                    if read_timed_out is not None:
+                        read_timed_out.set()
+                    try:
+                        sock.shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        pass
+                    try:
+                        sock.close()
+                    except OSError:
+                        pass
+                    break
+            wait_s = poll_interval
+            if self.read_timeout > 0:
+                now_after = time.monotonic()
+                remaining_rx = self.read_timeout - (now_after - self._last_rx)
+                remaining_hb = next_hb_at - now_after
+                wait_s = max(0.01, min(poll_interval, max(0.01, remaining_rx), max(0.01, remaining_hb)))
+            conn_closed.wait(wait_s)
 
     def run_once(self) -> None:
         self._connected_at = None
         sock = self._connect_ws()
-        self._connected_at = time.monotonic()
+        now = time.monotonic()
+        self._connected_at = now
+        self._last_rx = now
         self._sock = sock
         self._supports_chunked_res = False
         self._max_ws_bytes = 15_728_640
         self.logger.info("[relay] Connected to %s -> forwarding to %s", self.url, self.local_url)
         conn_closed = threading.Event()
-        hb_thread = threading.Thread(target=self._heartbeat_loop, args=(sock, conn_closed), daemon=True)
+        read_timed_out = threading.Event()
+        hb_thread = threading.Thread(
+            target=self._heartbeat_loop,
+            args=(sock, conn_closed, read_timed_out),
+            daemon=True,
+        )
         hb_thread.start()
 
         fragments: List[bytes] = []
@@ -14541,6 +14588,7 @@ class BluePillTunnelClient:
         try:
             while not self._stop_event.is_set():
                 fin, opcode, payload = decode_ws_frame(sock)
+                self._last_rx = time.monotonic()
                 if opcode == WS_OPCODE_PING:
                     with self._send_lock:
                         sock.sendall(encode_ws_frame(payload, opcode=WS_OPCODE_PONG, mask=True))
@@ -14577,6 +14625,10 @@ class BluePillTunnelClient:
                             self._supports_chunked_res = bool(msg.get("supports_chunked_res", False))
                             if isinstance(msg.get("max_ws_bytes"), int) and msg["max_ws_bytes"] > 0:
                                 self._max_ws_bytes = int(msg["max_ws_bytes"])
+        except (EOFError, OSError):
+            if read_timed_out.is_set() and not self._stop_event.is_set():
+                raise TimeoutError("Relay tunnel read timeout") from None
+            raise
         finally:
             conn_closed.set()
             self._sock = None
@@ -20359,13 +20411,26 @@ const collectText = (el) => [el.textContent || '', ...(el.children || []).map(co
 
         ho_srv_t = threading.Thread(target=_ho_ws_srv, daemon=True)
         ho_srv_t.start()
+        ho_log = logging.getLogger("bluepill-selftest-quiet")
+        ho_log.setLevel(logging.CRITICAL + 1)
+        ho_log.propagate = False
         ho_cli = BluePillTunnelClient(
             url=f"ws://127.0.0.1:{ho_port}/tunnel/connect",
             token="t",
             local_url="http://127.0.0.1:1",
             heartbeat_interval=60.0,
             read_timeout=0.25,
+            logger=ho_log,
         )
+        observed_timeouts: List[Optional[float]] = []
+        orig_connect_ws = ho_cli._connect_ws
+
+        def _tracked_connect_ws(timeout_s: float = 15.0) -> socket.socket:
+            s = orig_connect_ws(timeout_s=timeout_s)
+            observed_timeouts.append(s.gettimeout())
+            return s
+
+        ho_cli._connect_ws = _tracked_connect_ws  # type: ignore[method-assign]
         ho_exc: List[BaseException] = []
 
         def _ho_run() -> None:
@@ -20378,6 +20443,9 @@ const collectText = (el) => [el.textContent || '', ...(el.children || []).map(co
         try:
             ho_cli_t.start()
             ho_cli_t.join(timeout=2.5)
+            assert observed_timeouts == [None], (
+                f"Expected blocking tunnel socket (gettimeout() is None) to avoid macOS EAGAIN, got {observed_timeouts!r}"
+            )
             assert not ho_cli_t.is_alive(), "run_once() hung on half-open/silent peer instead of timing out"
             assert ho_exc and isinstance(ho_exc[0], TimeoutError), f"Expected TimeoutError, got {ho_exc!r}"
         finally:
