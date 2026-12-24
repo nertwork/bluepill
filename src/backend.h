@@ -863,7 +863,7 @@ public:
         m_lastSoundPresetPlayed.clear();
     }
     void registerNotificationIdForTest(uint notifId, const QString &chatGuid = QString()) {
-        if (notifId > 0) m_notificationChatMap.insert(notifId, chatGuid);
+        recordNotificationChatMapping(notifId, chatGuid);
     }
     bool hasNotificationIdForTest(uint notifId) const { return m_notificationChatMap.contains(notifId); }
     QString lastNotifiedChatGuidForTest() const { return m_lastNotifiedChatGuid; }
@@ -1325,6 +1325,7 @@ private:
     quint64 m_serverUpdatePollGen = 0;
     quint64 m_clientUpdateGen = 0;
     bool effectiveNoNewPrivs() const;
+    void recordNotificationChatMapping(uint notifId, const QString &chatGuid);
     LinuxTerminalLaunchEnv currentLinuxTerminalLaunchEnv() const;
     ClientUpdateEnv currentClientUpdateEnv() const;
     void downloadVerifiedClientPackage(const QString &assetUrl,
@@ -1585,6 +1586,7 @@ private:
     bool m_trayLastWindowClosedHooked = false;
     QPointer<QLocalServer> m_singleInstanceServer;
     QHash<uint32_t, QString> m_notificationChatMap;
+    QList<uint32_t> m_notificationIdOrder;
     QString m_lastNotifiedChatGuid;
     bool m_dbusNotifConnected = false;
     std::unique_ptr<QTemporaryDir> m_pasteTempDir;

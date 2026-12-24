@@ -1098,6 +1098,23 @@ Backend::~Backend() {
         }
         proc->deleteLater();
     }
+    for (QProcess *childProc : findChildren<QProcess *>(QString(), Qt::FindDirectChildrenOnly)) {
+        childProc->disconnect(this);
+        if (childProc->objectName() == QStringLiteral("linuxUpdateTerminal") &&
+            childProc->state() != QProcess::NotRunning) {
+            // Intentionally detached so an interactive sudo package upgrade can outlive the app.
+            childProc->setParent(nullptr);
+            continue;
+        }
+        if (childProc->state() != QProcess::NotRunning) {
+            childProc->kill();
+            if (!childProc->waitForFinished(500) && childProc->state() != QProcess::NotRunning) {
+                childProc->setParent(nullptr);
+                connect(childProc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished),
+                        childProc, &QObject::deleteLater);
+            }
+        }
+    }
     if (!m_currentVoiceRecordingPath.isEmpty()) {
         QFile::remove(m_currentVoiceRecordingPath);
         m_currentVoiceRecordingPath.clear();
@@ -4389,6 +4406,7 @@ void Backend::launchLinuxCommandInTerminal(const QString &shellCmd,
     emit updateStateChanged();
 
     auto *termProc = new QProcess(this);
+    termProc->setObjectName(QStringLiteral("linuxUpdateTerminal"));
     auto *pollTimer = new QTimer(this);
     auto startClock = std::make_shared<QElapsedTimer>();
     startClock->start();
@@ -4396,8 +4414,11 @@ void Backend::launchLinuxCommandInTerminal(const QString &shellCmd,
     auto ticks = std::make_shared<int>(0);
 
     // Never deleteLater() a running QProcess; clean it up only once it finishes or fails to start.
+    // Capture doneDir on termProc so detaching on Backend teardown keeps doneFile valid until exit.
     connect(termProc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished),
-            termProc, &QObject::deleteLater);
+            termProc, [termProc, doneDir](int, QProcess::ExitStatus) {
+                termProc->deleteLater();
+            });
     connect(termProc, &QProcess::errorOccurred, termProc, [termProc](QProcess::ProcessError err) {
         if (err == QProcess::FailedToStart) {
             termProc->deleteLater();
@@ -17410,7 +17431,9 @@ void Backend::onDbusNotificationActionInvoked(uint notifId, const QString &actio
 
 void Backend::onDbusNotificationClosed(uint notifId, uint reason) {
     Q_UNUSED(reason);
-    m_notificationChatMap.remove(notifId);
+    if (m_notificationChatMap.remove(notifId) > 0) {
+        m_notificationIdOrder.removeOne(notifId);
+    }
 }
 
 void Backend::handleNotificationActivated(uint notifId) {
@@ -17422,6 +17445,7 @@ void Backend::handleNotificationActivated(uint notifId) {
     }
     const QString chatGuid = it.value();
     m_notificationChatMap.erase(it);
+    m_notificationIdOrder.removeOne(notifId);
     if (!chatGuid.isEmpty()) {
         selectChat(chatGuid);
     }
@@ -17484,12 +17508,7 @@ void Backend::showDesktopNotification(const QString &title, const QString &body,
                             return;
                         }
                         const uint notifId = reply.value();
-                        if (notifId > 0) {
-                            if (m_notificationChatMap.size() > 200) {
-                                m_notificationChatMap.clear();
-                            }
-                            m_notificationChatMap.insert(notifId, chatGuid);
-                        }
+                        recordNotificationChatMapping(notifId, chatGuid);
                     });
             return;
         }
@@ -17497,6 +17516,23 @@ void Backend::showDesktopNotification(const QString &title, const QString &body,
 #endif
     sendNotifyFallback();
 #endif
+}
+
+void Backend::recordNotificationChatMapping(uint notifId, const QString &chatGuid) {
+    if (notifId == 0) return;
+    if (m_notificationChatMap.contains(notifId)) {
+        m_notificationIdOrder.removeOne(notifId);
+    } else {
+        while (m_notificationChatMap.size() >= 200 && !m_notificationIdOrder.isEmpty()) {
+            const uint32_t oldestId = m_notificationIdOrder.takeFirst();
+            m_notificationChatMap.remove(oldestId);
+        }
+        while (m_notificationChatMap.size() >= 200) {
+            m_notificationChatMap.erase(m_notificationChatMap.begin());
+        }
+    }
+    m_notificationChatMap.insert(notifId, chatGuid);
+    m_notificationIdOrder.append(notifId);
 }
 
 void Backend::sendTestNotification() {

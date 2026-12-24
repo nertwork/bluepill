@@ -12670,11 +12670,49 @@ private slots:
             env.terminalPath = fakeTerm;
             b.setLinuxTerminalLaunchEnvOverrideForTest(env);
 
-            const QString failCmd = QStringLiteral("yay -S --noconfirm bluepill-bin; false");
+            const QString failCmd = QStringLiteral("sh -c 'exit 7'");
             b.launchLinuxCommandInTerminalForTest(failCmd, nullptr, QStringLiteral("Updating..."));
             QTRY_COMPARE_WITH_TIMEOUT(b.clientUpdateApplyingForTest(), false, 5000);
             QCOMPARE(b.clientUpdateManualCommand(), failCmd);
             QVERIFY(b.updateStatusText().contains(QStringLiteral("exited with code"), Qt::CaseInsensitive));
+        }
+
+        // 3b. Destroying Backend while an interactive Linux update terminal is running detaches it cleanly
+        {
+            const QString detachTerm = tempDir.filePath(QStringLiteral("fake-term-detach.sh"));
+            const QString detachMarker = tempDir.filePath(QStringLiteral("detached.ok"));
+            {
+                QFile fd(detachTerm);
+                QVERIFY(fd.open(QIODevice::WriteOnly));
+                fd.write("#!/bin/sh\n"
+                         "while [ $# -gt 0 ]; do\n"
+                         "  if [ \"$1\" = \"-c\" ]; then shift; exec /bin/sh -c \"$1\" </dev/null; fi\n"
+                         "  shift\n"
+                         "done\n"
+                         "exit 1\n");
+                fd.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+            }
+            static QStringList termWarnings;
+            termWarnings.clear();
+            const QtMessageHandler prevHandler = qInstallMessageHandler([](QtMsgType, const QMessageLogContext &, const QString &msg) {
+                if (msg.contains(QStringLiteral("Destroyed while process"))) termWarnings.append(msg);
+            });
+            auto restoreHandler = qScopeGuard([prevHandler]() { qInstallMessageHandler(prevHandler); });
+            {
+                Backend bTerm(false);
+                bTerm.setStateFilePath(tempDir.filePath(QStringLiteral("state_nnp_term.json")));
+                bTerm.setConfigFilePath(tempDir.filePath(QStringLiteral("config_nnp_term.json")));
+                bTerm.setSuppressRestartForTest(true);
+                LinuxTerminalLaunchEnv env;
+                env.noNewPrivs = false;
+                env.terminalPath = detachTerm;
+                bTerm.setLinuxTerminalLaunchEnvOverrideForTest(env);
+                const QString slowOkCmd = QStringLiteral("sleep 0.35; printf 'detached' > '%1'").arg(detachMarker);
+                bTerm.launchLinuxCommandInTerminalForTest(slowOkCmd, nullptr, QStringLiteral("Updating detached..."));
+                QTest::qWait(40);
+            }
+            QVERIFY2(termWarnings.isEmpty(), qPrintable(termWarnings.join('\n')));
+            QTRY_VERIFY_WITH_TIMEOUT(QFileInfo::exists(detachMarker), 3000);
         }
 
         // 4. systemd-run wrapper exits 0 immediately while background terminal writes doneFile asynchronously
@@ -14854,6 +14892,20 @@ private slots:
         b.setWindowActive(false);
         b.notifyIncomingMessageForTest(chatA, QStringLiteral("Sender A"), QStringLiteral("Ping"));
         QCOMPARE(b.lastNotifiedChatGuidForTest(), chatA);
+
+        // Exceeding 200 tracked notifications evicts in FIFO insertion order (even across ID wrap/reuse)
+        for (uint nid = 1001; nid <= 1201; ++nid) {
+            b.registerNotificationIdForTest(nid, chatA);
+        }
+        QVERIFY(!b.hasNotificationIdForTest(1001));
+        QVERIFY(b.hasNotificationIdForTest(1002));
+        QVERIFY(b.hasNotificationIdForTest(1200));
+        QVERIFY(b.hasNotificationIdForTest(1201));
+        // Wrapped/lower ID inserted later stays retained while 1002 (oldest FIFO) is evicted
+        b.registerNotificationIdForTest(50, chatB);
+        QVERIFY(!b.hasNotificationIdForTest(1002));
+        QVERIFY(b.hasNotificationIdForTest(50));
+        QVERIFY(b.hasNotificationIdForTest(1201));
     }
 
     void testMinimizeToTrayPersistenceAndSingleInstance() {
@@ -16084,63 +16136,72 @@ private slots:
             QCOMPARE(f2.write(mp4IsomHdr), qint64(mp4IsomHdr.size()));
         }
 
-        Backend b(false);
-        b.setStateFilePath(tempDir.filePath(QStringLiteral("state_video.json")));
-        b.setConfigFilePath(tempDir.filePath(QStringLiteral("config_video.json")));
-        b.setSuppressDesktopBrowserOpenForTest(true);
-        b.indexCachedAttachmentsOnDiskForTest();
-
-        const QString cachedMovUrl = b.cachedAttachmentUrl(QStringLiteral("vidguid000000001"));
-        const QString cachedMp4Url = b.cachedAttachmentUrl(QStringLiteral("vidguid000000002"));
-        QVERIFY(cachedMovUrl.endsWith(QStringLiteral(".mov")));
-        QVERIFY(!cachedMovUrl.endsWith(QStringLiteral(".jpg")));
-        QVERIFY(cachedMp4Url.endsWith(QStringLiteral(".mp4")));
-        const QString posterUrl = b.attachmentPosterUrl(QStringLiteral("vidguid000000001"));
-        QVERIFY(posterUrl.endsWith(QStringLiteral(".poster.jpg")));
-        QVERIFY(!posterUrl.contains(QStringLiteral("password=")));
-        QVERIFY(!b.attachmentPosterUrl(QStringLiteral("uncached-vid-guid")).contains(QStringLiteral("password=")));
-        QCOMPARE(b.attachmentStreamUrl(QStringLiteral("vidguid000000001"), QStringLiteral("clip.mov")), cachedMovUrl);
-
-        // 5. openAttachment() on uncached video triggers download + pending open and keeps .mp4 intact
-        QTcpServer mockServer;
-        QVERIFY(mockServer.listen(QHostAddress::LocalHost, 0));
-        int downloadRequests = 0;
-        QObject::connect(&mockServer, &QTcpServer::newConnection, &mockServer, [&]() {
-            while (QTcpSocket *sock = mockServer.nextPendingConnection()) {
-                QObject::connect(sock, &QTcpSocket::readyRead, sock, [&, sock]() {
-                    const QByteArray req = sock->readAll();
-                    if (req.contains("/api/v1/attachment/vid-open-1/download")) {
-                        ++downloadRequests;
-                        QByteArray resp = "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: " +
-                                          QByteArray::number(mp4IsomHdr.size()) +
-                                          "\r\nConnection: close\r\n\r\n" + mp4IsomHdr;
-                        sock->write(resp);
-                    } else {
-                        const QByteArray body = R"({"status":200,"data":[]})";
-                        QByteArray resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " +
-                                          QByteArray::number(body.size()) +
-                                          "\r\nConnection: close\r\n\r\n" + body;
-                        sock->write(resp);
-                    }
-                    sock->flush();
-                    sock->disconnectFromHost();
-                });
-                QObject::connect(sock, &QTcpSocket::disconnected, sock, &QObject::deleteLater);
-            }
+        static QStringList procDestroyWarnings;
+        procDestroyWarnings.clear();
+        const QtMessageHandler prevProcWarn = qInstallMessageHandler([](QtMsgType, const QMessageLogContext &, const QString &msg) {
+            if (msg.contains(QStringLiteral("Destroyed while process"))) procDestroyWarnings.append(msg);
         });
+        auto restoreProcWarn = qScopeGuard([prevProcWarn]() { qInstallMessageHandler(prevProcWarn); });
+        {
+            Backend b(false);
+            b.setStateFilePath(tempDir.filePath(QStringLiteral("state_video.json")));
+            b.setConfigFilePath(tempDir.filePath(QStringLiteral("config_video.json")));
+            b.setSuppressDesktopBrowserOpenForTest(true);
+            b.indexCachedAttachmentsOnDiskForTest();
 
-        b.saveServerConfig(QStringLiteral("http://127.0.0.1:%1").arg(mockServer.serverPort()),
-                           QString(),
-                           QStringLiteral("test-pass"));
-        QSignalSpy readySpy(&b, &Backend::attachmentReady);
-        b.openAttachment(QStringLiteral("vid-open-1"), QStringLiteral("sample.mp4"));
-        QCOMPARE(b.pendingOpenAttachmentGuidForTest(), QStringLiteral("vid-open-1"));
-        QTRY_VERIFY_WITH_TIMEOUT(readySpy.count() >= 1, 5000);
-        QVERIFY(downloadRequests >= 1);
-        const QString readyUrl = readySpy.last().at(1).toString();
-        QVERIFY(readyUrl.endsWith(QStringLiteral("sample.mp4")));
-        QVERIFY(!readyUrl.endsWith(QStringLiteral(".jpg")));
-        QVERIFY(b.pendingOpenAttachmentGuidForTest().isEmpty());
+            const QString cachedMovUrl = b.cachedAttachmentUrl(QStringLiteral("vidguid000000001"));
+            const QString cachedMp4Url = b.cachedAttachmentUrl(QStringLiteral("vidguid000000002"));
+            QVERIFY(cachedMovUrl.endsWith(QStringLiteral(".mov")));
+            QVERIFY(!cachedMovUrl.endsWith(QStringLiteral(".jpg")));
+            QVERIFY(cachedMp4Url.endsWith(QStringLiteral(".mp4")));
+            const QString posterUrl = b.attachmentPosterUrl(QStringLiteral("vidguid000000001"));
+            QVERIFY(posterUrl.endsWith(QStringLiteral(".poster.jpg")));
+            QVERIFY(!posterUrl.contains(QStringLiteral("password=")));
+            QVERIFY(!b.attachmentPosterUrl(QStringLiteral("uncached-vid-guid")).contains(QStringLiteral("password=")));
+            QCOMPARE(b.attachmentStreamUrl(QStringLiteral("vidguid000000001"), QStringLiteral("clip.mov")), cachedMovUrl);
+
+            // 5. openAttachment() on uncached video triggers download + pending open and keeps .mp4 intact
+            QTcpServer mockServer;
+            QVERIFY(mockServer.listen(QHostAddress::LocalHost, 0));
+            int downloadRequests = 0;
+            QObject::connect(&mockServer, &QTcpServer::newConnection, &mockServer, [&]() {
+                while (QTcpSocket *sock = mockServer.nextPendingConnection()) {
+                    QObject::connect(sock, &QTcpSocket::readyRead, sock, [&, sock]() {
+                        const QByteArray req = sock->readAll();
+                        if (req.contains("/api/v1/attachment/vid-open-1/download")) {
+                            ++downloadRequests;
+                            QByteArray resp = "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: " +
+                                              QByteArray::number(mp4IsomHdr.size()) +
+                                              "\r\nConnection: close\r\n\r\n" + mp4IsomHdr;
+                            sock->write(resp);
+                        } else {
+                            const QByteArray body = R"({"status":200,"data":[]})";
+                            QByteArray resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " +
+                                              QByteArray::number(body.size()) +
+                                              "\r\nConnection: close\r\n\r\n" + body;
+                            sock->write(resp);
+                        }
+                        sock->flush();
+                        sock->disconnectFromHost();
+                    });
+                    QObject::connect(sock, &QTcpSocket::disconnected, sock, &QObject::deleteLater);
+                }
+            });
+
+            b.saveServerConfig(QStringLiteral("http://127.0.0.1:%1").arg(mockServer.serverPort()),
+                               QString(),
+                               QStringLiteral("test-pass"));
+            QSignalSpy readySpy(&b, &Backend::attachmentReady);
+            b.openAttachment(QStringLiteral("vid-open-1"), QStringLiteral("sample.mp4"));
+            QCOMPARE(b.pendingOpenAttachmentGuidForTest(), QStringLiteral("vid-open-1"));
+            QTRY_VERIFY_WITH_TIMEOUT(readySpy.count() >= 1, 5000);
+            QVERIFY(downloadRequests >= 1);
+            const QString readyUrl = readySpy.last().at(1).toString();
+            QVERIFY(readyUrl.endsWith(QStringLiteral("sample.mp4")));
+            QVERIFY(!readyUrl.endsWith(QStringLiteral(".jpg")));
+            QVERIFY(b.pendingOpenAttachmentGuidForTest().isEmpty());
+        }
+        QVERIFY2(procDestroyWarnings.isEmpty(), qPrintable(procDestroyWarnings.join('\n')));
     }
 
     void testIcloudPhotoDeleteAndUiComponents() {
