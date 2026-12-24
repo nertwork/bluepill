@@ -14580,10 +14580,18 @@ private slots:
         QCOMPARE(raiseSpy.count(), 2);
         QVERIFY(!b.hasNotificationIdForTest(102));
 
-        // Unknown notification ID still raises window without changing selection
+        // Unknown notification ID (e.g. another app's D-Bus ActionInvoked broadcast) must not raise BluePill
         b.handleNotificationActivated(999);
         QCOMPARE(b.selectedChatGuid(), chatB);
+        QCOMPARE(raiseSpy.count(), 2);
+
+        // Known BluePill notification without a chat GUID (e.g. test notification) raises without changing selection
+        b.registerNotificationIdForTest(103);
+        QVERIFY(b.hasNotificationIdForTest(103));
+        b.handleNotificationActivated(103);
+        QCOMPARE(b.selectedChatGuid(), chatB);
         QCOMPARE(raiseSpy.count(), 3);
+        QVERIFY(!b.hasNotificationIdForTest(103));
 
         // Incoming notification records m_lastNotifiedChatGuid
         b.selectChat(chatB);

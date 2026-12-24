@@ -17329,7 +17329,14 @@ void Backend::onDbusNotificationClosed(uint notifId, uint reason) {
 }
 
 void Backend::handleNotificationActivated(uint notifId) {
-    const QString chatGuid = m_notificationChatMap.take(notifId);
+    // org.freedesktop.Notifications.ActionInvoked is a broadcast signal across
+    // all desktop notifications; ignore IDs that BluePill did not emit.
+    const auto it = m_notificationChatMap.find(notifId);
+    if (it == m_notificationChatMap.end()) {
+        return;
+    }
+    const QString chatGuid = it.value();
+    m_notificationChatMap.erase(it);
     if (!chatGuid.isEmpty()) {
         selectChat(chatGuid);
     }
@@ -17392,7 +17399,7 @@ void Backend::showDesktopNotification(const QString &title, const QString &body,
                             return;
                         }
                         const uint notifId = reply.value();
-                        if (notifId > 0 && !chatGuid.isEmpty()) {
+                        if (notifId > 0) {
                             if (m_notificationChatMap.size() > 200) {
                                 m_notificationChatMap.clear();
                             }

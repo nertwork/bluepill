@@ -862,8 +862,8 @@ public:
         m_soundPlayCountForTest = 0;
         m_lastSoundPresetPlayed.clear();
     }
-    void registerNotificationIdForTest(uint notifId, const QString &chatGuid) {
-        if (notifId > 0 && !chatGuid.isEmpty()) m_notificationChatMap.insert(notifId, chatGuid);
+    void registerNotificationIdForTest(uint notifId, const QString &chatGuid = QString()) {
+        if (notifId > 0) m_notificationChatMap.insert(notifId, chatGuid);
     }
     bool hasNotificationIdForTest(uint notifId) const { return m_notificationChatMap.contains(notifId); }
     QString lastNotifiedChatGuidForTest() const { return m_lastNotifiedChatGuid; }
