@@ -15630,21 +15630,39 @@ static bool isAnimatedOrGifImage(const QString &absLocalPath, const QFileInfo &f
     QFile f(absLocalPath);
     if (f.open(QIODevice::ReadOnly)) {
         const QByteArray head = f.read(4096);
-        f.close();
         if (head.startsWith("GIF87a") || head.startsWith("GIF89a")) {
             return true;
         }
         if (head.size() >= 16 && head.startsWith("RIFF") && head.mid(8, 4) == "WEBP") {
+            if (head.size() >= 21 && head.mid(12, 4) == "VP8X" &&
+                (static_cast<quint8>(head.at(20)) & 0x02u) != 0u) {
+                return true;
+            }
             const QByteArray webpBody = head.mid(12);
             if (webpBody.contains("ANIM") || webpBody.contains("ANMF")) {
                 return true;
             }
         }
         if (head.startsWith("\x89PNG\r\n\x1a\n")) {
-            const qsizetype actlPos = head.indexOf("acTL");
-            const qsizetype idatPos = head.indexOf("IDAT");
-            if (actlPos >= 0 && (idatPos < 0 || actlPos < idatPos)) {
-                return true;
+            f.seek(8);
+            for (int chunkIdx = 0; chunkIdx < 64; ++chunkIdx) {
+                const QByteArray chdr = f.read(8);
+                if (chdr.size() < 8) break;
+                const quint32 clen =
+                    (static_cast<quint32>(static_cast<quint8>(chdr.at(0))) << 24) |
+                    (static_cast<quint32>(static_cast<quint8>(chdr.at(1))) << 16) |
+                    (static_cast<quint32>(static_cast<quint8>(chdr.at(2))) << 8) |
+                    static_cast<quint32>(static_cast<quint8>(chdr.at(3)));
+                const QByteArray ctype = chdr.mid(4, 4);
+                if (ctype == "acTL") {
+                    return true;
+                }
+                if (ctype == "IDAT" || ctype == "IEND") {
+                    return false;
+                }
+                if (!f.seek(f.pos() + static_cast<qint64>(clen) + 4)) {
+                    break;
+                }
             }
         }
     }
