@@ -22,6 +22,7 @@
 #include <QBuffer>
 #include <QImageReader>
 #include <QImageWriter>
+#include <QPainter>
 #include <QLocalSocket>
 #include <QProcessEnvironment>
 #include <QScopeGuard>
@@ -15588,11 +15589,170 @@ QString Backend::pasteClipboardImageToTempFile() {
     return QString();
 }
 
+namespace {
+struct PreparedImageUpload {
+    QString uploadPath;
+    QString displayFileName;
+    QString mimeType;
+    bool wasResized = false;
+};
+
+static QByteArray encodeImageAsJpeg(const QImage &src, int quality) {
+    if (src.isNull() || src.width() <= 0 || src.height() <= 0) return QByteArray();
+    QImage toEncode = src;
+    if (toEncode.hasAlphaChannel()) {
+        QImage rgb(toEncode.size(), QImage::Format_RGB32);
+        if (rgb.isNull()) return QByteArray();
+        rgb.fill(Qt::white);
+        QPainter painter;
+        if (!painter.begin(&rgb)) return QByteArray();
+        painter.drawImage(0, 0, toEncode);
+        painter.end();
+        toEncode = std::move(rgb);
+    } else if (toEncode.format() != QImage::Format_RGB32 && toEncode.format() != QImage::Format_RGB888) {
+        toEncode = toEncode.convertToFormat(QImage::Format_RGB32);
+        if (toEncode.isNull()) return QByteArray();
+    }
+    QByteArray out;
+    QBuffer buf(&out);
+    if (!buf.open(QIODevice::WriteOnly)) return QByteArray();
+    QImageWriter writer(&buf, QByteArrayLiteral("jpeg"));
+    writer.setQuality(qBound(25, quality, 95));
+    if (!writer.write(toEncode)) return QByteArray();
+    return out;
+}
+
+static bool isAnimatedOrGifImage(const QString &absLocalPath, const QFileInfo &fi, const QString &origMimeType) {
+    if (origMimeType.compare(QStringLiteral("image/gif"), Qt::CaseInsensitive) == 0 ||
+        fi.suffix().compare(QStringLiteral("gif"), Qt::CaseInsensitive) == 0) {
+        return true;
+    }
+    QFile f(absLocalPath);
+    if (f.open(QIODevice::ReadOnly)) {
+        const QByteArray head = f.read(4096);
+        f.close();
+        if (head.startsWith("GIF87a") || head.startsWith("GIF89a")) {
+            return true;
+        }
+        if (head.size() >= 16 && head.startsWith("RIFF") && head.mid(8, 4) == "WEBP") {
+            const QByteArray webpBody = head.mid(12);
+            if (webpBody.contains("ANIM") || webpBody.contains("ANMF")) {
+                return true;
+            }
+        }
+        if (head.startsWith("\x89PNG\r\n\x1a\n")) {
+            const qsizetype actlPos = head.indexOf("acTL");
+            const qsizetype idatPos = head.indexOf("IDAT");
+            if (actlPos >= 0 && (idatPos < 0 || actlPos < idatPos)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static void pruneResizedUploadsDir(const QString &resizedDir) {
+    QDir dir(resizedDir);
+    if (!dir.exists()) return;
+    const QFileInfoList entries = dir.entryInfoList(QDir::Files | QDir::NoSymLinks, QDir::Time);
+    const QDateTime cutoff = QDateTime::currentDateTimeUtc().addSecs(-24 * 3600);
+    for (qsizetype i = 0; i < entries.size(); ++i) {
+        if (i >= 32 || entries.at(i).lastModified().toUTC() < cutoff) {
+            QFile::remove(entries.at(i).absoluteFilePath());
+        }
+    }
+}
+
+static PreparedImageUpload prepareImageForUpload(const QString &absLocalPath,
+                                                 const QString &origFileName,
+                                                 const QString &origMimeType,
+                                                 qint64 maxBytes,
+                                                 const QString &cacheBaseDir) {
+    PreparedImageUpload res;
+    res.uploadPath = absLocalPath;
+    res.displayFileName = origFileName;
+    res.mimeType = origMimeType;
+    res.wasResized = false;
+
+    QFileInfo fi(absLocalPath);
+    if (!fi.exists() || !fi.isFile() || maxBytes <= 0 || fi.size() <= maxBytes) {
+        return res;
+    }
+    if (isAnimatedOrGifImage(absLocalPath, fi, origMimeType)) {
+        return res;
+    }
+
+    QImageReader reader(absLocalPath);
+    reader.setAutoTransform(true);
+    if (reader.supportsAnimation() && reader.imageCount() > 1) {
+        return res;
+    }
+    const QImage img = reader.read();
+    if (img.isNull() || img.width() <= 0 || img.height() <= 0) {
+        return res;
+    }
+
+    const int origLongEdge = qMax(img.width(), img.height());
+    const QList<int> dimSteps{0, 4096, 3072, 2560, 2048, 1600, 1280, 960, 640, 480, 320};
+    const QList<int> qualitySteps{88, 78, 68, 56, 44, 34};
+
+    QByteArray bestBytes;
+    bool foundUnderCap = false;
+    for (int maxDim : dimSteps) {
+        if (maxDim > 0 && maxDim >= origLongEdge) continue;
+        QImage candidate = (maxDim > 0)
+                               ? img.scaled(maxDim, maxDim, Qt::KeepAspectRatio, Qt::SmoothTransformation)
+                               : img;
+        if (candidate.isNull()) continue;
+        for (int q : qualitySteps) {
+            const QByteArray encoded = encodeImageAsJpeg(candidate, q);
+            if (encoded.isEmpty()) continue;
+            if (bestBytes.isEmpty() || encoded.size() < bestBytes.size()) {
+                bestBytes = encoded;
+            }
+            if (encoded.size() <= maxBytes) {
+                bestBytes = encoded;
+                foundUnderCap = true;
+                break;
+            }
+        }
+        if (foundUnderCap) break;
+    }
+
+    if (bestBytes.isEmpty() || bestBytes.size() >= fi.size()) {
+        return res;
+    }
+
+    const QString resizedDir = cacheBaseDir + QStringLiteral("/resized_uploads");
+    QDir().mkpath(resizedDir);
+    pruneResizedUploadsDir(resizedDir);
+    const QString stem = sanitizeCacheComponent(fi.completeBaseName(), 80);
+    const QString outFileName = (stem.isEmpty() ? QStringLiteral("image") : stem) + QStringLiteral(".jpg");
+    const QString uniq = QUuid::createUuid().toString(QUuid::WithoutBraces).left(12);
+    const QString outPath = resizedDir + QLatin1Char('/') + uniq + QLatin1Char('_') + outFileName;
+    if (!isPathWithinDir(outPath, resizedDir) || !writePrivateFileAtomically(outPath, bestBytes)) {
+        return res;
+    }
+
+    res.uploadPath = outPath;
+    res.displayFileName = outFileName;
+    res.mimeType = QStringLiteral("image/jpeg");
+    res.wasResized = true;
+    return res;
+}
+} // namespace
+
 bool Backend::sendAttachment(const QString &chatGuid, const QString &filePath, const QString &caption) {
     return sendAttachmentInternal(chatGuid, filePath, caption, false);
 }
 
-bool Backend::sendAttachmentInternal(const QString &chatGuid, const QString &filePath, const QString &caption, bool ownedVoiceRecording, const QString &sendChatGuidOverride) {
+bool Backend::sendAttachmentInternal(const QString &chatGuid,
+                                     const QString &filePath,
+                                     const QString &caption,
+                                     bool ownedVoiceRecording,
+                                     const QString &sendChatGuidOverride,
+                                     qint64 maxImageBytesOverride,
+                                     bool isResizeRetry) {
     const QString cleanCaption = caption.trimmed();
     if (chatGuid.isEmpty() || filePath.trimmed().isEmpty()) {
         if (!cleanCaption.isEmpty()) {
@@ -15610,22 +15770,21 @@ bool Backend::sendAttachmentInternal(const QString &chatGuid, const QString &fil
         emit attachmentSendRejected(canonicalGuid, QStringList{filePath}, cleanCaption);
         return false;
     }
-    const QString absLocalPath = fi.absoluteFilePath();
+    const QString originalAbsLocalPath = fi.absoluteFilePath();
     {
-        QFile readProbe(absLocalPath);
+        QFile readProbe(originalAbsLocalPath);
         if (!readProbe.open(QIODevice::ReadOnly)) {
             emit toastMessage(QStringLiteral("⚠ Attachment file could not be read"));
-            emit attachmentSendRejected(canonicalGuid, QStringList{absLocalPath}, cleanCaption);
+            emit attachmentSendRejected(canonicalGuid, QStringList{originalAbsLocalPath}, cleanCaption);
             return false;
         }
     }
     if (!m_demoMode && (m_serverUrl.isEmpty() || !buildApiUrl(QStringLiteral("/api/v1/message/attachment")).isValid())) {
         emit toastMessage(QStringLiteral("⚠ Relay server not ready; attachment kept in composer"));
-        emit attachmentSendRejected(canonicalGuid, QStringList{absLocalPath}, cleanCaption);
+        emit attachmentSendRejected(canonicalGuid, QStringList{originalAbsLocalPath}, cleanCaption);
         return false;
     }
     const QString tempGuid = QStringLiteral("temp-att-") + QUuid::createUuid().toString(QUuid::WithoutBraces);
-    const QString localUrl = QUrl::fromLocalFile(absLocalPath).toString();
     const bool isImg = isImageMimeOrExt(QString(), fi.fileName());
     const bool isAud = !isImg && isAudioAttachment(QString(), fi.fileName());
     const QString extLower = fi.suffix().toLower();
@@ -15647,16 +15806,39 @@ bool Backend::sendAttachmentInternal(const QString &chatGuid, const QString &fil
         else if (extLower == QStringLiteral("amr")) mimeType = QStringLiteral("audio/amr");
         else mimeType = QStringLiteral("audio/wav");
     }
+
+    QString absLocalPath = originalAbsLocalPath;
+    QString uploadFileName = fi.fileName();
+    bool wasResized = false;
+    const qint64 effectiveMaxImageBytes = (maxImageBytesOverride > 0) ? maxImageBytesOverride : m_maxImageUploadBytes;
+    if (isImg && fi.size() > effectiveMaxImageBytes) {
+        const PreparedImageUpload prepared = prepareImageForUpload(
+            originalAbsLocalPath,
+            fi.fileName(),
+            mimeType,
+            effectiveMaxImageBytes,
+            effectiveHomePath() + QStringLiteral("/.cache/imsg"));
+        if (prepared.wasResized) {
+            absLocalPath = prepared.uploadPath;
+            uploadFileName = prepared.displayFileName;
+            mimeType = prepared.mimeType;
+            wasResized = true;
+            qInfo() << "[attachment] Auto-resized oversized image" << fi.fileName()
+                    << "from" << fi.size() << "bytes to" << QFileInfo(absLocalPath).size() << "bytes";
+        }
+    }
+    const qint64 uploadFileSize = QFileInfo(absLocalPath).size();
+    const QString localUrl = QUrl::fromLocalFile(absLocalPath).toString();
     int durationSeconds = isAud ? wavDurationSeconds(absLocalPath) : 0;
     if (isAud && durationSeconds <= 0 && m_voiceRecordingSeconds > 0) {
         durationSeconds = m_voiceRecordingSeconds;
     }
-    const QVariantList waveformBars = isAud ? computeAudioFileWaveformBars(absLocalPath, fi.fileName(), 28) : QVariantList();
+    const QVariantList waveformBars = isAud ? computeAudioFileWaveformBars(absLocalPath, uploadFileName, 28) : QVariantList();
     insertCachedAttachmentPath(m_attachmentPaths, tempGuid, absLocalPath);
     const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
     QVariantMap attMap{
         {QStringLiteral("guid"), tempGuid},
-        {QStringLiteral("name"), fi.fileName()},
+        {QStringLiteral("name"), uploadFileName},
         {QStringLiteral("mimeType"), mimeType},
         {QStringLiteral("localUrl"), localUrl},
         {QStringLiteral("sourceUrl"), localUrl},
@@ -15679,8 +15861,9 @@ bool Backend::sendAttachmentInternal(const QString &chatGuid, const QString &fil
     optimistic.insert(QStringLiteral("hasImageAttachment"), isImg);
     optimistic.insert(QStringLiteral("hasFileAttachment"), !isImg);
     optimistic.insert(QStringLiteral("attachmentGuid"), tempGuid);
-    optimistic.insert(QStringLiteral("attachmentName"), fi.fileName());
+    optimistic.insert(QStringLiteral("attachmentName"), uploadFileName);
     optimistic.insert(QStringLiteral("attachmentLocalUrl"), localUrl);
+    optimistic.insert(QStringLiteral("originalLocalPath"), originalAbsLocalPath);
     optimistic.insert(QStringLiteral("attachments"), QVariantList{attMap});
     if (isImg) {
         optimistic.insert(QStringLiteral("imageAttachments"), QVariantList{attMap});
@@ -15703,7 +15886,7 @@ bool Backend::sendAttachmentInternal(const QString &chatGuid, const QString &fil
     for (ChatEntry &c : m_chats) {
         if (c.guid == canonicalGuid) {
             c.lastMessagePreview = caption.trimmed().isEmpty()
-                                       ? (isImg ? QStringLiteral("📷 Photo") : (isAud ? QStringLiteral("🎤 Voice Memo") : (QStringLiteral("📎 ") + fi.fileName())))
+                                       ? (isImg ? QStringLiteral("📷 Photo") : (isAud ? QStringLiteral("🎤 Voice Memo") : (QStringLiteral("📎 ") + uploadFileName)))
                                        : caption.trimmed();
             c.lastMessageDate = nowMs;
             c.relativeTime = QStringLiteral("now");
@@ -15714,7 +15897,11 @@ bool Backend::sendAttachmentInternal(const QString &chatGuid, const QString &fil
     }
     sortChats();
     emit chatsChanged();
-    emit toastMessage(isAud ? QStringLiteral("🎤 Sending voice memo...") : QStringLiteral("📎 Sending %1...").arg(fi.fileName()));
+    emit toastMessage(isAud
+                          ? QStringLiteral("🎤 Sending voice memo...")
+                          : (wasResized
+                                 ? QStringLiteral("📎 Resized & sending %1...").arg(uploadFileName)
+                                 : QStringLiteral("📎 Sending %1...").arg(uploadFileName)));
     if (m_demoMode) {
         if (m_demoChatMessages.contains(canonicalGuid)) {
             m_demoChatMessages[canonicalGuid].append(optimistic);
@@ -15734,7 +15921,7 @@ bool Backend::sendAttachmentInternal(const QString &chatGuid, const QString &fil
     };
     addTextPart("chatGuid", sendChatGuid);
     addTextPart("tempGuid", tempGuid);
-    addTextPart("name", fi.fileName());
+    addTextPart("name", uploadFileName);
     addTextPart("method", QStringLiteral("private-api"));
     if (!cleanCaption.isEmpty()) addTextPart("message", cleanCaption);
     QFile *file = new QFile(absLocalPath, multiPart);
@@ -15768,12 +15955,12 @@ bool Backend::sendAttachmentInternal(const QString &chatGuid, const QString &fil
         }
         recordFailedOptimisticMessage(canonicalGuid, failedCopy);
         emit toastMessage(QStringLiteral("⚠ Failed to read attachment"));
-        emit attachmentSendRejected(canonicalGuid, QStringList{absLocalPath}, cleanCaption);
+        emit attachmentSendRejected(canonicalGuid, QStringList{originalAbsLocalPath}, cleanCaption);
         return false;
     }
     QHttpPart filePart;
     filePart.setHeader(QNetworkRequest::ContentDispositionHeader,
-                       QVariant(QStringLiteral("form-data; name=\"attachment\"; filename=\"%1\"").arg(fi.fileName())));
+                       QVariant(QStringLiteral("form-data; name=\"attachment\"; filename=\"%1\"").arg(uploadFileName)));
     filePart.setBodyDevice(file);
     multiPart->append(filePart);
     QNetworkRequest req(buildApiUrl(QStringLiteral("/api/v1/message/attachment")));
@@ -15784,7 +15971,7 @@ bool Backend::sendAttachmentInternal(const QString &chatGuid, const QString &fil
     QPointer<QFile> uploadFile(file);
     QNetworkReply *reply = m_sendNam.post(req, multiPart);
     multiPart->setParent(reply);
-    connect(reply, &QNetworkReply::finished, this, [this, reply, uploadFile, canonicalGuid, tempGuid, nowMs, absLocalPath, mimeType, durationSeconds, waveformBars, trimmedCaption, isAud, ownedVoiceRecording, optimistic]() {
+    connect(reply, &QNetworkReply::finished, this, [this, reply, uploadFile, canonicalGuid, tempGuid, nowMs, absLocalPath, originalAbsLocalPath, uploadFileSize, effectiveMaxImageBytes, mimeType, durationSeconds, waveformBars, trimmedCaption, isImg, isAud, ownedVoiceRecording, sendChatGuidOverride, isResizeRetry, optimistic]() {
         if (uploadFile && uploadFile->isOpen()) {
             uploadFile->close();
         }
@@ -16146,6 +16333,24 @@ bool Backend::sendAttachmentInternal(const QString &chatGuid, const QString &fil
                 loadChatMessages(canonicalGuid);
             }
         } else {
+            const int httpStatus = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+            if (isImg && !isResizeRetry && httpStatus == 413 && uploadFileSize > 16 * 1024) {
+                const qint64 smallerCap = qMax<qint64>(16 * 1024, qMin(uploadFileSize / 2, effectiveMaxImageBytes / 2));
+                if (smallerCap < uploadFileSize) {
+                    if (canonicalGuid == m_selectedChatGuid) {
+                        for (int i = m_messages.size() - 1; i >= 0; --i) {
+                            if (m_messages[i].toMap().value(QStringLiteral("guid")).toString() == tempGuid) {
+                                m_messages.removeAt(i);
+                                emit messagesChanged();
+                                break;
+                            }
+                        }
+                    }
+                    emit toastMessage(QStringLiteral("📎 Image too large for relay — resizing and retrying..."));
+                    sendAttachmentInternal(canonicalGuid, originalAbsLocalPath, trimmedCaption, ownedVoiceRecording, sendChatGuidOverride, smallerCap, true);
+                    return;
+                }
+            }
             markAttachmentFailed();
         }
     });

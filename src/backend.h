@@ -1003,6 +1003,8 @@ public:
     void setTailscaleRelaysForTest(const QVariantList &relays) { setTailscaleScanState(relays, QStringLiteral("done"), false); }
     quint64 serverEndpointGenerationForTest() const { return m_serverEndpointGeneration; }
     bool supportsBatchMessageGuidInQueryForTest() const { return m_supportsBatchMessageGuidInQuery; }
+    void setMaxImageUploadBytesForTest(qint64 bytes) { m_maxImageUploadBytes = qMax<qint64>(1024, bytes); }
+    qint64 maxImageUploadBytesForTest() const { return m_maxImageUploadBytes; }
     bool isExpiredPendingDeliveryForTest(const QString &msgGuid) const { return m_expiredPendingDeliveryGuids.contains(msgGuid); }
     QJsonObject cachedMessageForTest(const QString &chatGuid, const QString &msgGuid) const {
         return m_chatMessagesCache.value(chatGuid).value(msgGuid);
@@ -1142,7 +1144,7 @@ private:
     void applyVideoPosterPath(const QString &attachmentGuid, const QString &posterPath);
     void pumpAttachmentDownloadQueue();
     void sendMessageInternal(const QString &chatGuid, const QString &text, const QString &replyToGuid, const QString &effectId, const QString &sendChatGuidOverride = QString());
-    bool sendAttachmentInternal(const QString &chatGuid, const QString &filePath, const QString &caption, bool ownedVoiceRecording, const QString &sendChatGuidOverride = QString());
+    bool sendAttachmentInternal(const QString &chatGuid, const QString &filePath, const QString &caption, bool ownedVoiceRecording, const QString &sendChatGuidOverride = QString(), qint64 maxImageBytesOverride = -1, bool isResizeRetry = false);
     void recordFailedOptimisticMessage(const QString &canonicalGuid, const QVariantMap &failedMsg);
     void removeFailedOptimisticMessage(const QString &canonicalGuid, const QString &failedGuid);
     QString resolveMergedOutgoingReceiptAndPending(const QString &canonicalGuid, const QString &realGuid, const QJsonObject &fallbackObj, int *outErrCode = nullptr);
@@ -1489,6 +1491,7 @@ private:
     QHash<QString, QVariantList> m_failedOptimisticMessages;
     QSet<QString> m_retriedMessageGuids;
     QStringList m_retriedMessageGuidOrder;
+    qint64 m_maxImageUploadBytes = 10LL * 1024LL * 1024LL;
     ChatListModel m_chatListModel;
     MessageListModel m_messageListModel;
     QHash<QString, QVariantList> m_demoChatMessages;

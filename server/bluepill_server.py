@@ -6468,6 +6468,177 @@ end run
                 pass
         return abs_file_path, default_mime
 
+    MAX_OUTBOUND_IMAGE_BYTES = 10 * 1024 * 1024
+
+    @staticmethod
+    def _is_animated_image_file(abs_file_path: str, mime_type: str) -> bool:
+        if mime_type == "image/gif" or abs_file_path.lower().endswith(".gif"):
+            return True
+        try:
+            with open(abs_file_path, "rb") as fh:
+                head = fh.read(4096)
+        except OSError:
+            return False
+        if head.startswith((b"GIF87a", b"GIF89a")):
+            return True
+        if len(head) >= 16 and head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+            if b"ANIM" in head[12:] or b"ANMF" in head[12:]:
+                return True
+        if head.startswith(b"\x89PNG\r\n\x1a\n"):
+            actl = head.find(b"acTL")
+            idat = head.find(b"IDAT")
+            if actl != -1 and (idat == -1 or actl < idat):
+                return True
+        return False
+
+    def _resize_outbound_image_if_needed(
+        self, abs_file_path: str, target_dir: str, safe_name: str, mime_type: str
+    ) -> Tuple[str, str]:
+        cap = int(getattr(self, "_max_outbound_image_bytes", self.MAX_OUTBOUND_IMAGE_BYTES) or self.MAX_OUTBOUND_IMAGE_BYTES)
+        if cap <= 0 or not mime_type.startswith("image/") or self._is_animated_image_file(abs_file_path, mime_type):
+            return abs_file_path, mime_type
+        try:
+            orig_size = os.path.getsize(abs_file_path)
+        except OSError:
+            return abs_file_path, mime_type
+        if orig_size <= cap:
+            return abs_file_path, mime_type
+
+        base_name = re.sub(r"[^A-Za-z0-9._-]", "_", os.path.basename(safe_name or ""))
+        stem = (os.path.splitext(base_name)[0].lstrip(".") or "image")[:80]
+        real_target_dir = os.path.realpath(target_dir)
+        out_path = os.path.join(real_target_dir, f"{stem}_resized.jpg")
+        tmp_cand = os.path.join(real_target_dir, f".{stem}_cand.jpg")
+        try:
+            if os.path.commonpath([real_target_dir, os.path.abspath(out_path)]) != real_target_dir:
+                return abs_file_path, mime_type
+            if os.path.commonpath([real_target_dir, os.path.abspath(tmp_cand)]) != real_target_dir:
+                return abs_file_path, mime_type
+        except ValueError:
+            return abs_file_path, mime_type
+
+        dim_steps = (4096, 3072, 2560, 2048, 1600, 1280, 960, 640, 480)
+        quality_steps = (88, 78, 68, 56, 44)
+        best_path = ""
+        best_size = orig_size
+        accepted_out_path = False
+
+        def _try_accept(cand_path: str) -> bool:
+            nonlocal best_path, best_size
+            try:
+                sz = os.path.getsize(cand_path)
+            except OSError:
+                return False
+            if sz <= 0 or sz >= orig_size:
+                return False
+            if sz < best_size or (sz <= cap and (not best_path or best_size > cap)):
+                try:
+                    shutil.copyfile(cand_path, out_path)
+                    best_path = out_path
+                    best_size = sz
+                except OSError:
+                    return False
+            return bool(best_path == out_path and best_size <= cap)
+
+        try:
+            # 1) macOS built-in sips
+            if sys.platform == "darwin" and shutil.which("sips"):
+                for dim in dim_steps:
+                    for qual in quality_steps:
+                        try:
+                            res = subprocess.run(
+                                [
+                                    "sips",
+                                    "-s", "format", "jpeg",
+                                    "-s", "formatOptions", str(qual),
+                                    "-Z", str(dim),
+                                    abs_file_path,
+                                    "--out", tmp_cand,
+                                ],
+                                capture_output=True,
+                                timeout=20,
+                            )
+                            if res.returncode == 0 and _try_accept(tmp_cand):
+                                self.logger.info(
+                                    "[attachment] Auto-resized oversized image %s (%d -> %d bytes) via sips",
+                                    safe_name, orig_size, best_size,
+                                )
+                                accepted_out_path = True
+                                return best_path, "image/jpeg"
+                        except Exception:
+                            pass
+
+            # 2) Pillow (if installed)
+            try:
+                from PIL import Image, ImageOps  # type: ignore
+                with Image.open(abs_file_path) as raw_im:
+                    if getattr(raw_im, "is_animated", False) and getattr(raw_im, "n_frames", 1) > 1:
+                        return abs_file_path, mime_type
+                    im = ImageOps.exif_transpose(raw_im)
+                    if im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info):
+                        bg = Image.new("RGB", im.size, (255, 255, 255))
+                        rgba = im.convert("RGBA")
+                        bg.paste(rgba, mask=rgba.split()[-1])
+                        im = bg
+                    elif im.mode != "RGB":
+                        im = im.convert("RGB")
+                    for dim in dim_steps:
+                        work = im.copy()
+                        work.thumbnail((dim, dim))
+                        for qual in quality_steps:
+                            work.save(tmp_cand, format="JPEG", quality=qual, optimize=True)
+                            if _try_accept(tmp_cand):
+                                self.logger.info(
+                                    "[attachment] Auto-resized oversized image %s (%d -> %d bytes) via Pillow",
+                                    safe_name, orig_size, best_size,
+                                )
+                                accepted_out_path = True
+                                return best_path, "image/jpeg"
+            except Exception:
+                pass
+
+            # 3) ffmpeg fallback
+            ffmpeg_bin = shutil.which("ffmpeg")
+            if ffmpeg_bin:
+                for dim in dim_steps:
+                    for qv in (3, 5, 8, 12, 18):
+                        try:
+                            res = subprocess.run(
+                                [
+                                    ffmpeg_bin,
+                                    "-y",
+                                    "-loglevel", "error",
+                                    "-i", abs_file_path,
+                                    "-frames:v", "1",
+                                    "-vf", f"scale='min(iw,{dim})':'min(ih,{dim})':force_original_aspect_ratio=decrease",
+                                    "-q:v", str(qv),
+                                    tmp_cand,
+                                ],
+                                capture_output=True,
+                                timeout=20,
+                            )
+                            if res.returncode == 0 and _try_accept(tmp_cand):
+                                self.logger.info(
+                                    "[attachment] Auto-resized oversized image %s (%d -> %d bytes) via ffmpeg",
+                                    safe_name, orig_size, best_size,
+                                )
+                                accepted_out_path = True
+                                return best_path, "image/jpeg"
+                        except Exception:
+                            pass
+            if best_path:
+                accepted_out_path = True
+                return best_path, "image/jpeg"
+        finally:
+            for cleanup_p in (tmp_cand,) + (() if accepted_out_path else (out_path,)):
+                try:
+                    if os.path.exists(cleanup_p):
+                        os.remove(cleanup_p)
+                except OSError:
+                    pass
+
+        return abs_file_path, mime_type
+
     def _dispatch_attachment_caption_once(
         self,
         chat_guid: str,
@@ -6853,6 +7024,10 @@ end run
         helper_file_path = abs_file_path
         if is_aud_att and ext_lower == ".wav":
             helper_file_path, mime_type = self._transcode_outbound_wav(
+                abs_file_path, target_dir, safe_name, mime_type
+            )
+        elif mime_type.startswith("image/"):
+            helper_file_path, mime_type = self._resize_outbound_image_if_needed(
                 abs_file_path, target_dir, safe_name, mime_type
             )
 
@@ -14311,7 +14486,8 @@ def encode_ws_frame(payload: bytes, opcode: int = WS_OPCODE_TEXT, mask: bool = T
     return bytes(header) + payload
 
 
-MAX_WS_FRAME_BYTES = 16 * 1024 * 1024
+MAX_WS_FRAME_BYTES = 32 * 1024 * 1024
+DEFAULT_MAX_WS_BYTES = 31_457_280
 
 
 class _BufferedSocket:
@@ -14342,8 +14518,9 @@ def _ws_recv_exact(sock: Any, n: int) -> bytes:
     return bytes(buf)
 
 
-def decode_ws_frame(sock: Any) -> Tuple[bool, int, bytes]:
+def decode_ws_frame(sock: Any, max_frame_bytes: Optional[int] = None) -> Tuple[bool, int, bytes]:
     """Read and decode one RFC 6455 WebSocket frame from a connected socket."""
+    frame_limit = MAX_WS_FRAME_BYTES if (max_frame_bytes is None or max_frame_bytes <= 0) else int(max_frame_bytes)
     b1, b2 = _ws_recv_exact(sock, 2)
     fin = bool(b1 & 0x80)
     opcode = b1 & 0x0F
@@ -14353,8 +14530,8 @@ def decode_ws_frame(sock: Any) -> Tuple[bool, int, bytes]:
         (length,) = struct.unpack("!H", _ws_recv_exact(sock, 2))
     elif length == 127:
         (length,) = struct.unpack("!Q", _ws_recv_exact(sock, 8))
-    if length > MAX_WS_FRAME_BYTES:
-        raise ValueError(f"WebSocket frame length {length} exceeds maximum {MAX_WS_FRAME_BYTES}")
+    if length > frame_limit:
+        raise ValueError(f"WebSocket frame length {length} exceeds maximum {frame_limit}")
     mask_key = _ws_recv_exact(sock, 4) if masked else b""
     payload = _ws_recv_exact(sock, length) if length else b""
     if masked:
@@ -14407,7 +14584,7 @@ class BluePillTunnelClient:
         self._connected_at: Optional[float] = None
         self._last_rx: float = 0.0
         self._supports_chunked_res: bool = False
-        self._max_ws_bytes: int = 15_728_640
+        self._max_ws_bytes: int = DEFAULT_MAX_WS_BYTES
         self._executor = ThreadPoolExecutor(max_workers=16, thread_name_prefix="bp-relay-http")
 
     def stop(self) -> None:
@@ -14809,7 +14986,7 @@ class BluePillTunnelClient:
         self._last_rx = now
         self._sock = sock
         self._supports_chunked_res = False
-        self._max_ws_bytes = 15_728_640
+        self._max_ws_bytes = DEFAULT_MAX_WS_BYTES
         self.logger.info("[relay] Connected to %s -> forwarding to %s", self.url, self.local_url)
         conn_closed = threading.Event()
         read_timed_out = threading.Event()
@@ -14824,7 +15001,8 @@ class BluePillTunnelClient:
         fragment_bytes = 0
         try:
             while not self._stop_event.is_set():
-                fin, opcode, payload = decode_ws_frame(sock)
+                ws_frame_limit = max(MAX_WS_FRAME_BYTES, int(self._max_ws_bytes))
+                fin, opcode, payload = decode_ws_frame(sock, max_frame_bytes=ws_frame_limit)
                 self._last_rx = time.monotonic()
                 if opcode == WS_OPCODE_PING:
                     with self._send_lock:
@@ -14840,9 +15018,9 @@ class BluePillTunnelClient:
                     elif opcode == WS_OPCODE_CONT and not fragments:
                         continue
                     fragment_bytes += len(payload)
-                    if fragment_bytes > MAX_WS_FRAME_BYTES or len(fragments) >= 1024:
+                    if fragment_bytes > ws_frame_limit or len(fragments) >= 1024:
                         raise ValueError(
-                            f"Fragmented WebSocket message exceeds maximum {MAX_WS_FRAME_BYTES} bytes"
+                            f"Fragmented WebSocket message exceeds maximum {ws_frame_limit} bytes"
                         )
                     fragments.append(payload)
                     if not fin:
@@ -18694,6 +18872,65 @@ const collectText = (el) => [el.textContent || '', ...(el.children || []).map(co
             if os.path.exists(tmp_db_path):
                 os.remove(tmp_db_path)
 
+        # Verify MAX_WS_FRAME_BYTES is doubled (32 MiB) and decode_ws_frame accepts >16 MiB frames
+        assert MAX_WS_FRAME_BYTES == 32 * 1024 * 1024, f"Expected 32 MiB MAX_WS_FRAME_BYTES, got {MAX_WS_FRAME_BYTES}"
+        assert DEFAULT_MAX_WS_BYTES == 31_457_280, f"Expected 30 MiB DEFAULT_MAX_WS_BYTES, got {DEFAULT_MAX_WS_BYTES}"
+
+        class _MemSock:
+            def __init__(self, data: bytes) -> None:
+                self._mv = memoryview(data)
+                self._pos = 0
+
+            def recv(self, n: int) -> bytes:
+                if self._pos >= len(self._mv):
+                    return b""
+                chunk = bytes(self._mv[self._pos : self._pos + n])
+                self._pos += len(chunk)
+                return chunk
+
+        big_ws_len = 17 * 1024 * 1024
+        big_ws_frame = encode_ws_frame(b"a" * big_ws_len, opcode=WS_OPCODE_TEXT, mask=False)
+        fin_big, op_big, payload_big = decode_ws_frame(_MemSock(big_ws_frame))
+        assert fin_big and op_big == WS_OPCODE_TEXT and len(payload_big) == big_ws_len, (
+            f"Expected >16 MiB WS frame to decode cleanly, got len={len(payload_big)}"
+        )
+
+        # Verify _resize_outbound_image_if_needed preserves animated WebP / APNG / GIF and sanitizes path traversal
+        with tempfile.TemporaryDirectory(prefix="bp-img-resize-test-") as rdir:
+            anim_webp = os.path.join(rdir, "anim.webp")
+            with open(anim_webp, "wb") as wf:
+                wf.write(b"RIFF\x20\x00\x00\x00WEBPVP8X\x0a\x00\x00\x00\x02\x00\x00\x00ANIM" + b"\x00" * 4096)
+            assert engine._is_animated_image_file(anim_webp, "image/webp") is True
+            old_cap = getattr(engine, "_max_outbound_image_bytes", None)
+            try:
+                engine._max_outbound_image_bytes = 512
+                rp, rm = engine._resize_outbound_image_if_needed(anim_webp, rdir, "../../evil.webp", "image/webp")
+                assert rp == anim_webp and rm == "image/webp", f"Animated WebP must bypass resize: {rp}, {rm}"
+                apng_path = os.path.join(rdir, "anim.png")
+                with open(apng_path, "wb") as pf:
+                    pf.write(b"\x89PNG\r\n\x1a\n\x00\x00\x00\x08acTL\x00\x00\x00\x02IDAT" + b"\x00" * 4096)
+                assert engine._is_animated_image_file(apng_path, "image/png") is True
+                rp2, rm2 = engine._resize_outbound_image_if_needed(apng_path, rdir, "../apng.png", "image/png")
+                assert rp2 == apng_path and rm2 == "image/png"
+                # Also exercise static image resize + orphan-free path containment when Pillow or ffmpeg is present
+                try:
+                    from PIL import Image as _PilImg  # type: ignore
+                    static_png = os.path.join(rdir, "big_static.png")
+                    _im = _PilImg.frombytes("RGB", (512, 512), os.urandom(512 * 512 * 3))
+                    _im.save(static_png, format="PNG")
+                    engine._max_outbound_image_bytes = 64 * 1024
+                    rp3, rm3 = engine._resize_outbound_image_if_needed(static_png, rdir, "../../big_static.png", "image/png")
+                    assert rm3 == "image/jpeg" and os.path.dirname(os.path.realpath(rp3)) == os.path.realpath(rdir)
+                    assert os.path.getsize(rp3) < os.path.getsize(static_png)
+                except ImportError:
+                    pass
+            finally:
+                if old_cap is None:
+                    if hasattr(engine, "_max_outbound_image_bytes"):
+                        delattr(engine, "_max_outbound_image_bytes")
+                else:
+                    engine._max_outbound_image_bytes = old_cap
+
         # Verify unencoded semicolons in chat GUIDs (e.g. from reverse proxies / FastAPI) are NOT truncated
         raw_del_req = urllib.request.Request(
             f"http://127.0.0.1:{port}/api/v1/chat/iMessage;+;selftestgroup1?password=selftest-secret",
@@ -20861,7 +21098,7 @@ const collectText = (el) => [el.textContent || '', ...(el.children || []).map(co
                     f"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {acc}\r\n\r\n".encode("ascii")
                 )
                 decode_ws_frame(conn)
-                chunk = b"A" * (9 * 1024 * 1024)
+                chunk = b"A" * (MAX_WS_FRAME_BYTES // 2 + 1024 * 1024)
                 f1 = bytearray(encode_ws_frame(chunk, opcode=WS_OPCODE_TEXT, mask=False))
                 f1[0] &= 0x7F  # fin=0
                 f2 = encode_ws_frame(chunk, opcode=WS_OPCODE_CONT, mask=False)
