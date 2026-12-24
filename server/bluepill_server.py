@@ -722,6 +722,10 @@ class SocketIOSession:
             return ["2"]
 
 
+# CLI --selftest only: scopes all selftest BluePillEngine temp dirs so ~/.config/bluepill is never touched.
+_SELFTEST_EPHEMERAL_ROOT: Optional[str] = None
+
+
 class BluePillEngine:
     """Core database, Private API (:45670), & macOS integration engine for BluePill Server."""
 
@@ -734,6 +738,7 @@ class BluePillEngine:
         password: str = "",
         helper_port: int = 45670,
         enable_background_daemons: bool = True,
+        is_ephemeral: Optional[bool] = None,
     ) -> None:
         self.db_path = os.path.expanduser(db_path or "~/Library/Messages/chat.db")
         self.addressbook_glob = os.path.expanduser(
@@ -747,7 +752,12 @@ class BluePillEngine:
             bb_config_db_path or "~/Library/Application Support/bluebubbles-server/config.db"
         )
         self.helper_port = helper_port
-        is_ephemeral = str(db_path or "").startswith("/nonexistent")
+        resolved_ephemeral = (
+            bool(is_ephemeral)
+            if is_ephemeral is not None
+            else (str(db_path or "").startswith("/nonexistent") or _SELFTEST_EPHEMERAL_ROOT is not None)
+        )
+        is_ephemeral = resolved_ephemeral
         self._is_ephemeral: bool = is_ephemeral
         self._server_cfg_lock = threading.Lock()
         self.server_config_path: Optional[str] = (
@@ -815,7 +825,7 @@ class BluePillEngine:
         self.deleted_chat_guids: set[str] = set()
         self.deleted_message_guids: set[str] = set()
         self._config_dir: str = (
-            tempfile.mkdtemp(prefix="bluepill_ephemeral_")
+            tempfile.mkdtemp(prefix="bluepill_ephemeral_", dir=_SELFTEST_EPHEMERAL_ROOT)
             if is_ephemeral
             else os.path.expanduser("~/.config/bluepill")
         )
@@ -5544,6 +5554,10 @@ end run
                 pass
 
         if method_req != "apple-script":
+            try:
+                self._tx_local.last_state = ""
+            except Exception:
+                pass
             ok, helper_chat_guid = self._send_helper_payload_with_tx(
                 "create-chat",
                 {"addresses": clean_addrs, "service": service},
@@ -7218,6 +7232,10 @@ end run
             # parseReactionType: returns 0 and causes Messages.app to send the quoted text as a message.
             helper_payload["emoji"] = assoc_emoji
             helper_payload["isRemoved"] = assoc_type == 3006
+            try:
+                self._tx_local.last_state = ""
+            except Exception:
+                pass
             dispatched, _ = self._send_helper_payload_with_tx(
                 "send-emoji-reaction", helper_payload, wait_timeout=2.0
             )
@@ -7329,6 +7347,10 @@ end run
         # Recorded before dispatch: after a timeout only a *newer* edit/retract date
         # counts, so an earlier edit can't confirm this one
         before = self._message_action_date(action, data.get("messageGuid", ""))
+        try:
+            self._tx_local.last_state = ""
+        except Exception:
+            pass
         sent, _ = self._send_helper_payload_with_tx(action, data, wait_timeout=3.0)
         state = getattr(self._tx_local, "last_state", "")
         if state == "disconnected":
@@ -16133,6 +16155,24 @@ def run_stdio_loop(engine: BluePillEngine) -> int:
 
 
 def run_selftest(engine: BluePillEngine) -> int:
+    global _SELFTEST_EPHEMERAL_ROOT
+    prev_root = _SELFTEST_EPHEMERAL_ROOT
+    try:
+        with tempfile.TemporaryDirectory(prefix="bluepill_selftest_root_") as st_root:
+            _SELFTEST_EPHEMERAL_ROOT = st_root
+            try:
+                return _run_selftest_impl(engine)
+            finally:
+                _SELFTEST_EPHEMERAL_ROOT = prev_root
+    finally:
+        if getattr(engine, "_is_ephemeral", False) and getattr(engine, "_config_dir", ""):
+            shutil.rmtree(engine._config_dir, ignore_errors=True)
+
+
+def _run_selftest_impl(engine: BluePillEngine) -> int:
+    assert getattr(engine, "_is_ephemeral", False) is True and engine.deleted_state_path is None, (
+        f"Top-level selftest engine must be ephemeral: {getattr(engine, '_is_ephemeral', None)} {engine.deleted_state_path}"
+    )
     sample_ts = epoch_ms_to_apple_ns(1700000000000)
     roundtrip = apple_ts_to_epoch_ms(sample_ts)
     assert abs(roundtrip - 1700000000000) < 1000, "Apple timestamp roundtrip failed"
@@ -20948,14 +20988,31 @@ const collectText = (el) => [el.textContent || '', ...(el.children || []).map(co
         del_bcast.clear()
         del_res = del_eng.delete_message("iMessage;-;+15555550191", "del-api-6")
         assert del_res.get("deleted") is True
+        assert del_eng._is_ephemeral is True and del_eng.deleted_state_path is None and del_eng.scheduled_messages_path is None, (
+            f"Selftest engine must be ephemeral and never point at ~/.config/bluepill: "
+            f"ephemeral={del_eng._is_ephemeral} del={del_eng.deleted_state_path} sched={del_eng.scheduled_messages_path}"
+        )
         assert any(
             ev == "message-deleted" and pl.get("guid") == "del-api-6" and pl.get("chatGuid") == "iMessage;-;+15555550191"
             for ev, pl in del_bcast
         ), del_bcast
         del_bcast.clear()
+        # Simulate darwin delete_message leaving stale _tx_local.last_state = "disconnected" on the same thread (#166)
+        del_eng._tx_local.last_state = "disconnected"
         del_eng._send_helper_payload_with_tx = lambda act, data, wait_timeout=0.8: (True, "tx-unsend")
         st_u, _, err_u = del_eng.unsend_message("unsend-api-7", {"chatGuid": "iMessage;-;+15555550191"})
         assert st_u == 200, f"Expected 200 on unsend_message, got {st_u} {err_u}"
+        del_eng._tx_local.last_state = "disconnected"
+        st_ed, _, err_ed = del_eng.edit_message(
+            "unsend-api-7", {"chatGuid": "iMessage;-;+15555550191", "editedMessage": "updated after stale tx"}
+        )
+        assert st_ed == 200, f"Expected 200 on edit_message after stale _tx_local, got {st_ed} {err_ed}"
+        del_eng._tx_local.last_state = "timeout"
+        rx_stale = del_eng.send_reaction(
+            {"chatGuid": "iMessage;-;+15555550191", "selectedMessageGuid": "unsend-api-7", "reaction": "🔥"}
+        )
+        assert rx_stale.get("associatedMessageEmoji") == "🔥", rx_stale
+        assert getattr(del_eng._tx_local, "last_state", "") == "", getattr(del_eng._tx_local, "last_state", "")
         assert any(
             ev == "message-deleted" and pl.get("guid") == "unsend-api-7" and pl.get("chatGuid") == "iMessage;-;+15555550191"
             for ev, pl in del_bcast
@@ -23352,10 +23409,12 @@ def main() -> int:
             "version",
         )
     )
+    is_selftest = bool(args.selftest or args.command == "selftest")
     engine = BluePillEngine(
         db_path=args.db_path or None,
         password=args.password,
         enable_background_daemons=is_serve,
+        is_ephemeral=True if is_selftest else None,
     )
     if any(
         (
@@ -23408,7 +23467,7 @@ def main() -> int:
         )
         return 0 if totals["failed"] == 0 else 1
 
-    if args.selftest or args.command == "selftest":
+    if is_selftest:
         return run_selftest(engine)
 
     if args.command == "init":
