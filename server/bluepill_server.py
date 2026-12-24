@@ -3718,6 +3718,24 @@ end run
         return s.lower()
 
     @classmethod
+    def _norm_group_participant_key(cls, ident: str) -> str:
+        s = (ident or "").strip()
+        if not s:
+            return ""
+        if "@" in s or any(ch.isalpha() for ch in s):
+            return s.lower()
+        digits = re.sub(r"\D", "", s)
+        if not digits:
+            return s.lower()
+        if s.startswith("+"):
+            return f"+{digits}"
+        if len(digits) == 10:
+            return f"+1{digits}"
+        if len(digits) == 11 and digits.startswith("1"):
+            return f"+{digits}"
+        return f"+{digits}" if len(digits) >= 7 else digits
+
+    @classmethod
     def _chat_merge_key(
         cls,
         chat_row: Any,
@@ -5356,7 +5374,8 @@ end run
             except Exception:
                 pass
             return False
-        target = chat_guid.split(";-;")[-1] if ";-;" in chat_guid else chat_guid
+        is_one_to_one = ";-;" in chat_guid
+        target = chat_guid.split(";-;")[-1] if is_one_to_one else ""
         service_type = "SMS" if chat_guid.startswith("SMS;") else "iMessage"
         script_lines = [
             'on run argv',
@@ -5376,7 +5395,10 @@ end run
             '      if targetMessage is not "" then',
             '        send targetMessage to targetChat',
             '      end if',
-            '    on error',
+            '    on error errMsg number errNum',
+            '      if targetBuddy is "" then',
+            '        error errMsg number errNum',
+            '      end if',
             '      try',
             '        if targetService is "SMS" then',
             '          set targetAcct to account of (first chat whose id starts with "SMS;")',
@@ -5504,15 +5526,22 @@ end run
         if isinstance(raw_addrs, str):
             raw_addrs = [p.strip() for p in re.split(r"[,;]+", raw_addrs) if p.strip()]
         clean_addrs: List[str] = []
-        seen_lower: set[str] = set()
+        seen_norm: set[str] = set()
         for item in raw_addrs:
             addr = str(item or "").strip()
-            if addr and addr.lower() not in seen_lower:
-                seen_lower.add(addr.lower())
+            if not addr:
+                continue
+            norm_k = self._norm_group_participant_key(addr) or addr.lower()
+            if norm_k not in seen_norm:
+                seen_norm.add(norm_k)
                 clean_addrs.append(addr)
 
-        service = str(body.get("service") or "iMessage").strip() or "iMessage"
+        raw_service = str(body.get("service") or "").strip()
+        service = raw_service or "iMessage"
+        auto_service = bool(body.get("autoService")) if "autoService" in body else (not bool(raw_service))
         msg_text = str(body.get("message") or "").strip()
+        subject = str(body.get("subject") or "").strip()
+        temp_guid = str(body.get("tempGuid") or f"temp-{uuid.uuid4()}").strip()
         method_req = str(body.get("method") or "private-api").strip().lower()
         effect_id = self._normalize_effect_id(body.get("effectId") or body.get("expressiveSendStyleId") or "")
 
@@ -5537,67 +5566,243 @@ end run
                 "messages": sent_msgs,
             }
 
-        # Multi-recipient (2+): create group chat via Private API helper or AppleScript fallback
+        # Multi-recipient (2+): create group chat via Private API helper or AppleScript fallback.
+        # NOTE: BlueBubblesHelper.dylib's "create-chat" action resolves IMChat via chatForIMHandles:,
+        # sets mutData["chatGuid"] = [chat guid], and immediately calls sendMessage:transfers:...
+        # (defaulting to literal "TEMP" if data["message"] is nil!) and returns the sent MESSAGE UUID
+        # in "identifier" (NOT the chat GUID).
         chat_guid = ""
+        helper_msg_guid = ""
+        helper_create_err = ""
         used_group_applescript = False
+        used_helper_create_and_send = False
         helper_timed_out = False
         svc_prefix = f"{service};+;"
-        target_set = {a.lower() for a in clean_addrs}
+        target_norm_set = {self._norm_group_participant_key(a) or a.lower() for a in clean_addrs}
 
-        def _find_matching_group_guid(exclude_guids: Optional[set[str]] = None) -> str:
-            fallback_existing = ""
+        def _looks_like_chat_guid(val: str) -> bool:
+            return bool(val) and ((";+;" in val) or (";-;" in val))
+
+        def _resolve_chat_guid_for_message_guid(msg_guid: str) -> str:
+            clean_mg = (msg_guid or "").strip()
+            if not clean_mg or not os.path.exists(self.db_path):
+                return ""
             try:
-                for ch in self.query_chats(limit=50, offset=0, with_participants=True):
+                conn_mg = self._open_chat_db()
+                try:
+                    row_mg = conn_mg.execute(
+                        """
+                        SELECT c.guid
+                        FROM chat c
+                        JOIN chat_message_join cmj ON cmj.chat_id = c.ROWID
+                        JOIN message m ON m.ROWID = cmj.message_id
+                        WHERE m.guid = ?
+                        ORDER BY c.ROWID DESC
+                        LIMIT 1
+                        """,
+                        (clean_mg,),
+                    ).fetchone()
+                    if row_mg and row_mg[0]:
+                        return str(row_mg[0]).strip()
+                finally:
+                    conn_mg.close()
+            except Exception:
+                pass
+            return ""
+
+        def _find_matching_group_guid(
+            exclude_guids: Optional[set[str]] = None,
+            allow_any_service: bool = False,
+            allow_excluded_fallback: bool = True,
+        ) -> str:
+            fallback_existing = ""
+            any_svc_match = ""
+            try:
+                for ch in self.query_chats(limit=100, offset=0, with_participants=True):
                     cguid = str(ch.get("guid") or "")
-                    if not cguid.startswith(svc_prefix):
+                    if ";+;" not in cguid:
+                        continue
+                    if not allow_any_service and not cguid.startswith(svc_prefix):
                         continue
                     parts = {
-                        str(p.get("address") or "").strip().lower()
+                        self._norm_group_participant_key(str(p.get("address") or "").strip())
+                        or str(p.get("address") or "").strip().lower()
                         for p in (ch.get("participants") or [])
                         if p.get("address")
                     }
-                    if parts == target_set:
+                    if parts == target_norm_set:
                         if exclude_guids and cguid in exclude_guids:
-                            if not fallback_existing:
-                                fallback_existing = cguid
+                            if allow_excluded_fallback:
+                                if cguid.startswith(svc_prefix) and not fallback_existing:
+                                    fallback_existing = cguid
+                                elif not any_svc_match:
+                                    any_svc_match = cguid
                             continue
-                        return cguid
+                        if cguid.startswith(svc_prefix):
+                            return cguid
+                        if not any_svc_match:
+                            any_svc_match = cguid
             except Exception:
                 pass
-            return fallback_existing
+            if any_svc_match:
+                return any_svc_match
+            if allow_excluded_fallback and fallback_existing:
+                return fallback_existing
+            # Only consult simulated in-memory group_participants_override when chat.db is absent
+            if not os.path.exists(self.db_path):
+                with self._chat_state_lock:
+                    for ov_guid, ov_addrs in self.group_participants_override.items():
+                        if ";+;" not in ov_guid:
+                            continue
+                        if not allow_any_service and not ov_guid.startswith(svc_prefix):
+                            continue
+                        ov_set = {self._norm_group_participant_key(a) or a.lower() for a in ov_addrs if a}
+                        if ov_set == target_norm_set:
+                            if exclude_guids and ov_guid in exclude_guids:
+                                continue
+                            return ov_guid
+            return ""
 
+        # If no initial message was provided, reuse an existing matching group if present,
+        # and NEVER invoke BlueBubblesHelper "create-chat" (which sends literal "TEMP" when message is empty/nil).
+        if not msg_text:
+            existing_empty_guid = _find_matching_group_guid(allow_any_service=not bool(raw_service))
+            if existing_empty_guid:
+                resolved_svc = existing_empty_guid.split(";")[0] or service
+                return {
+                    "guid": existing_empty_guid,
+                    "chatIdentifier": existing_empty_guid.split(";+;")[-1],
+                    "participants": [{"address": a, "service": resolved_svc} for a in clean_addrs],
+                    "messages": [],
+                }
+            if sys.platform == "darwin" and os.path.exists(self.db_path):
+                raise ValueError(
+                    "An initial message is required to create a new group chat in Apple Messages."
+                )
+            sim_guid = f"{service};+;chat{uuid.uuid4().hex[:16]}"
+            with self._chat_state_lock:
+                self.group_participants_override[sim_guid] = list(clean_addrs)
+                self._save_chat_state()
+            return {
+                "guid": sim_guid,
+                "chatIdentifier": sim_guid.split(";+;")[-1],
+                "participants": [{"address": a, "service": service} for a in clean_addrs],
+                "messages": [],
+            }
+
+        pre_max_rowid = self._get_max_message_rowid()
         pre_existing_guids: set[str] = set()
         if sys.platform == "darwin" and os.path.exists(self.db_path):
             try:
-                for ch in self.query_chats(limit=50, offset=0, with_participants=True):
+                for ch in self.query_chats(limit=100, offset=0, with_participants=True):
                     cguid = str(ch.get("guid") or "")
-                    if cguid.startswith(svc_prefix):
+                    if ";+;" in cguid:
                         pre_existing_guids.add(cguid)
             except Exception:
                 pass
 
         if method_req != "apple-script":
+            helper_create_payload: Dict[str, Any] = {
+                "addresses": clean_addrs,
+                "service": service,
+                "message": msg_text,
+                "ddScan": 1,
+            }
+            if subject:
+                helper_create_payload["subject"] = subject
+            if effect_id:
+                helper_create_payload["effectId"] = effect_id
             try:
                 self._tx_local.last_state = ""
+                self._tx_local.last_error = ""
             except Exception:
                 pass
-            ok, helper_chat_guid = self._send_helper_payload_with_tx(
+            ok, helper_ident = self._send_helper_payload_with_tx(
                 "create-chat",
-                {"addresses": clean_addrs, "service": service},
-                wait_timeout=2.0,
+                helper_create_payload,
+                wait_timeout=3.0,
             )
             last_state = str(getattr(self._tx_local, "last_state", "") or "")
-            if ok and helper_chat_guid:
-                chat_guid = helper_chat_guid.strip()
-            elif ok and last_state == "timeout":
+            last_err = str(getattr(self._tx_local, "last_error", "") or "")
+
+            # Mixed iMessage + SMS/Android group auto-fallback when service selection is automatic
+            # and the iMessage account cannot resolve all handles. Never downgrade an explicit
+            # iMessage request without autoService=True.
+            if (
+                not ok
+                and last_state == "helper_error"
+                and "failed to find all handles" in last_err.lower()
+                and auto_service
+                and service.lower() == "imessage"
+                and not effect_id
+            ):
+                service = "SMS"
+                svc_prefix = "SMS;+;"
+                helper_create_payload["service"] = "SMS"
+                try:
+                    self._tx_local.last_state = ""
+                    self._tx_local.last_error = ""
+                except Exception:
+                    pass
+                ok, helper_ident = self._send_helper_payload_with_tx(
+                    "create-chat",
+                    helper_create_payload,
+                    wait_timeout=3.0,
+                )
+                last_state = str(getattr(self._tx_local, "last_state", "") or "")
+                last_err = str(getattr(self._tx_local, "last_error", "") or "")
+
+            if not ok and last_state == "helper_error" and last_err:
+                helper_create_err = last_err
+
+            if ok and last_state != "timeout":
+                used_helper_create_and_send = True
+                clean_ident = (helper_ident or "").strip()
+                if _looks_like_chat_guid(clean_ident):
+                    chat_guid = clean_ident
+                else:
+                    helper_msg_guid = clean_ident
+                    if os.path.exists(self.db_path):
+                        poll_started = time.time()
+                        deadline = poll_started + 5.0
+                        reused_candidate = ""
+                        while time.time() < deadline and not chat_guid:
+                            if helper_msg_guid:
+                                chat_guid = _resolve_chat_guid_for_message_guid(helper_msg_guid)
+                                if chat_guid:
+                                    break
+                            cand = _find_matching_group_guid(pre_existing_guids)
+                            if cand and cand not in pre_existing_guids:
+                                chat_guid = cand
+                                break
+                            if cand:
+                                reused_candidate = cand
+                            # Only fast-accept a pre-existing group early when no specific helper message UUID was returned
+                            if not helper_msg_guid and reused_candidate and (time.time() - poll_started) >= 0.35:
+                                chat_guid = reused_candidate
+                                break
+                            time.sleep(0.06)
+                        if not chat_guid and reused_candidate:
+                            chat_guid = reused_candidate
+                        if not chat_guid:
+                            chat_guid = _find_matching_group_guid(allow_any_service=auto_service)
+                    elif not chat_guid:
+                        # Simulated / non-chat.db test mode only
+                        chat_guid = _find_matching_group_guid(allow_any_service=auto_service) or f"{service};+;chat{uuid.uuid4().hex[:16]}"
+                        with self._chat_state_lock:
+                            self.group_participants_override[chat_guid] = list(clean_addrs)
+                            self._save_chat_state()
+            elif last_state == "timeout":
                 helper_timed_out = True
 
         if not chat_guid and helper_timed_out:
-            # Helper accepted the create-chat write but timed out replying; do NOT spawn a duplicate via AppleScript.
+            # Helper accepted the create-chat write (which also sends msg_text) but timed out replying;
+            # do NOT spawn a duplicate via AppleScript or send_text.
+            used_helper_create_and_send = True
             if sys.platform == "darwin" and os.path.exists(self.db_path):
                 deadline = time.time() + 3.0
                 while time.time() < deadline and not chat_guid:
-                    chat_guid = _find_matching_group_guid(pre_existing_guids)
+                    chat_guid = _find_matching_group_guid(pre_existing_guids, allow_excluded_fallback=False)
                     if not chat_guid:
                         time.sleep(0.15)
             if not chat_guid:
@@ -5606,7 +5811,9 @@ end run
                     "check Messages before retrying to avoid duplicate groups."
                 )
 
-        if not chat_guid and sys.platform == "darwin" and os.path.exists(self.db_path):
+        if not chat_guid and not used_helper_create_and_send and sys.platform == "darwin" and os.path.exists(self.db_path):
+            if helper_create_err and (effect_id or "failed to find all handles" in helper_create_err.lower()):
+                raise RuntimeError(f"Failed to create {service} group chat: {helper_create_err}")
             if effect_id:
                 raise RuntimeError(
                     "Expressive effects in new group chats require the Private API helper (BlueBubblesHelper)."
@@ -5633,7 +5840,8 @@ end run
                     f"Group chat creation via AppleScript did not produce a confirmed {service} chat GUID in chat.db yet."
                 )
 
-        if not chat_guid:
+        chat_guid_pending = bool(used_helper_create_and_send and not chat_guid)
+        if not chat_guid and not chat_guid_pending:
             if sys.platform == "darwin" and os.path.exists(self.db_path):
                 raise RuntimeError(f"Could not determine a real {service} group chat GUID.")
             # Simulated / non-macOS test environment only
@@ -5642,21 +5850,145 @@ end run
                 self.group_participants_override[chat_guid] = list(clean_addrs)
                 self._save_chat_state()
 
+        if chat_guid.startswith("SMS;"):
+            service = "SMS"
+        elif chat_guid.startswith("RCS;"):
+            service = "RCS"
+        elif chat_guid.startswith("iMessage;"):
+            service = "iMessage"
+
         sent_msgs = []
-        if msg_text and not used_group_applescript:
+        if msg_text and used_helper_create_and_send:
+            if effect_id:
+                with self._chat_state_lock:
+                    self.chat_state.setdefault("messageEffects", {})[temp_guid] = effect_id
+                    self.message_effects[temp_guid] = effect_id
+                    if helper_msg_guid:
+                        self.chat_state.setdefault("messageEffects", {})[helper_msg_guid] = effect_id
+                        self.message_effects[helper_msg_guid] = effect_id
+                if chat_guid:
+                    self._recent_effects[(chat_guid, msg_text)] = (time.time(), effect_id)
+                self._save_chat_state()
+            if temp_guid and helper_msg_guid:
+                with self._claim_lock:
+                    self.temp_guid_by_guid[helper_msg_guid] = temp_guid
+
+            has_chat_db = os.path.exists(self.db_path)
+            db_msg: Optional[Dict[str, Any]] = None
+            if has_chat_db and (chat_guid or helper_msg_guid):
+                db_msg = self._poll_sent_message_from_db(
+                    pre_max_rowid=pre_max_rowid,
+                    chat_guid=chat_guid,
+                    temp_guid=temp_guid,
+                    helper_guid=helper_msg_guid,
+                    expected_text=msg_text,
+                    require_attachment=False,
+                    timeout_s=0.8 if helper_msg_guid else 1.2,
+                )
+                if db_msg is not None:
+                    rid = int(db_msg.get("originalROWID") or 0)
+                    if rid > 0 and int(db_msg.get("error") or 0) == 0 and not db_msg.get("isSent"):
+                        settle_deadline = time.time() + 0.25
+                        while time.time() < settle_deadline:
+                            time.sleep(0.07)
+                            try:
+                                with self._with_allow_unjoined():
+                                    refreshed = self.query_messages(
+                                        {"limit": 1, "where": [{"statement": "message.ROWID = :rid", "args": {"rid": rid}}]}
+                                    )
+                            except Exception:
+                                break
+                            if refreshed:
+                                db_msg = refreshed[0]
+                                db_msg["tempGuid"] = temp_guid
+                                if int(db_msg.get("error") or 0) != 0 or db_msg.get("isSent") or db_msg.get("isDelivered"):
+                                    break
+            if db_msg is not None:
+                db_msg["tempGuid"] = temp_guid
+                if effect_id:
+                    mguid = str(db_msg.get("guid") or "")
+                    if mguid:
+                        with self._chat_state_lock:
+                            self.chat_state.setdefault("messageEffects", {})[mguid] = effect_id
+                            self.message_effects[mguid] = effect_id
+                        self._save_chat_state()
+                    if not db_msg.get("expressiveSendStyleId"):
+                        db_msg["expressiveSendStyleId"] = effect_id
+                self._register_tracked_outgoing(db_msg)
+                if int(db_msg.get("error") or 0) != 0:
+                    self._mark_message_published(db_msg)
+                    self.broadcast_socketio("message-send-error", db_msg)
+                    self.broadcast_socketio("updated-message", db_msg)
+                else:
+                    self._broadcast_new_message_once(db_msg)
+                sent_msgs.append(db_msg)
+            else:
+                now_ms = int(time.time() * 1000)
+                resolved_guid = (
+                    (helper_msg_guid or temp_guid)
+                    if has_chat_db
+                    else (helper_msg_guid or f"msg-{uuid.uuid4().hex[:12]}")
+                )
+                if effect_id and resolved_guid and not resolved_guid.startswith("temp-"):
+                    with self._chat_state_lock:
+                        self.chat_state.setdefault("messageEffects", {})[resolved_guid] = effect_id
+                        self.message_effects[resolved_guid] = effect_id
+                    self._save_chat_state()
+                if temp_guid and (helper_msg_guid or not has_chat_db):
+                    with self._claim_lock:
+                        self.temp_guid_by_guid[resolved_guid] = temp_guid
+                msg_obj: Dict[str, Any] = {
+                    "originalROWID": 0 if has_chat_db else self._get_max_message_rowid(),
+                    "guid": resolved_guid,
+                    "tempGuid": temp_guid,
+                    "text": msg_text,
+                    "attributedBody": [{"string": msg_text, "attributes": {}}],
+                    "handleId": 0,
+                    "handle": None,
+                    "chats": [{"guid": chat_guid}],
+                    "attachments": [],
+                    "error": 0,
+                    "dateCreated": now_ms,
+                    "dateRead": 0,
+                    "dateDelivered": 0,
+                    "dateEdited": 0,
+                    "dateRetracted": 0,
+                    "isFromMe": True,
+                    "isRead": True,
+                    "isDelivered": not has_chat_db,
+                    "isSent": not has_chat_db,
+                    "pending": has_chat_db,
+                    "expressiveSendStyleId": effect_id,
+                    "threadOriginatorGuid": "",
+                    "service": service,
+                }
+                self._sent_history.append(msg_obj)
+                if len(self._sent_history) > 200:
+                    self._sent_history = self._sent_history[-200:]
+                if not has_chat_db:
+                    self.broadcast_socketio("new-message", msg_obj)
+                sent_msgs.append(msg_obj)
+        elif msg_text and not used_group_applescript:
             send_payload = {"chatGuid": chat_guid, "message": msg_text}
             for opt_k in ("tempGuid", "effectId", "expressiveSendStyleId", "subject", "selectedMessageGuid", "partIndex", "method"):
                 if opt_k in body and body.get(opt_k) is not None:
                     send_payload[opt_k] = body.get(opt_k)
             sent_msgs.append(self.send_text(send_payload))
 
-        chat_ident = chat_guid.split(";+;")[-1] if ";+;" in chat_guid else chat_guid.split(";-;")[-1]
-        return {
+        chat_ident = (
+            chat_guid.split(";+;")[-1]
+            if ";+;" in chat_guid
+            else (chat_guid.split(";-;")[-1] if ";-;" in chat_guid else "")
+        )
+        result_obj: Dict[str, Any] = {
             "guid": chat_guid,
             "chatIdentifier": chat_ident,
             "participants": [{"address": a, "service": service} for a in clean_addrs],
             "messages": sent_msgs,
         }
+        if chat_guid_pending:
+            result_obj["chatGuidPending"] = True
+        return result_obj
 
     def _send_helper_payload_with_tx(
         self, action: str, data: Dict[str, Any], wait_timeout: float = 0.8
@@ -5703,6 +6035,7 @@ end run
                 self._tx_results.pop(tx_id, None)
         try:
             self._tx_local.last_state = tx_state
+            self._tx_local.last_error = helper_err
         except Exception:
             pass
         self.logger.info(
@@ -6282,8 +6615,14 @@ end run
             self._active_text_sends[text_key] = text_send_meta
 
         db_msg: Optional[Dict[str, Any]] = None
+        helper_err_detail = ""
         try:
             if method_req != "apple-script":
+                try:
+                    self._tx_local.last_state = ""
+                    self._tx_local.last_error = ""
+                except Exception:
+                    pass
                 sent, helper_guid = self._send_helper_payload_with_tx(
                     "send-message",
                     {
@@ -6297,6 +6636,7 @@ end run
                     },
                     wait_timeout=0.8,
                 )
+                helper_err_detail = str(getattr(self._tx_local, "last_error", "") or "")
                 if sent:
                     used_method = "private-api"
                     if helper_guid:
@@ -6408,12 +6748,38 @@ end run
                 as_state or "-",
                 elapsed_ms,
             )
-            if as_state == "timeout" or "-1743" in as_err or "not authorized" in as_err.lower():
+            is_tcc_denied = (
+                "-1743" in as_err
+                or "-1744" in as_err
+                or "not authorized" in as_err.lower()
+            )
+            if not is_tcc_denied and as_state == "timeout":
+                tcc_code = _check_macos_automation_permission(
+                    "com.apple.MobileSMS",
+                    ask_user_if_needed=False,
+                    raise_on_deny=False,
+                    helper_app="",
+                )
+                if tcc_code in (-1743, -1744):
+                    is_tcc_denied = True
+            if is_tcc_denied:
                 raise RuntimeError(
                     "Message send failed: macOS Automation permission for Messages.app is blocked or pending approval. "
                     "On your Mac, open System Settings -> Privacy & Security -> Automation, enable Messages for Python / bluepill-server, "
                     "and run: brew services restart bluepill"
                 )
+            if as_state == "timeout":
+                safe_detail = (
+                    f" (Private API: {helper_err_detail})"
+                    if (helper_err_detail and "chat does not exist" not in helper_err_detail.lower())
+                    else ""
+                )
+                raise RuntimeError(
+                    f"Message send failed for {chat_guid}: Messages.app AppleScript fallback timed out{safe_detail}"
+                )
+            err_reason = helper_err_detail or as_err
+            if err_reason:
+                raise RuntimeError(f"Message send failed for {chat_guid}: {err_reason}")
             raise RuntimeError(f"Message send failed for {chat_guid}")
 
         now_ms = int(time.time() * 1000)
@@ -13687,12 +14053,13 @@ WEB_UI_HTML = r"""<!DOCTYPE html>
       e.preventDefault();
       const address = document.getElementById('newChatAddress').value.trim();
       const message = document.getElementById('newChatFirstMsg').value.trim();
-      if (!address) return;
+      const addresses = address.split(/[,;]+/).map(s => s.trim()).filter(Boolean);
+      if (!addresses.length) return;
       try {
         const resp = await fetch(apiUrl('/api/v1/chat/new'), {
           method: 'POST',
           headers: {'Content-Type': 'application/json'},
-          body: JSON.stringify({ addresses: [address], message })
+          body: JSON.stringify({ addresses, message })
         });
         const j = await resp.json();
         if (!resp.ok) throw new Error(j.message || ('HTTP ' + resp.status));
@@ -16146,6 +16513,8 @@ class BluePillHTTPHandler(BaseHTTPRequestHandler):
         if path == "/api/v1/chat/new":
             try:
                 self._send_json(200, self.engine.create_chat(body))
+            except ValueError as exc:
+                self._send_json(400, None, str(exc))
             except RuntimeError as exc:
                 self._log_http_error(500, exc)
                 self._send_json(500, None, str(exc))
@@ -20859,11 +21228,17 @@ const collectText = (el) => [el.textContent || '', ...(el.children || []).map(co
                 nc_body = json.loads(resp_nc.read().decode("utf-8"))
                 assert nc_body["data"]["messages"][0]["expressiveSendStyleId"] == "com.apple.messages.effect.CKLasersEffect", nc_body
 
-            # #91 POST /api/v1/chat/new with 2+ recipients (dedup + Private API create-chat + send-message)
+            # #91 / #170 POST /api/v1/chat/new with 2+ recipients:
+            # BlueBubblesHelper.dylib's "create-chat" sends data["message"] directly (defaulting to "TEMP"
+            # if "message" is omitted!) and returns the sent MESSAGE UUID (not the chat GUID).
             captured_helper_payloads.clear()
             eng82._send_helper_payload_with_tx = lambda act, data, wait_timeout=0.8: (
                 captured_helper_payloads.append((act, dict(data)))
-                or (True, "iMessage;+;chatgroup91" if act == "create-chat" else "grp-msg-91")
+                or (
+                    (True, "D357EF45-BE33-4A65-91E7-7E01F9B933E7")
+                    if act == "create-chat"
+                    else (False, "")
+                )
             )
             req_grp = urllib.request.Request(
                 f"http://127.0.0.1:{port82}/api/v1/chat/new?password=pw82",
@@ -20877,10 +21252,287 @@ const collectText = (el) => [el.textContent || '', ...(el.children || []).map(co
             )
             with urllib.request.urlopen(req_grp, timeout=5.0) as resp_grp:
                 grp_body = json.loads(resp_grp.read().decode("utf-8"))
-                assert grp_body["data"]["guid"] == "iMessage;+;chatgroup91", grp_body
+                assert grp_body["data"]["guid"].startswith("iMessage;+;chat"), grp_body
                 assert [p["address"] for p in grp_body["data"]["participants"]] == ["+14155550101", "+14155550102"], grp_body
+                assert grp_body["data"]["messages"][0]["guid"] == "D357EF45-BE33-4A65-91E7-7E01F9B933E7", grp_body
                 assert grp_body["data"]["messages"][0]["expressiveSendStyleId"] == "com.apple.messages.effect.CKLasersEffect", grp_body
-                assert captured_helper_payloads[0] == ("create-chat", {"addresses": ["+14155550101", "+14155550102"], "service": "iMessage"}), captured_helper_payloads
+                assert len(captured_helper_payloads) == 1, f"create-chat must not trigger a duplicate send-message: {captured_helper_payloads}"
+                assert captured_helper_payloads[0][0] == "create-chat"
+                assert captured_helper_payloads[0][1].get("addresses") == ["+14155550101", "+14155550102"]
+                assert captured_helper_payloads[0][1].get("service") == "iMessage"
+                assert captured_helper_payloads[0][1].get("message") == "Group hello", (
+                    f"create-chat MUST include message to prevent BlueBubblesHelper sending TEMP: {captured_helper_payloads[0]}"
+                )
+                assert captured_helper_payloads[0][1].get("effectId") == "com.apple.messages.effect.CKLasersEffect"
+
+            # #170 Real chat.db resolution when BlueBubblesHelper "create-chat" returns a message UUID:
+            # resolves chat.guid via chat_message_join, never calls send-message or AppleScript,
+            # handles mixed iMessage->SMS fallback, blocks empty-message TEMP sends on darwin,
+            # and does not misclassify authorized osascript timeouts as TCC permission blocks.
+            with tempfile.TemporaryDirectory() as g170_dir:
+                g170_db = os.path.join(g170_dir, "chat170.db")
+                conn170 = sqlite3.connect(g170_db)
+                try:
+                    conn170.executescript(
+                        """
+                        CREATE TABLE chat (
+                            ROWID INTEGER PRIMARY KEY,
+                            guid TEXT,
+                            style INTEGER,
+                            chat_identifier TEXT,
+                            service_name TEXT,
+                            room_name TEXT,
+                            display_name TEXT,
+                            group_id TEXT,
+                            original_group_id TEXT,
+                            properties BLOB,
+                            is_archived INTEGER DEFAULT 0,
+                            last_read_message_timestamp INTEGER DEFAULT 0
+                        );
+                        CREATE TABLE handle (
+                            ROWID INTEGER PRIMARY KEY,
+                            id TEXT,
+                            service TEXT,
+                            country TEXT DEFAULT 'us'
+                        );
+                        CREATE TABLE chat_handle_join (
+                            chat_id INTEGER,
+                            handle_id INTEGER
+                        );
+                        CREATE TABLE message (
+                            ROWID INTEGER PRIMARY KEY,
+                            guid TEXT,
+                            text TEXT,
+                            attributedBody BLOB,
+                            handle_id INTEGER DEFAULT 0,
+                            service TEXT,
+                            account TEXT,
+                            date INTEGER DEFAULT 0,
+                            date_read INTEGER DEFAULT 0,
+                            date_delivered INTEGER DEFAULT 0,
+                            date_edited INTEGER DEFAULT 0,
+                            date_retracted INTEGER DEFAULT 0,
+                            is_from_me INTEGER DEFAULT 1,
+                            is_read INTEGER DEFAULT 1,
+                            is_delivered INTEGER DEFAULT 1,
+                            is_sent INTEGER DEFAULT 1,
+                            is_empty INTEGER DEFAULT 0,
+                            error INTEGER DEFAULT 0,
+                            item_type INTEGER DEFAULT 0,
+                            group_title TEXT,
+                            group_action_type INTEGER DEFAULT 0,
+                            other_handle INTEGER DEFAULT 0,
+                            associated_message_guid TEXT,
+                            associated_message_type INTEGER DEFAULT 0,
+                            associated_message_emoji TEXT,
+                            balloon_bundle_id TEXT,
+                            expressive_send_style_id TEXT,
+                            thread_originator_guid TEXT,
+                            thread_originator_part TEXT,
+                            subject TEXT
+                        );
+                        CREATE TABLE chat_message_join (
+                            chat_id INTEGER,
+                            message_id INTEGER,
+                            message_date INTEGER DEFAULT 0
+                        );
+                        CREATE TABLE attachment (
+                            ROWID INTEGER PRIMARY KEY,
+                            guid TEXT,
+                            original_guid TEXT,
+                            created_date INTEGER DEFAULT 0,
+                            filename TEXT,
+                            uti TEXT,
+                            mime_type TEXT,
+                            transfer_state INTEGER DEFAULT 5,
+                            is_outgoing INTEGER DEFAULT 0,
+                            transfer_name TEXT,
+                            total_bytes INTEGER DEFAULT 0,
+                            is_sticker INTEGER DEFAULT 0,
+                            hide_attachment INTEGER DEFAULT 0
+                        );
+                        CREATE TABLE message_attachment_join (
+                            message_id INTEGER,
+                            attachment_id INTEGER
+                        );
+                        """
+                    )
+                    conn170.commit()
+                finally:
+                    conn170.close()
+
+                eng170 = BluePillEngine(db_path=g170_db, password="pw170", enable_background_daemons=False)
+                h170_calls: List[Tuple[str, Dict[str, Any]]] = []
+                as170_calls: List[Tuple[str, str]] = []
+
+                def _fake_bb_helper_170(act: str, data: Dict[str, Any], wait_timeout: float = 0.8) -> Tuple[bool, str]:
+                    h170_calls.append((act, dict(data)))
+                    if act == "create-chat":
+                        sent_txt = data.get("message")
+                        if sent_txt is None:
+                            sent_txt = "TEMP"
+                        assert sent_txt != "TEMP", "Helper would have sent literal TEMP!"
+                        msg_uuid = "D357EF45-BE33-4A65-91E7-7E01F9B933E7"
+                        c170 = sqlite3.connect(g170_db)
+                        try:
+                            c170.execute(
+                                "INSERT INTO chat (ROWID, guid, style, chat_identifier, service_name, room_name, display_name) "
+                                "VALUES (1, 'iMessage;+;chat679220197389116854', 43, 'chat679220197389116854', 'iMessage', 'chat679220197389116854', '')",
+                            )
+                            c170.execute("INSERT INTO handle (ROWID, id, service) VALUES (1, '+15555550101', 'iMessage'), (2, '+15555550102', 'iMessage')")
+                            c170.execute("INSERT INTO chat_handle_join (chat_id, handle_id) VALUES (1, 1), (1, 2)")
+                            c170.execute(
+                                "INSERT INTO message (ROWID, guid, text, service, date, is_from_me, is_sent, is_delivered, error) "
+                                "VALUES (10, ?, ?, 'iMessage', 700000000000000000, 1, 1, 1, 0)",
+                                (msg_uuid, sent_txt),
+                            )
+                            c170.execute("INSERT INTO chat_message_join (chat_id, message_id, message_date) VALUES (1, 10, 700000000000000000)")
+                            c170.commit()
+                        finally:
+                            c170.close()
+                        eng170._tx_local.last_state = "confirmed"
+                        eng170._tx_local.last_error = ""
+                        return True, msg_uuid
+                    if act == "send-message":
+                        eng170._tx_local.last_state = "helper_error"
+                        eng170._tx_local.last_error = "Chat does not exist!"
+                        return False, ""
+                    return False, ""
+
+                eng170._send_helper_payload_with_tx = _fake_bb_helper_170  # type: ignore[method-assign]
+                eng170._send_via_applescript = lambda cg, m, fp=None: as170_calls.append((cg, m)) or False  # type: ignore[method-assign]
+                orig_plat_170 = sys.platform
+                try:
+                    sys.platform = "darwin"  # type: ignore[misc]
+                    res170 = eng170.create_chat({
+                        "addresses": ["+15555550101", "+15555550102"],
+                        "message": "Holiday greetings!",
+                        "tempGuid": "temp-170-a",
+                    })
+                    assert res170["guid"] == "iMessage;+;chat679220197389116854", res170
+                    assert res170["chatIdentifier"] == "chat679220197389116854", res170
+                    assert len(res170["messages"]) == 1, res170
+                    assert res170["messages"][0]["guid"] == "D357EF45-BE33-4A65-91E7-7E01F9B933E7", res170
+                    assert res170["messages"][0]["text"] == "Holiday greetings!", res170
+                    assert res170["messages"][0]["tempGuid"] == "temp-170-a", res170
+                    assert len(h170_calls) == 1 and h170_calls[0][0] == "create-chat", h170_calls
+                    assert as170_calls == [], f"AppleScript must never run when create-chat succeeded: {as170_calls}"
+
+                    # Empty message for existing group chat reuses existing chat with 0 helper calls
+                    h170_calls.clear()
+                    reuse170 = eng170.create_chat({
+                        "addresses": ["(555) 555-0101", "+15555550102"],
+                        "message": "",
+                    })
+                    assert reuse170["guid"] == "iMessage;+;chat679220197389116854", reuse170
+                    assert reuse170["messages"] == [], reuse170
+                    assert h170_calls == [], f"Existing group reuse must not call helper: {h170_calls}"
+
+                    # Empty message for non-existent group chat on darwin rejects cleanly without sending TEMP
+                    try:
+                        eng170.create_chat({
+                            "addresses": ["+15555550101", "+15555550199"],
+                            "message": "",
+                        })
+                        raise AssertionError("Expected ValueError for empty-message new group chat on darwin")
+                    except ValueError as ve170:
+                        assert "message" in str(ve170).lower(), ve170
+                    assert h170_calls == [], f"Empty-message group create must never call create-chat: {h170_calls}"
+
+                    # Mixed iMessage + SMS fallback when activeIMessageAccount lacks an SMS handle
+                    sms_fallback_calls: List[Tuple[str, Dict[str, Any]]] = []
+
+                    def _fake_mixed_helper(act: str, data: Dict[str, Any], wait_timeout: float = 0.8) -> Tuple[bool, str]:
+                        sms_fallback_calls.append((act, dict(data)))
+                        if act == "create-chat" and data.get("service") == "iMessage":
+                            eng170._tx_local.last_state = "helper_error"
+                            eng170._tx_local.last_error = "Failed to find all handles for specified service!"
+                            return False, ""
+                        if act == "create-chat" and data.get("service") == "SMS":
+                            msg_uuid2 = "A11CEB0B-1111-2222-3333-444455556666"
+                            c170 = sqlite3.connect(g170_db)
+                            try:
+                                c170.execute(
+                                    "INSERT INTO chat (ROWID, guid, style, chat_identifier, service_name, room_name, display_name) "
+                                    "VALUES (2, 'SMS;+;chatmixed170', 43, 'chatmixed170', 'SMS', 'chatmixed170', '')",
+                                )
+                                c170.execute(
+                                    "INSERT INTO message (ROWID, guid, text, service, date, is_from_me, is_sent, is_delivered, error) "
+                                    "VALUES (11, ?, ?, 'SMS', 700000001000000000, 1, 1, 1, 0)",
+                                    (msg_uuid2, data.get("message") or ""),
+                                )
+                                c170.execute("INSERT INTO chat_message_join (chat_id, message_id, message_date) VALUES (2, 11, 700000001000000000)")
+                                c170.commit()
+                            finally:
+                                c170.close()
+                            eng170._tx_local.last_state = "confirmed"
+                            eng170._tx_local.last_error = ""
+                            return True, msg_uuid2
+                        return False, ""
+
+                    eng170._send_helper_payload_with_tx = _fake_mixed_helper  # type: ignore[method-assign]
+                    # Explicit service="iMessage" without autoService=True must NOT silently downgrade E2EE iMessage to SMS
+                    try:
+                        eng170.create_chat({
+                            "addresses": ["+15555550101", "+15555550188"],
+                            "message": "Explicit iMessage only",
+                            "service": "iMessage",
+                        })
+                        raise AssertionError("Expected RuntimeError when explicit iMessage service cannot resolve SMS handle")
+                    except RuntimeError as r_explicit:
+                        assert "failed to find all handles" in str(r_explicit).lower(), r_explicit
+                    assert [c[1]["service"] for c in sms_fallback_calls] == ["iMessage"], sms_fallback_calls
+
+                    # Automatic service selection (autoService=True or omitted service) falls back cleanly to SMS
+                    sms_fallback_calls.clear()
+                    mixed_res = eng170.create_chat({
+                        "addresses": ["+15555550101", "+15555550188"],
+                        "message": "Mixed group hello",
+                        "service": "iMessage",
+                        "autoService": True,
+                    })
+                    assert mixed_res["guid"] == "SMS;+;chatmixed170", mixed_res
+                    assert [c[1]["service"] for c in sms_fallback_calls] == ["iMessage", "SMS"], sms_fallback_calls
+
+                    # International E.164 handles sharing trailing 10 digits must NOT collide during group deduplication
+                    assert BluePillEngine._norm_group_participant_key("+44 20 7946 0101") != BluePillEngine._norm_group_participant_key("+1 (207) 946-0101")
+                    assert BluePillEngine._norm_group_participant_key("(555) 555-0101") == BluePillEngine._norm_group_participant_key("+15555550101")
+
+                    # send_text timeout when MobileSMS TCC is authorized (0) reports timeout + Private API detail, NOT Automation permission error
+                    orig_tcc_chk = globals()["_check_macos_automation_permission"]
+                    try:
+                        globals()["_check_macos_automation_permission"] = lambda *_a, **_kw: 0
+
+                        def _fail_helper_chat_missing(act: str, data: Dict[str, Any], wait_timeout: float = 0.8) -> Tuple[bool, str]:
+                            eng170._tx_local.last_state = "helper_error"
+                            eng170._tx_local.last_error = "Chat does not exist!"
+                            return False, ""
+
+                        def _timeout_as(cg: str, m: str, fp: Optional[str] = None) -> bool:
+                            eng170._tx_local.last_applescript_state = "timeout"
+                            eng170._tx_local.last_applescript_error = "timeout"
+                            return False
+
+                        eng170._send_helper_payload_with_tx = _fail_helper_chat_missing  # type: ignore[method-assign]
+                        eng170._send_via_applescript = _timeout_as  # type: ignore[method-assign]
+                        try:
+                            eng170.send_text({"chatGuid": "iMessage;+;chatmissing170", "message": "Hi"})
+                            raise AssertionError("Expected RuntimeError on failed send_text")
+                        except RuntimeError as r_timeout:
+                            assert "Automation permission" not in str(r_timeout), r_timeout
+                            assert "timed out" in str(r_timeout) and "Chat does not exist" not in str(r_timeout), r_timeout
+
+                        # When MobileSMS TCC is -1743 (denied), send_text DOES report Automation permission guidance
+                        globals()["_check_macos_automation_permission"] = lambda *_a, **_kw: -1743
+                        try:
+                            eng170.send_text({"chatGuid": "iMessage;+;chatmissing170", "message": "Hi"})
+                            raise AssertionError("Expected RuntimeError on TCC denied send_text")
+                        except RuntimeError as r_tcc:
+                            assert "Automation permission" in str(r_tcc), r_tcc
+                    finally:
+                        globals()["_check_macos_automation_permission"] = orig_tcc_chk
+                finally:
+                    sys.platform = orig_plat_170  # type: ignore[misc]
 
             # #91 AppleScript fallback on 2+ recipients (mocked darwin + db_path)
             grp_as_calls: List[Tuple[List[str], str, str]] = []

@@ -1144,6 +1144,7 @@ private:
     void applyVideoPosterPath(const QString &attachmentGuid, const QString &posterPath);
     void pumpAttachmentDownloadQueue();
     void sendMessageInternal(const QString &chatGuid, const QString &text, const QString &replyToGuid, const QString &effectId, const QString &sendChatGuidOverride = QString());
+    QString promotePendingGroupChatGuid(const QString &pendingGuid, const QString &createdGuid, const QString &chatIdentifier = QString());
     bool sendAttachmentInternal(const QString &chatGuid, const QString &filePath, const QString &caption, bool ownedVoiceRecording, const QString &sendChatGuidOverride = QString(), qint64 maxImageBytesOverride = -1, bool isResizeRetry = false);
     void recordFailedOptimisticMessage(const QString &canonicalGuid, const QVariantMap &failedMsg);
     void removeFailedOptimisticMessage(const QString &canonicalGuid, const QString &failedGuid);
@@ -1275,6 +1276,9 @@ private:
     // Schedules whose POST / DELETE is still in flight, so a background fetch can't undo them
     QSet<QString> m_pendingScheduleIds;
     QSet<QString> m_pendingCancelScheduleIds;
+    QSet<QString> m_pendingGroupAutoService;
+    QSet<QString> m_inFlightPendingGroupCreates;
+    QHash<QString, QList<std::function<void(const QString &, bool)>>> m_queuedPendingGroupActions;
     void dispatchDueLocalScheduledMessages();
     QTimer m_scheduleDispatchTimer;
     int m_popSoundPlayCountForTest = 0;
