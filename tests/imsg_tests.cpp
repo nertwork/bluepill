@@ -17372,6 +17372,217 @@ private slots:
         QCOMPARE(attachmentFilenames.last(), QStringLiteral("icc_anim.png"));
     }
 
+    void testPendingGroupChatNoTempAndRetry() {
+        QTemporaryDir tempDir;
+        QVERIFY(tempDir.isValid());
+        ScopedTestHome testHome(tempDir.path());
+
+        QTcpServer mockSrv;
+        QVERIFY(mockSrv.listen(QHostAddress::LocalHost, 0));
+        QList<QJsonObject> chatNewPayloads;
+        QList<QJsonObject> textPayloads;
+        int textEndpointHits = 0;
+        int attachmentEndpointHits = 0;
+        bool failNextChatNew = false;
+        bool holdChatNewResponse = false;
+        QList<QTcpSocket *> heldChatNewSockets;
+        QList<QByteArray> heldChatNewBodies;
+
+        QHash<QTcpSocket *, QByteArray> pendingBufs;
+        QObject::connect(&mockSrv, &QTcpServer::newConnection, &mockSrv, [&]() {
+            while (QTcpSocket *s = mockSrv.nextPendingConnection()) {
+                QObject::connect(s, &QTcpSocket::readyRead, s, [&, s]() {
+                    QByteArray &buf = pendingBufs[s];
+                    buf += s->readAll();
+                    const int hdrEnd = buf.indexOf("\r\n\r\n");
+                    if (hdrEnd < 0) return;
+                    qsizetype contentLen = 0;
+                    for (const QByteArray &h : buf.left(hdrEnd).split('\n')) {
+                        if (h.trimmed().toLower().startsWith("content-length:")) {
+                            contentLen = h.mid(h.indexOf(':') + 1).trimmed().toLongLong();
+                        }
+                    }
+                    if (buf.size() < hdrEnd + 4 + contentLen) return;
+                    const QByteArray rawReq = pendingBufs.take(s);
+                    const QByteArray firstLine = rawReq.split('\n').value(0).trimmed();
+                    const QByteArray reqBody = rawReq.mid(hdrEnd + 4, contentLen);
+
+                    QByteArray status = "200 OK";
+                    QByteArray respJson = "{\"status\":200,\"data\":{}}";
+                    if (firstLine.contains("/api/v1/chat/new")) {
+                        const QJsonObject bodyObj = QJsonDocument::fromJson(reqBody).object();
+                        chatNewPayloads.append(bodyObj);
+                        if (failNextChatNew) {
+                            status = "500 Internal Server Error";
+                            respJson = "{\"status\":500,\"message\":\"Simulated group create failure\"}";
+                        } else {
+                            const QString sentTxt = bodyObj.value(QStringLiteral("message")).toString();
+                            const QString sentTemp = bodyObj.value(QStringLiteral("tempGuid")).toString();
+                            const QString sentEff = bodyObj.value(QStringLiteral("effectId")).toString();
+                            respJson = QJsonDocument(QJsonObject{
+                                {QStringLiteral("status"), 200},
+                                {QStringLiteral("data"), QJsonObject{
+                                    {QStringLiteral("guid"), QStringLiteral("iMessage;+;chatreal170")},
+                                    {QStringLiteral("chatIdentifier"), QStringLiteral("chatreal170")},
+                                    {QStringLiteral("messages"), QJsonArray{
+                                        QJsonObject{
+                                            {QStringLiteral("guid"), QStringLiteral("msg-real-170")},
+                                            {QStringLiteral("tempGuid"), sentTemp},
+                                            {QStringLiteral("text"), sentTxt},
+                                            {QStringLiteral("isFromMe"), true},
+                                            {QStringLiteral("isSent"), true},
+                                            {QStringLiteral("isDelivered"), true},
+                                            {QStringLiteral("expressiveSendStyleId"), sentEff},
+                                            {QStringLiteral("dateCreated"), QDateTime::currentMSecsSinceEpoch()},
+                                            {QStringLiteral("error"), 0}
+                                        }
+                                    }}
+                                }}
+                            }).toJson(QJsonDocument::Compact);
+                            if (holdChatNewResponse) {
+                                heldChatNewSockets.append(s);
+                                heldChatNewBodies.append(respJson);
+                                return;
+                            }
+                        }
+                    } else if (firstLine.contains("/api/v1/message/text")) {
+                        ++textEndpointHits;
+                        const QJsonObject tBody = QJsonDocument::fromJson(reqBody).object();
+                        textPayloads.append(tBody);
+                        respJson = QJsonDocument(QJsonObject{
+                            {QStringLiteral("status"), 200},
+                            {QStringLiteral("data"), QJsonObject{
+                                {QStringLiteral("guid"), QStringLiteral("msg-followup-170")},
+                                {QStringLiteral("tempGuid"), tBody.value(QStringLiteral("tempGuid")).toString()},
+                                {QStringLiteral("text"), tBody.value(QStringLiteral("message")).toString()},
+                                {QStringLiteral("isFromMe"), true},
+                                {QStringLiteral("isSent"), true},
+                                {QStringLiteral("isDelivered"), true},
+                                {QStringLiteral("dateCreated"), QDateTime::currentMSecsSinceEpoch()},
+                                {QStringLiteral("error"), 0}
+                            }}
+                        }).toJson(QJsonDocument::Compact);
+                    } else if (firstLine.contains("/api/v1/message/attachment")) {
+                        ++attachmentEndpointHits;
+                        respJson = QJsonDocument(QJsonObject{
+                            {QStringLiteral("status"), 200},
+                            {QStringLiteral("data"), QJsonObject{
+                                {QStringLiteral("guid"), QStringLiteral("msg-att-%1").arg(attachmentEndpointHits)},
+                                {QStringLiteral("isFromMe"), true},
+                                {QStringLiteral("isSent"), true},
+                                {QStringLiteral("isDelivered"), true},
+                                {QStringLiteral("dateCreated"), QDateTime::currentMSecsSinceEpoch()},
+                                {QStringLiteral("error"), 0}
+                            }}
+                        }).toJson(QJsonDocument::Compact);
+                    } else if (firstLine.contains("/api/v1/chat/query") || firstLine.contains("/api/v1/message/query")) {
+                        respJson = "{\"status\":200,\"data\":[]}";
+                    }
+                    const QByteArray resp =
+                        "HTTP/1.1 " + status + "\r\nContent-Type: application/json\r\nContent-Length: " +
+                        QByteArray::number(respJson.size()) + "\r\nConnection: close\r\n\r\n" + respJson;
+                    s->write(resp);
+                    s->flush();
+                    s->disconnectFromHost();
+                });
+                QObject::connect(s, &QTcpSocket::disconnected, s, &QObject::deleteLater);
+            }
+        });
+
+        Backend b(false);
+        b.setStateFilePath(tempDir.filePath(QStringLiteral("state_grp170.json")));
+        b.setConfigFilePath(tempDir.filePath(QStringLiteral("config_grp170.json")));
+        b.saveServerConfig(QStringLiteral("http://127.0.0.1:%1").arg(mockSrv.serverPort()), QString(), QStringLiteral("pw"));
+
+        // 1. Empty initial message ("Start Group Chat") opens pending group chat locally with ZERO /api/v1/chat/new calls
+        b.createGroupChat({QStringLiteral("+15555550101"), QStringLiteral("+15555550102")}, QString(), QStringLiteral("iMessage"));
+        QTest::qWait(150);
+        QCOMPARE(chatNewPayloads.size(), 0);
+        const QString pendingGuid = b.selectedChatGuid();
+        QVERIFY(pendingGuid.startsWith(QStringLiteral("iMessage;+;bp-pending-group-")));
+
+        // 2. Failed group creation preserves optimistic message as Not Delivered; Retry succeeds via /api/v1/chat/new
+        failNextChatNew = true;
+        const QString lasersEff = QStringLiteral("com.apple.messages.effect.CKLasersEffect");
+        b.sendMessage(pendingGuid, QStringLiteral("Merry Christmas everyone!"), QString(), lasersEff);
+        QTRY_COMPARE_WITH_TIMEOUT(b.sendingMessage(), false, 3000);
+        QCOMPARE(chatNewPayloads.size(), 1);
+        QCOMPARE(textEndpointHits, 0);
+        QCOMPARE(chatNewPayloads.first().value(QStringLiteral("message")).toString(), QStringLiteral("Merry Christmas everyone!"));
+        QCOMPARE(b.messages().size(), 1);
+        QCOMPARE(b.messages().first().toMap().value(QStringLiteral("isFailed")).toBool(), true);
+        const QString failedGuid = b.messages().first().toMap().value(QStringLiteral("guid")).toString();
+
+        // Retry failed group creation -> promotes chat GUID to iMessage;+;chatreal170 and clears isFailed
+        failNextChatNew = false;
+        b.resendMessage(pendingGuid, failedGuid, QStringLiteral("Merry Christmas everyone!"));
+        QTRY_COMPARE_WITH_TIMEOUT(b.sendingMessage(), false, 3000);
+        QCOMPARE(chatNewPayloads.size(), 2);
+        QCOMPARE(chatNewPayloads.at(1).value(QStringLiteral("effectId")).toString(), lasersEff);
+        QCOMPARE(chatNewPayloads.at(1).value(QStringLiteral("autoService")).toBool(), false);
+        QCOMPARE(b.selectedChatGuid(), QStringLiteral("iMessage;+;chatreal170"));
+        QCOMPARE(b.messages().size(), 1);
+        QCOMPARE(b.messages().first().toMap().value(QStringLiteral("isFailed")).toBool(), false);
+        QCOMPARE(b.messages().first().toMap().value(QStringLiteral("guid")).toString(), QStringLiteral("msg-real-170"));
+
+        // 3. International E.164 handles sharing last 10 digits do NOT collapse, and concurrent send queues behind in-flight /api/v1/chat/new
+        chatNewPayloads.clear();
+        textPayloads.clear();
+        textEndpointHits = 0;
+        holdChatNewResponse = true;
+        b.createGroupChat({QStringLiteral("+44 20 7946 0101"), QStringLiteral("+1 (207) 946-0101")}, QString(), QString());
+        const QString intlPendingGuid = b.selectedChatGuid();
+        QVERIFY(intlPendingGuid.startsWith(QStringLiteral("iMessage;+;bp-pending-group-")));
+
+        b.sendMessage(intlPendingGuid, QStringLiteral("First message creates group"));
+        QTRY_COMPARE_WITH_TIMEOUT(chatNewPayloads.size(), 1, 2000);
+        QCOMPARE(chatNewPayloads.first().value(QStringLiteral("autoService")).toBool(), true);
+        // Fire second message while /api/v1/chat/new is still in flight -> must NOT fire a 2nd /api/v1/chat/new!
+        b.sendMessage(intlPendingGuid, QStringLiteral("Second message queued"));
+        QTest::qWait(80);
+        QCOMPARE(chatNewPayloads.size(), 1);
+        QCOMPARE(textEndpointHits, 0);
+
+        holdChatNewResponse = false;
+        for (int hi = 0; hi < heldChatNewSockets.size(); ++hi) {
+            QTcpSocket *hs = heldChatNewSockets[hi];
+            const QByteArray &hb = heldChatNewBodies[hi];
+            const QByteArray hResp =
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " +
+                QByteArray::number(hb.size()) + "\r\nConnection: close\r\n\r\n" + hb;
+            hs->write(hResp);
+            hs->flush();
+            hs->disconnectFromHost();
+        }
+        heldChatNewSockets.clear();
+        heldChatNewBodies.clear();
+
+        QTRY_COMPARE_WITH_TIMEOUT(b.sendingMessage(), false, 3000);
+        QCOMPARE(chatNewPayloads.size(), 1);
+        QCOMPARE(textEndpointHits, 1);
+        QCOMPARE(textPayloads.first().value(QStringLiteral("chatGuid")).toString(), QStringLiteral("iMessage;+;chatreal170"));
+        QCOMPARE(textPayloads.first().value(QStringLiteral("message")).toString(), QStringLiteral("Second message queued"));
+
+        // 4. Captioned multi-attachment send on a new pending group chat creates the group once and uploads all attachments
+        const QString att1 = tempDir.filePath(QStringLiteral("a1.txt"));
+        const QString att2 = tempDir.filePath(QStringLiteral("a2.txt"));
+        {
+            QFile f1(att1); QVERIFY(f1.open(QIODevice::WriteOnly)); f1.write("one");
+            QFile f2(att2); QVERIFY(f2.open(QIODevice::WriteOnly)); f2.write("two");
+        }
+        chatNewPayloads.clear();
+        attachmentEndpointHits = 0;
+        b.createGroupChat({QStringLiteral("+15555550111"), QStringLiteral("+15555550112")}, QString(), QString());
+        const QString attPendingGuid = b.selectedChatGuid();
+        QVERIFY(attPendingGuid.startsWith(QStringLiteral("iMessage;+;bp-pending-group-")));
+        QVERIFY(!b.sendAttachments(attPendingGuid, {att1, att2}, QString()));
+        QCOMPARE(chatNewPayloads.size(), 0);
+        QVERIFY(b.sendAttachments(attPendingGuid, {att1, att2}, QStringLiteral("Two files for the group")));
+        QTRY_COMPARE_WITH_TIMEOUT(attachmentEndpointHits, 2, 4000);
+        QCOMPARE(chatNewPayloads.size(), 1);
+        QCOMPARE(chatNewPayloads.first().value(QStringLiteral("message")).toString(), QStringLiteral("Two files for the group"));
+    }
+
 };
 
 QTEST_MAIN(ImsgTests)

@@ -7340,6 +7340,10 @@ void Backend::refineChatServiceFromMessage(const QString &chatGuid, const QJsonO
     }
 }
 
+static bool isPendingLocalGroupGuid(const QString &guid) {
+    return guid.contains(QStringLiteral(";+;bp-pending-group-"));
+}
+
 void Backend::processChatsMetadata(const QJsonArray &arr) {
     bool chatsAddedOrModified = false;
     bool watermarksChanged = false;
@@ -7495,6 +7499,29 @@ void Backend::processChatsMetadata(const QJsonArray &arr) {
             rebuildChatPresentation(entry);
             m_chats.append(entry);
             chatsAddedOrModified = true;
+            if (entry.isGroup && entry.participantHandles.size() >= 2 && !isPendingLocalGroupGuid(guid)) {
+                QSet<QString> incomingPartSet;
+                for (const QString &ph : std::as_const(entry.participantHandles)) {
+                    const QString cp = canonicalizeAddress(ph);
+                    incomingPartSet.insert((cp.isEmpty() ? ph.trimmed() : cp).toLower());
+                }
+                QString matchedPendingGuid;
+                for (const ChatEntry &cand : std::as_const(m_chats)) {
+                    if (!isPendingLocalGroupGuid(cand.guid) || cand.participantHandles.size() < 2) continue;
+                    QSet<QString> pendSet;
+                    for (const QString &ph : cand.participantHandles) {
+                        const QString cp = canonicalizeAddress(ph);
+                        pendSet.insert((cp.isEmpty() ? ph.trimmed() : cp).toLower());
+                    }
+                    if (pendSet == incomingPartSet) {
+                        matchedPendingGuid = cand.guid;
+                        break;
+                    }
+                }
+                if (!matchedPendingGuid.isEmpty()) {
+                    promotePendingGroupChatGuid(matchedPendingGuid, guid, entry.chatIdentifier);
+                }
+            }
         }
     }
 
@@ -8167,6 +8194,127 @@ QString Backend::resolveCanonicalChatGuid(const QString &chatGuid) const {
         cur = next;
     }
     return cur;
+}
+
+QString Backend::promotePendingGroupChatGuid(const QString &pendingGuid, const QString &createdGuid, const QString &chatIdentifier) {
+    const QString oldGuid = pendingGuid.trimmed();
+    const QString rawNew = createdGuid.trimmed();
+    if (rawNew.isEmpty()) return oldGuid;
+    const QString newGuid = resolveCanonicalChatGuid(rawNew);
+    if (oldGuid.isEmpty() || oldGuid == newGuid) return newGuid;
+
+    m_canonicalChatAliases.insert(oldGuid, newGuid);
+
+    if (m_chatParticipants.contains(oldGuid)) {
+        const QStringList parts = m_chatParticipants.take(oldGuid);
+        if (!m_chatParticipants.contains(newGuid) || m_chatParticipants.value(newGuid).isEmpty()) {
+            m_chatParticipants.insert(newGuid, parts);
+        }
+    }
+    if (m_chatMessagesCache.contains(oldGuid)) {
+        const QHash<QString, QJsonObject> movedMsgs = m_chatMessagesCache.take(oldGuid);
+        auto &destMap = m_chatMessagesCache[newGuid];
+        for (auto it = movedMsgs.constBegin(); it != movedMsgs.constEnd(); ++it) {
+            if (!destMap.contains(it.key())) {
+                destMap.insert(it.key(), it.value());
+            }
+        }
+    }
+    if (m_failedOptimisticMessages.contains(oldGuid)) {
+        const QVariantList movedFailed = m_failedOptimisticMessages.take(oldGuid);
+        QVariantList &destFailed = m_failedOptimisticMessages[newGuid];
+        for (const QVariant &v : movedFailed) {
+            QVariantMap fm = v.toMap();
+            fm.insert(QStringLiteral("chatGuid"), newGuid);
+            destFailed.append(fm);
+        }
+    }
+    for (auto it = m_pendingDeliveryMessages.begin(); it != m_pendingDeliveryMessages.end(); ++it) {
+        if (it.value() == oldGuid) {
+            it.value() = newGuid;
+        }
+    }
+    for (int i = 0; i < m_messages.size(); ++i) {
+        QVariantMap m = m_messages[i].toMap();
+        if (m.value(QStringLiteral("chatGuid")).toString() == oldGuid) {
+            m.insert(QStringLiteral("chatGuid"), newGuid);
+            m_messages[i] = m;
+        }
+    }
+
+    const qsizetype pinIdx = m_pinnedChats.indexOf(oldGuid);
+    if (pinIdx >= 0) {
+        if (m_pinnedChats.contains(newGuid)) {
+            m_pinnedChats.removeAt(pinIdx);
+        } else {
+            m_pinnedChats[pinIdx] = newGuid;
+        }
+    }
+    if (m_mutedChats.remove(oldGuid)) m_mutedChats.insert(newGuid);
+    if (m_unreadOverrides.contains(oldGuid)) {
+        const int uo = m_unreadOverrides.take(oldGuid);
+        if (!m_unreadOverrides.contains(newGuid)) m_unreadOverrides.insert(newGuid, uo);
+    }
+    if (m_readWatermarks.contains(oldGuid)) {
+        const qint64 wm = m_readWatermarks.take(oldGuid);
+        m_readWatermarks[newGuid] = qMax(m_readWatermarks.value(newGuid, 0), wm);
+    }
+    if (m_localReadMutationTimeMs.contains(oldGuid)) {
+        const qint64 lm = m_localReadMutationTimeMs.take(oldGuid);
+        m_localReadMutationTimeMs[newGuid] = qMax(m_localReadMutationTimeMs.value(newGuid, 0), lm);
+    }
+    if (m_chatStyles.contains(oldGuid)) {
+        const int st = m_chatStyles.take(oldGuid);
+        if (!m_chatStyles.contains(newGuid)) m_chatStyles.insert(newGuid, st);
+    }
+    m_pendingGroupAutoService.remove(oldGuid);
+
+    int oldIdx = -1;
+    int newIdx = -1;
+    for (int i = 0; i < m_chats.size(); ++i) {
+        if (m_chats[i].guid == oldGuid) oldIdx = i;
+        else if (m_chats[i].guid == newGuid) newIdx = i;
+    }
+    const QString resolvedIdent = !chatIdentifier.trimmed().isEmpty()
+                                      ? chatIdentifier.trimmed()
+                                      : newGuid.section(QStringLiteral(";+;"), 1);
+    const QString newSvc = newGuid.startsWith(QStringLiteral("SMS;"))
+                               ? QStringLiteral("SMS")
+                               : (newGuid.startsWith(QStringLiteral("RCS;")) ? QStringLiteral("RCS") : QStringLiteral("iMessage"));
+    if (oldIdx >= 0 && newIdx >= 0) {
+        const ChatEntry src = m_chats.takeAt(oldIdx);
+        if (oldIdx < newIdx) {
+            --newIdx;
+        }
+        ChatEntry &dest = m_chats[newIdx];
+        dest.isArchived = dest.isArchived || src.isArchived;
+        if (dest.participantHandles.isEmpty()) dest.participantHandles = src.participantHandles;
+        if (src.lastMessageDate > dest.lastMessageDate) {
+            dest.lastMessageDate = src.lastMessageDate;
+            dest.lastMessagePreview = src.lastMessagePreview;
+            dest.relativeTime = src.relativeTime;
+        }
+        rebuildChatPresentation(dest);
+    } else if (oldIdx >= 0) {
+        ChatEntry &entry = m_chats[oldIdx];
+        entry.guid = newGuid;
+        entry.chatIdentifier = resolvedIdent;
+        entry.service = newSvc;
+        entry.siblingGuids = QStringList{newGuid};
+        rebuildChatPresentation(entry);
+    }
+
+    const bool wasSelected = (m_selectedChatGuid == oldGuid);
+    if (wasSelected) {
+        m_selectedChatGuid = newGuid;
+    }
+    sortChats();
+    emit chatsChanged();
+    if (wasSelected) {
+        emit selectedChatChanged();
+    }
+    saveAppState();
+    return newGuid;
 }
 
 void Backend::recordChatGroupMetadata(const QJsonObject &chatObj) {
@@ -10236,7 +10384,7 @@ void Backend::applyRemoteTyping(const QString &chatGuid, bool display) {
 void Backend::sendTypingState(const QString &chatGuid, bool typing) {
     if (chatGuid.isEmpty() || m_demoMode || m_serverUrl.isEmpty() || m_password.isEmpty()) return;
     const QString sendGuid = resolveActiveSendChatGuid(resolveCanonicalChatGuid(chatGuid));
-    if (sendGuid.isEmpty()) return;
+    if (sendGuid.isEmpty() || isPendingLocalGroupGuid(sendGuid)) return;
     // Only the newest state per chat matters, so a queued request for the same chat is replaced
     for (int i = 0; i < m_typingRequestQueue.size(); ++i) {
         if (m_typingRequestQueue[i].first == sendGuid) { m_typingRequestQueue.removeAt(i); break; }
@@ -11610,7 +11758,7 @@ void Backend::rebuildSelectedChatMessages() {
 }
 
 void Backend::loadChatMessages(const QString &chatGuid) {
-    if (chatGuid.isEmpty() || m_demoMode || m_serverUrl.isEmpty() || m_password.isEmpty()) return;
+    if (chatGuid.isEmpty() || isPendingLocalGroupGuid(chatGuid) || m_demoMode || m_serverUrl.isEmpty() || m_password.isEmpty()) return;
     if (tailnetCheckPending()) {  // the password can't be sent yet; load once the check ends
         m_resumeAfterTailnetCheck = true;
         return;
@@ -13200,7 +13348,7 @@ void Backend::markChatRead(const QString &chatGuid) {
         emit selectedChatChanged();
     }
 
-    if (m_demoMode || m_serverUrl.isEmpty() || m_password.isEmpty()) return;
+    if (m_demoMode || isPendingLocalGroupGuid(resolvedGuid) || m_serverUrl.isEmpty() || m_password.isEmpty()) return;
 
     const QString encoded = QString::fromUtf8(QUrl::toPercentEncoding(resolvedGuid));
     QNetworkRequest req = makeRequest(QStringLiteral("/api/v1/chat/%1/read").arg(encoded));
@@ -13255,7 +13403,7 @@ void Backend::markChatUnread(const QString &chatGuid) {
         emit selectedChatChanged();
     }
 
-    if (m_demoMode || m_serverUrl.isEmpty() || m_password.isEmpty()) return;
+    if (m_demoMode || isPendingLocalGroupGuid(resolvedGuid) || m_serverUrl.isEmpty() || m_password.isEmpty()) return;
 
     const QString encoded = QString::fromUtf8(QUrl::toPercentEncoding(resolvedGuid));
     QNetworkRequest req = makeRequest(QStringLiteral("/api/v1/chat/%1/unread").arg(encoded));
@@ -13475,7 +13623,8 @@ void Backend::sendMessageInternal(const QString &chatGuid, const QString &text, 
         payload.insert(QStringLiteral("partIndex"), partIndex);
     }
 
-    auto finalizeSentMessage = [this, canonicalGuid, tempGuid, trimmed, optNowMs](const QByteArray &bytes, const QString &sentTempGuid) -> bool {
+    auto finalizeSentMessage = [this, canonicalGuid, tempGuid, trimmed, optNowMs](const QByteArray &bytes, const QString &sentTempGuid, const QString &overrideCanonicalGuid = QString()) -> bool {
+        const QString effCanonicalGuid = overrideCanonicalGuid.trimmed().isEmpty() ? canonicalGuid : overrideCanonicalGuid.trimmed();
         QJsonParseError parseErr{};
         const QJsonDocument doc = QJsonDocument::fromJson(bytes, &parseErr);
         if (parseErr.error != QJsonParseError::NoError || !doc.isObject()) {
@@ -13533,13 +13682,13 @@ void Backend::sendMessageInternal(const QString &chatGuid, const QString &text, 
                     errObj.insert(QStringLiteral("dateCreated"), optNowMs);
                 }
                 m_seenMessageGuids.insert(realGuid);
-                removeFailedOptimisticMessage(canonicalGuid, tempGuid);
-                if (m_chatMessagesCache.contains(canonicalGuid)) {
-                    m_chatMessagesCache[canonicalGuid].remove(tempGuid);
+                removeFailedOptimisticMessage(effCanonicalGuid, tempGuid);
+                if (m_chatMessagesCache.contains(effCanonicalGuid)) {
+                    m_chatMessagesCache[effCanonicalGuid].remove(tempGuid);
                 }
-                cacheMessageForChat(canonicalGuid, errObj);
+                cacheMessageForChat(effCanonicalGuid, errObj);
                 saveMessagesCache();
-                if (canonicalGuid == m_selectedChatGuid) {
+                if (effCanonicalGuid == m_selectedChatGuid) {
                     rebuildSelectedChatMessages();
                 }
                 emit toastMessage(QStringLiteral("⚠ Message failed to send"));
@@ -13575,7 +13724,7 @@ void Backend::sendMessageInternal(const QString &chatGuid, const QString &text, 
                 }
                 pendingObj.insert(QStringLiteral("pending"), true);
             }
-            cacheMessageForChat(canonicalGuid, pendingObj);
+            cacheMessageForChat(effCanonicalGuid, pendingObj);
             saveMessagesCache();
             return true;
         }
@@ -13612,20 +13761,20 @@ void Backend::sendMessageInternal(const QString &chatGuid, const QString &text, 
                 m_expiredPendingDeliveryGuids.remove(tempGuid);
                 m_inFlightDeliveryCheckGuids.remove(tempGuid);
                 m_messageObservationSeq.remove(tempGuid);
-                if (m_chatMessagesCache.contains(canonicalGuid)) {
-                    m_chatMessagesCache[canonicalGuid].remove(tempGuid);
+                if (m_chatMessagesCache.contains(effCanonicalGuid)) {
+                    m_chatMessagesCache[effCanonicalGuid].remove(tempGuid);
                 }
             }
             if (dateCreated > m_lastMessageTimestamp) {
                 m_lastMessageTimestamp = dateCreated;
             }
-            cacheMessageForChat(canonicalGuid, normalizedObj);
+            cacheMessageForChat(effCanonicalGuid, normalizedObj);
 
             int mergedErrCode = 0;
             const QString finalReceipt = resolveMergedOutgoingReceiptAndPending(
-                canonicalGuid, realGuid, normalizedObj, &mergedErrCode);
+                effCanonicalGuid, realGuid, normalizedObj, &mergedErrCode);
 
-            if (canonicalGuid == m_selectedChatGuid) {
+            if (effCanonicalGuid == m_selectedChatGuid) {
                 int realIdx = -1;
                 QList<int> dupOrTempIndices;
                 for (int i = 0; i < m_messages.size(); ++i) {
@@ -13693,10 +13842,15 @@ void Backend::sendMessageInternal(const QString &chatGuid, const QString &text, 
     };
 
     auto markOptimisticFailed = [this, canonicalGuid, tempGuid, optimistic]() {
+        const QString curCanon = resolveCanonicalChatGuid(canonicalGuid);
         if (m_chatMessagesCache.contains(canonicalGuid)) {
             m_chatMessagesCache[canonicalGuid].remove(tempGuid);
         }
+        if (curCanon != canonicalGuid && m_chatMessagesCache.contains(curCanon)) {
+            m_chatMessagesCache[curCanon].remove(tempGuid);
+        }
         QVariantMap failedCopy = optimistic;
+        failedCopy.insert(QStringLiteral("chatGuid"), curCanon);
         failedCopy.insert(QStringLiteral("receiptText"), QStringLiteral("⚠ Not Delivered"));
         failedCopy.insert(QStringLiteral("isFailed"), true);
         failedCopy.insert(QStringLiteral("errorCode"), 4);
@@ -13705,11 +13859,12 @@ void Backend::sendMessageInternal(const QString &chatGuid, const QString &text, 
                                                failedCopy.value(QStringLiteral("isEdited")).toBool(),
                                                failedCopy.value(QStringLiteral("sendEffectLabel")).toString(),
                                                true));
-        if (canonicalGuid == m_selectedChatGuid) {
+        if (curCanon == m_selectedChatGuid || canonicalGuid == m_selectedChatGuid) {
             bool updated = false;
             for (int i = 0; i < m_messages.size(); ++i) {
                 QVariantMap m = m_messages[i].toMap();
                 if (m.value(QStringLiteral("guid")).toString() == tempGuid) {
+                    m.insert(QStringLiteral("chatGuid"), curCanon);
                     m.insert(QStringLiteral("receiptText"), QStringLiteral("⚠ Not Delivered"));
                     m.insert(QStringLiteral("isFailed"), true);
                     m.insert(QStringLiteral("errorCode"), 4);
@@ -13724,12 +13879,12 @@ void Backend::sendMessageInternal(const QString &chatGuid, const QString &text, 
                     break;
                 }
             }
-            recordFailedOptimisticMessage(canonicalGuid, failedCopy);
+            recordFailedOptimisticMessage(curCanon, failedCopy);
             if (updated) {
                 emit messagesChanged();
             }
         } else {
-            recordFailedOptimisticMessage(canonicalGuid, failedCopy);
+            recordFailedOptimisticMessage(curCanon, failedCopy);
         }
         emit toastMessage(QStringLiteral("⚠ Message failed to send"));
     };
@@ -13780,131 +13935,276 @@ void Backend::sendMessageInternal(const QString &chatGuid, const QString &text, 
         });
     };
 
-    ++m_activeSendCount;
-    emit sendingMessageChanged();
-    QNetworkRequest sendReq = makeRequest(QStringLiteral("/api/v1/message/text"));
-    sendReq.setPriority(QNetworkRequest::HighPriority);
-    sendReq.setTransferTimeout(45000);
-    QNetworkReply *reply = m_sendNam.post(sendReq, QJsonDocument(payload).toJson(QJsonDocument::Compact));
-    connect(reply, &QNetworkReply::finished, this, [this, reply, canonicalGuid, sendChatGuid, trimmed, tempGuid, cleanEffectId, payload, finalizeSentMessage, markOptimisticFailed, extractSendError, sendViaNewChat, finishSendTrack]() {
-        reply->deleteLater();
-        if (reply->error() != QNetworkReply::NoError) {
-            const QByteArray errBytes = reply->isOpen() ? reply->readAll() : QByteArray();
-            const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
-            const bool chatMissing = (status == 404 || errBytes.contains("Chat does not exist") || errBytes.contains("chat does not exist"));
-            if (chatMissing && sendChatGuid.contains(QStringLiteral(";-;"))) {
-                sendViaNewChat();
-                return;
-            }
-            if (errBytes.contains("Message send failed") || reply->error() == QNetworkReply::TimeoutError) {
-                const QString detail = extractSendError(errBytes);
-                markOptimisticFailed();
-                if (!detail.isEmpty()) {
-                    emit toastMessage(QStringLiteral("⚠ ") + detail);
+    auto dispatchTextSendRequest = [this, canonicalGuid, sendChatGuid, trimmed, tempGuid, cleanEffectId, payload, finalizeSentMessage, markOptimisticFailed, extractSendError, sendViaNewChat, finishSendTrack](const QString &overrideTargetChatGuid = QString()) {
+        const QString effSendGuid = overrideTargetChatGuid.trimmed().isEmpty() ? sendChatGuid : overrideTargetChatGuid.trimmed();
+        const QString effCanonGuid = resolveCanonicalChatGuid(effSendGuid);
+        QJsonObject effPayload = payload;
+        effPayload.insert(QStringLiteral("chatGuid"), effSendGuid);
+
+        ++m_activeSendCount;
+        emit sendingMessageChanged();
+        QNetworkRequest sendReq = makeRequest(QStringLiteral("/api/v1/message/text"));
+        sendReq.setPriority(QNetworkRequest::HighPriority);
+        sendReq.setTransferTimeout(45000);
+        QNetworkReply *reply = m_sendNam.post(sendReq, QJsonDocument(effPayload).toJson(QJsonDocument::Compact));
+        connect(reply, &QNetworkReply::finished, this, [this, reply, effCanonGuid, effSendGuid, trimmed, tempGuid, cleanEffectId, effPayload, finalizeSentMessage, markOptimisticFailed, extractSendError, sendViaNewChat, finishSendTrack]() {
+            reply->deleteLater();
+            if (reply->error() != QNetworkReply::NoError) {
+                const QByteArray errBytes = reply->isOpen() ? reply->readAll() : QByteArray();
+                const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+                const bool isAmbiguousAsTimeout = errBytes.contains("AppleScript fallback timed out") || errBytes.contains("timed out");
+                const bool chatMissing = !isAmbiguousAsTimeout &&
+                                         (status == 404 || errBytes.contains("Chat does not exist") || errBytes.contains("chat does not exist"));
+                if (chatMissing && effSendGuid.contains(QStringLiteral(";-;"))) {
+                    sendViaNewChat();
+                    return;
                 }
-                loadChatMessages(canonicalGuid);
-                finishSendTrack();
-                return;
-            }
-
-            // If the Cloud Relay returned a transient 502/503/504 or connection drop (e.g. Mac tunnel reconnecting),
-            // retry up to 2 more times with backoff (1.0s, 2.5s = 3 total attempts) before falling back.
-            const bool transientNetErr = (status == 502 || status == 503 || status == 504 ||
-                                          reply->error() == QNetworkReply::RemoteHostClosedError ||
-                                          reply->error() == QNetworkReply::TemporaryNetworkFailureError);
-            if (transientNetErr) {
-                auto attemptRetry = std::make_shared<std::function<void(int)>>();
-                *attemptRetry = [this, attemptRetry, canonicalGuid, sendChatGuid, trimmed, tempGuid, cleanEffectId, payload, finalizeSentMessage, markOptimisticFailed, extractSendError, sendViaNewChat, finishSendTrack](int attemptNum) {
-                    const int delayMs = (attemptNum == 1) ? 1000 : 2500;
-                    QTimer::singleShot(delayMs, this, [this, attemptRetry, attemptNum, canonicalGuid, sendChatGuid, trimmed, tempGuid, cleanEffectId, payload, finalizeSentMessage, markOptimisticFailed, extractSendError, sendViaNewChat, finishSendTrack]() {
-                        QNetworkRequest retryReq = makeRequest(QStringLiteral("/api/v1/message/text"));
-                        retryReq.setPriority(QNetworkRequest::HighPriority);
-                        retryReq.setTransferTimeout(45000);
-                        QNetworkReply *retryReply = m_sendNam.post(retryReq, QJsonDocument(payload).toJson(QJsonDocument::Compact));
-                        connect(retryReply, &QNetworkReply::finished, this, [this, retryReply, attemptRetry, attemptNum, canonicalGuid, sendChatGuid, trimmed, tempGuid, cleanEffectId, finalizeSentMessage, markOptimisticFailed, extractSendError, sendViaNewChat, finishSendTrack]() {
-                            retryReply->deleteLater();
-                            if (retryReply->error() == QNetworkReply::NoError && finalizeSentMessage(retryReply->readAll(), tempGuid)) {
-                                finishSendTrack();
-                                return;
-                            }
-                            const int rStatus = retryReply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
-                            const QByteArray retryErr = retryReply->isOpen() ? retryReply->readAll() : QByteArray();
-                            const bool stillTransient = (rStatus == 502 || rStatus == 503 || rStatus == 504 ||
-                                                         retryReply->error() == QNetworkReply::RemoteHostClosedError ||
-                                                         retryReply->error() == QNetworkReply::TemporaryNetworkFailureError);
-                            if (stillTransient && attemptNum < 2) {
-                                (*attemptRetry)(attemptNum + 1);
-                                return;
-                            }
-                            if (!retryErr.contains("Message send failed") && sendChatGuid.contains(QStringLiteral(";-;"))) {
-                                sendViaNewChat();
-                                return;
-                            }
-                            const QString detail = extractSendError(retryErr);
-                            markOptimisticFailed();
-                            if (!detail.isEmpty()) {
-                                emit toastMessage(QStringLiteral("⚠ ") + detail);
-                            }
-                            loadChatMessages(canonicalGuid);
-                            finishSendTrack();
-                        });
-                    });
-                };
-                (*attemptRetry)(1);
-                return;
-            }
-
-            // AppleScript cannot send expressive effects; fail explicitly rather than stripping effectId.
-            if (!cleanEffectId.isEmpty()) {
-                const QString detail = extractSendError(errBytes);
-                markOptimisticFailed();
-                emit toastMessage(!detail.isEmpty()
-                                      ? (QStringLiteral("⚠ ") + detail)
-                                      : QStringLiteral("⚠ Expressive effects require Private API and failed to send"));
-                loadChatMessages(canonicalGuid);
-                finishSendTrack();
-                return;
-            }
-
-            // Fallback to apple-script method, and if that fails on a brand-new 1:1 chat, create via /api/v1/chat/new
-            const QString fallbackTempGuid = tempGuid + QStringLiteral("-as");
-            QJsonObject fallback;
-            fallback.insert(QStringLiteral("chatGuid"), sendChatGuid);
-            fallback.insert(QStringLiteral("tempGuid"), fallbackTempGuid);
-            fallback.insert(QStringLiteral("message"), trimmed);
-            fallback.insert(QStringLiteral("method"), QStringLiteral("apple-script"));
-            QNetworkRequest req2 = makeRequest(QStringLiteral("/api/v1/message/text"));
-            req2.setPriority(QNetworkRequest::HighPriority);
-            req2.setTransferTimeout(45000);
-            QNetworkReply *r2 = m_sendNam.post(req2, QJsonDocument(fallback).toJson(QJsonDocument::Compact));
-            connect(r2, &QNetworkReply::finished, this, [this, r2, canonicalGuid, sendChatGuid, fallbackTempGuid, finalizeSentMessage, markOptimisticFailed, sendViaNewChat, finishSendTrack]() {
-                r2->deleteLater();
-                if (r2->error() != QNetworkReply::NoError) {
-                    const QByteArray r2Err = r2->isOpen() ? r2->readAll() : QByteArray();
-                    if (!r2Err.contains("Message send failed") && sendChatGuid.contains(QStringLiteral(";-;"))) {
-                        sendViaNewChat();
-                        return;
-                    }
+                if (errBytes.contains("Message send failed") || reply->error() == QNetworkReply::TimeoutError) {
+                    const QString detail = extractSendError(errBytes);
                     markOptimisticFailed();
-                    loadChatMessages(canonicalGuid);
+                    if (!detail.isEmpty()) {
+                        emit toastMessage(QStringLiteral("⚠ ") + detail);
+                    }
+                    loadChatMessages(effCanonGuid);
                     finishSendTrack();
                     return;
                 }
-                if (!finalizeSentMessage(r2->readAll(), fallbackTempGuid)) {
-                    markOptimisticFailed();
-                    loadChatMessages(canonicalGuid);
+
+                // If the Cloud Relay returned a transient 502/503/504 or connection drop (e.g. Mac tunnel reconnecting),
+                // retry up to 2 more times with backoff (1.0s, 2.5s = 3 total attempts) before falling back.
+                const bool transientNetErr = (status == 502 || status == 503 || status == 504 ||
+                                              reply->error() == QNetworkReply::RemoteHostClosedError ||
+                                              reply->error() == QNetworkReply::TemporaryNetworkFailureError);
+                if (transientNetErr) {
+                    using RetryFn = std::function<void(const std::shared_ptr<void> &, int)>;
+                    auto attemptRetry = std::make_shared<RetryFn>();
+                    *attemptRetry = [this, effCanonGuid, effSendGuid, trimmed, tempGuid, cleanEffectId, effPayload, finalizeSentMessage, markOptimisticFailed, extractSendError, sendViaNewChat, finishSendTrack](const std::shared_ptr<void> &keepAlive, int attemptNum) {
+                        const int delayMs = (attemptNum == 1) ? 1000 : 2500;
+                        QTimer::singleShot(delayMs, this, [this, keepAlive, attemptNum, effCanonGuid, effSendGuid, trimmed, tempGuid, cleanEffectId, effPayload, finalizeSentMessage, markOptimisticFailed, extractSendError, sendViaNewChat, finishSendTrack]() {
+                            QNetworkRequest retryReq = makeRequest(QStringLiteral("/api/v1/message/text"));
+                            retryReq.setPriority(QNetworkRequest::HighPriority);
+                            retryReq.setTransferTimeout(45000);
+                            QNetworkReply *retryReply = m_sendNam.post(retryReq, QJsonDocument(effPayload).toJson(QJsonDocument::Compact));
+                            connect(retryReply, &QNetworkReply::finished, this, [this, retryReply, keepAlive, attemptNum, effCanonGuid, effSendGuid, trimmed, tempGuid, cleanEffectId, finalizeSentMessage, markOptimisticFailed, extractSendError, sendViaNewChat, finishSendTrack]() {
+                                retryReply->deleteLater();
+                                if (retryReply->error() == QNetworkReply::NoError && finalizeSentMessage(retryReply->readAll(), tempGuid, effCanonGuid)) {
+                                    finishSendTrack();
+                                    return;
+                                }
+                                const int rStatus = retryReply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+                                const QByteArray retryErr = retryReply->isOpen() ? retryReply->readAll() : QByteArray();
+                                const bool stillTransient = (rStatus == 502 || rStatus == 503 || rStatus == 504 ||
+                                                             retryReply->error() == QNetworkReply::RemoteHostClosedError ||
+                                                             retryReply->error() == QNetworkReply::TemporaryNetworkFailureError);
+                                if (stillTransient && attemptNum < 2) {
+                                    const auto retryPtr = std::static_pointer_cast<RetryFn>(keepAlive);
+                                    if (retryPtr && *retryPtr) {
+                                        (*retryPtr)(keepAlive, attemptNum + 1);
+                                        return;
+                                    }
+                                }
+                                if (!retryErr.contains("Message send failed") && effSendGuid.contains(QStringLiteral(";-;"))) {
+                                    sendViaNewChat();
+                                    return;
+                                }
+                                const QString detail = extractSendError(retryErr);
+                                markOptimisticFailed();
+                                if (!detail.isEmpty()) {
+                                    emit toastMessage(QStringLiteral("⚠ ") + detail);
+                                }
+                                loadChatMessages(effCanonGuid);
+                                finishSendTrack();
+                            });
+                        });
+                    };
+                    (*attemptRetry)(attemptRetry, 1);
+                    return;
                 }
-                finishSendTrack();
-            });
+
+                // AppleScript cannot send expressive effects; fail explicitly rather than stripping effectId.
+                if (!cleanEffectId.isEmpty()) {
+                    const QString detail = extractSendError(errBytes);
+                    markOptimisticFailed();
+                    emit toastMessage(!detail.isEmpty()
+                                          ? (QStringLiteral("⚠ ") + detail)
+                                          : QStringLiteral("⚠ Expressive effects require Private API and failed to send"));
+                    loadChatMessages(effCanonGuid);
+                    finishSendTrack();
+                    return;
+                }
+
+                // Fallback to apple-script method, and if that fails on a brand-new 1:1 chat, create via /api/v1/chat/new
+                const QString fallbackTempGuid = tempGuid + QStringLiteral("-as");
+                QJsonObject fallback;
+                fallback.insert(QStringLiteral("chatGuid"), effSendGuid);
+                fallback.insert(QStringLiteral("tempGuid"), fallbackTempGuid);
+                fallback.insert(QStringLiteral("message"), trimmed);
+                fallback.insert(QStringLiteral("method"), QStringLiteral("apple-script"));
+                QNetworkRequest req2 = makeRequest(QStringLiteral("/api/v1/message/text"));
+                req2.setPriority(QNetworkRequest::HighPriority);
+                req2.setTransferTimeout(45000);
+                QNetworkReply *r2 = m_sendNam.post(req2, QByteArray(QJsonDocument(fallback).toJson(QJsonDocument::Compact)));
+                connect(r2, &QNetworkReply::finished, this, [this, r2, effCanonGuid, effSendGuid, fallbackTempGuid, finalizeSentMessage, markOptimisticFailed, sendViaNewChat, finishSendTrack]() {
+                    r2->deleteLater();
+                    if (r2->error() != QNetworkReply::NoError) {
+                        const QByteArray r2Err = r2->isOpen() ? r2->readAll() : QByteArray();
+                        if (!r2Err.contains("Message send failed") && effSendGuid.contains(QStringLiteral(";-;"))) {
+                            sendViaNewChat();
+                            return;
+                        }
+                        markOptimisticFailed();
+                        loadChatMessages(effCanonGuid);
+                        finishSendTrack();
+                        return;
+                    }
+                    if (!finalizeSentMessage(r2->readAll(), fallbackTempGuid, effCanonGuid)) {
+                        markOptimisticFailed();
+                        loadChatMessages(effCanonGuid);
+                    }
+                    finishSendTrack();
+                });
+                return;
+            }
+
+            if (!finalizeSentMessage(reply->readAll(), tempGuid, effCanonGuid)) {
+                markOptimisticFailed();
+                loadChatMessages(effCanonGuid);
+            }
+            finishSendTrack();
+        });
+    };
+
+    if (isPendingLocalGroupGuid(canonicalGuid) || isPendingLocalGroupGuid(sendChatGuid)) {
+        if (m_serverUrl.isEmpty() || m_password.isEmpty()) {
+            markOptimisticFailed();
             return;
         }
-
-        if (!finalizeSentMessage(reply->readAll(), tempGuid)) {
-            markOptimisticFailed();
-            loadChatMessages(canonicalGuid);
+        if (m_inFlightPendingGroupCreates.contains(canonicalGuid)) {
+            ++m_activeSendCount;
+            emit sendingMessageChanged();
+            m_queuedPendingGroupActions[canonicalGuid].append(
+                [dispatchTextSendRequest, markOptimisticFailed, finishSendTrack](const QString &promotedGuid, bool ok) {
+                    finishSendTrack();
+                    if (ok && !promotedGuid.isEmpty()) {
+                        dispatchTextSendRequest(promotedGuid);
+                    } else {
+                        markOptimisticFailed();
+                    }
+                });
+            return;
         }
-        finishSendTrack();
-    });
+        QStringList groupAddrs = m_chatParticipants.value(canonicalGuid);
+        QString groupSvc = QStringLiteral("iMessage");
+        for (const ChatEntry &c : std::as_const(m_chats)) {
+            if (c.guid == canonicalGuid) {
+                if (groupAddrs.isEmpty()) groupAddrs = c.participantHandles;
+                if (!c.service.trimmed().isEmpty()) groupSvc = normalizeServiceName(c.service.trimmed());
+                break;
+            }
+        }
+        if (groupSvc.isEmpty()) groupSvc = QStringLiteral("iMessage");
+        if (groupAddrs.size() < 2) {
+            markOptimisticFailed();
+            return;
+        }
+        QJsonArray addrArr;
+        for (const QString &a : std::as_const(groupAddrs)) {
+            addrArr.append(a);
+        }
+        QJsonObject newGrpPayload;
+        newGrpPayload.insert(QStringLiteral("addresses"), addrArr);
+        newGrpPayload.insert(QStringLiteral("message"), trimmed);
+        newGrpPayload.insert(QStringLiteral("tempGuid"), tempGuid);
+        newGrpPayload.insert(QStringLiteral("service"), groupSvc);
+        newGrpPayload.insert(QStringLiteral("autoService"), m_pendingGroupAutoService.contains(canonicalGuid));
+        newGrpPayload.insert(QStringLiteral("method"), QStringLiteral("private-api"));
+        if (!cleanEffectId.isEmpty()) {
+            newGrpPayload.insert(QStringLiteral("effectId"), cleanEffectId);
+        }
+
+        m_inFlightPendingGroupCreates.insert(canonicalGuid);
+        ++m_activeSendCount;
+        emit sendingMessageChanged();
+        QNetworkRequest grpReq = makeRequest(QStringLiteral("/api/v1/chat/new"));
+        grpReq.setPriority(QNetworkRequest::HighPriority);
+        grpReq.setTransferTimeout(45000);
+        QNetworkReply *grpReply = m_sendNam.post(grpReq, QJsonDocument(newGrpPayload).toJson(QJsonDocument::Compact));
+        connect(grpReply, &QNetworkReply::finished, this, [this, grpReply, canonicalGuid, tempGuid, trimmed, optNowMs, finalizeSentMessage, markOptimisticFailed, extractSendError, finishSendTrack]() {
+            grpReply->deleteLater();
+            m_inFlightPendingGroupCreates.remove(canonicalGuid);
+            auto drainQueued = [this, canonicalGuid](const QString &resolvedGuid, bool ok) {
+                const auto queued = m_queuedPendingGroupActions.take(canonicalGuid);
+                for (const auto &fn : queued) {
+                    if (fn) fn(resolvedGuid, ok);
+                }
+            };
+            const QByteArray raw = grpReply->readAll();
+            if (grpReply->error() != QNetworkReply::NoError) {
+                QString detail = extractSendError(raw);
+                if (detail.isEmpty()) {
+                    const QJsonObject errObj = QJsonDocument::fromJson(raw).object();
+                    detail = errObj.value(QStringLiteral("message")).toString().trimmed();
+                    if (detail.isEmpty()) detail = errObj.value(QStringLiteral("error")).toString().trimmed();
+                }
+                markOptimisticFailed();
+                if (!detail.isEmpty()) {
+                    emit toastMessage(QStringLiteral("⚠ Failed to create group chat: ") + detail);
+                }
+                drainQueued(QString(), false);
+                finishSendTrack();
+                return;
+            }
+
+            const QJsonObject root = QJsonDocument::fromJson(raw).object();
+            const QJsonObject data = root.value(QStringLiteral("data")).toObject();
+            QString createdGuid = data.value(QStringLiteral("guid")).toString().trimmed();
+            if (createdGuid.isEmpty()) {
+                createdGuid = data.value(QStringLiteral("chatGuid")).toString().trimmed();
+            }
+            if (createdGuid.isEmpty()) {
+                const QJsonArray pendingMsgs = data.value(QStringLiteral("messages")).toArray();
+                if (data.value(QStringLiteral("chatGuidPending")).toBool() || !pendingMsgs.isEmpty()) {
+                    finalizeSentMessage(raw, tempGuid, canonicalGuid);
+                    emit toastMessage(QStringLiteral("ℹ Group message sent; waiting for Apple Messages to sync group conversation"));
+                    QTimer::singleShot(1500, this, [this]() { fetchChatsMetadata(); });
+                    drainQueued(QString(), false);
+                    finishSendTrack();
+                    return;
+                }
+                markOptimisticFailed();
+                emit toastMessage(QStringLiteral("⚠ Failed to create group chat: server did not return a chat GUID"));
+                drainQueued(QString(), false);
+                finishSendTrack();
+                return;
+            }
+
+            const QString chatIdent = data.value(QStringLiteral("chatIdentifier")).toString().trimmed();
+            const QString promotedGuid = promotePendingGroupChatGuid(canonicalGuid, createdGuid, chatIdent);
+            const QJsonArray msgsArr = data.value(QStringLiteral("messages")).toArray();
+            const bool finalized = !msgsArr.isEmpty() && finalizeSentMessage(raw, tempGuid, promotedGuid);
+            if (!finalized) {
+                QJsonObject pendingObj;
+                pendingObj.insert(QStringLiteral("guid"), tempGuid);
+                pendingObj.insert(QStringLiteral("tempGuid"), tempGuid);
+                pendingObj.insert(QStringLiteral("text"), trimmed);
+                pendingObj.insert(QStringLiteral("isFromMe"), true);
+                pendingObj.insert(QStringLiteral("isSent"), false);
+                pendingObj.insert(QStringLiteral("isDelivered"), false);
+                pendingObj.insert(QStringLiteral("pending"), true);
+                pendingObj.insert(QStringLiteral("dateCreated"), optNowMs);
+                m_recentlySentMessageAtMs.insert(tempGuid, QDateTime::currentMSecsSinceEpoch());
+                cacheMessageForChat(promotedGuid, pendingObj);
+                loadChatMessages(promotedGuid);
+            }
+            fetchChatsMetadata();
+            const bool firstMsgOk = msgsArr.isEmpty() || (msgsArr.first().toObject().value(QStringLiteral("error")).toInt(0) == 0);
+            drainQueued(promotedGuid, firstMsgOk);
+            finishSendTrack();
+        });
+        return;
+    }
+
+    dispatchTextSendRequest();
 }
 
 void Backend::resendMessage(const QString &chatGuid, const QString &failedGuid, const QString &text) {
@@ -14693,6 +14993,10 @@ void Backend::deleteChat(const QString &chatGuid) {
             clearPendingDeliveryTrackingForGuid(pendKey, true);
         }
     }
+    const auto droppedQueued = m_queuedPendingGroupActions.take(targetGuid);
+    for (const auto &fn : droppedQueued) {
+        if (fn) fn(QString(), false);
+    }
     for (auto failIt = m_failedOptimisticMessages.begin(); failIt != m_failedOptimisticMessages.end();) {
         if (failIt.key() == targetGuid || isSameConversation(failIt.key(), targetGuid)) {
             failIt = m_failedOptimisticMessages.erase(failIt);
@@ -14703,6 +15007,9 @@ void Backend::deleteChat(const QString &chatGuid) {
     m_chatMessageOffset.remove(targetGuid);
     m_chatHasMoreMessages.remove(targetGuid);
     m_unreadOverrides.remove(targetGuid);
+    m_chatParticipants.remove(targetGuid);
+    m_pendingGroupAutoService.remove(targetGuid);
+    m_inFlightPendingGroupCreates.remove(targetGuid);
 
     int removedIdx = -1;
     for (int i = 0; i < m_chats.size(); ++i) {
@@ -14730,7 +15037,7 @@ void Backend::deleteChat(const QString &chatGuid) {
     emit selectedChatChanged();
     emit toastMessage(QStringLiteral("🗑 Conversation deleted"));
 
-    if (m_demoMode || m_serverUrl.isEmpty() || m_password.isEmpty()) {
+    if (m_demoMode || isPendingLocalGroupGuid(targetGuid) || m_serverUrl.isEmpty() || m_password.isEmpty()) {
         return;
     }
 
@@ -15798,9 +16105,143 @@ bool Backend::sendAttachmentInternal(const QString &chatGuid,
         }
     }
     if (!m_demoMode && (m_serverUrl.isEmpty() || !buildApiUrl(QStringLiteral("/api/v1/message/attachment")).isValid())) {
+        if (ownedVoiceRecording) QFile::remove(originalAbsLocalPath);
         emit toastMessage(QStringLiteral("⚠ Relay server not ready; attachment kept in composer"));
-        emit attachmentSendRejected(canonicalGuid, QStringList{originalAbsLocalPath}, cleanCaption);
+        if (!ownedVoiceRecording) emit attachmentSendRejected(canonicalGuid, QStringList{originalAbsLocalPath}, cleanCaption);
         return false;
+    }
+    if (!m_demoMode && (isPendingLocalGroupGuid(canonicalGuid) || isPendingLocalGroupGuid(sendChatGuid))) {
+        if (m_inFlightPendingGroupCreates.contains(canonicalGuid)) {
+            ++m_activeSendCount;
+            emit sendingMessageChanged();
+            m_queuedPendingGroupActions[canonicalGuid].append(
+                [this, canonicalGuid, originalAbsLocalPath, cleanCaption, ownedVoiceRecording](const QString &promotedGuid, bool ok) {
+                    if (m_activeSendCount > 0) {
+                        --m_activeSendCount;
+                        emit sendingMessageChanged();
+                    }
+                    if (ok && !promotedGuid.isEmpty()) {
+                        sendAttachmentInternal(promotedGuid, originalAbsLocalPath, cleanCaption, ownedVoiceRecording);
+                    } else {
+                        if (ownedVoiceRecording) {
+                            QFile::remove(originalAbsLocalPath);
+                        } else {
+                            const QString curCanon = resolveCanonicalChatGuid(canonicalGuid);
+                            emit droppedAttachmentReady(originalAbsLocalPath, curCanon);
+                            emit attachmentSendRejected(curCanon, QStringList{originalAbsLocalPath}, cleanCaption);
+                        }
+                    }
+                });
+            return true;
+        }
+        if (cleanCaption.isEmpty()) {
+            if (ownedVoiceRecording) QFile::remove(originalAbsLocalPath);
+            emit toastMessage(QStringLiteral("⚠ Add a message or send text first to start a new group chat"));
+            if (!ownedVoiceRecording) emit attachmentSendRejected(canonicalGuid, QStringList{originalAbsLocalPath}, cleanCaption);
+            return false;
+        }
+        QStringList groupAddrs = m_chatParticipants.value(canonicalGuid);
+        QString groupSvc = QStringLiteral("iMessage");
+        for (const ChatEntry &c : std::as_const(m_chats)) {
+            if (c.guid == canonicalGuid) {
+                if (groupAddrs.isEmpty()) groupAddrs = c.participantHandles;
+                if (!c.service.trimmed().isEmpty()) groupSvc = normalizeServiceName(c.service.trimmed());
+                break;
+            }
+        }
+        if (groupSvc.isEmpty()) groupSvc = QStringLiteral("iMessage");
+        if (groupAddrs.size() < 2) {
+            if (ownedVoiceRecording) QFile::remove(originalAbsLocalPath);
+            emit toastMessage(QStringLiteral("⚠ At least two recipients are required for a group chat"));
+            if (!ownedVoiceRecording) emit attachmentSendRejected(canonicalGuid, QStringList{originalAbsLocalPath}, cleanCaption);
+            return false;
+        }
+        QJsonArray addrArr;
+        for (const QString &a : std::as_const(groupAddrs)) addrArr.append(a);
+        QJsonObject newGrpPayload{
+            {QStringLiteral("addresses"), addrArr},
+            {QStringLiteral("message"), cleanCaption},
+            {QStringLiteral("service"), groupSvc},
+            {QStringLiteral("autoService"), m_pendingGroupAutoService.contains(canonicalGuid)},
+            {QStringLiteral("method"), QStringLiteral("private-api")},
+        };
+        m_inFlightPendingGroupCreates.insert(canonicalGuid);
+        ++m_activeSendCount;
+        emit sendingMessageChanged();
+        QNetworkRequest grpReq = makeRequest(QStringLiteral("/api/v1/chat/new"));
+        grpReq.setPriority(QNetworkRequest::HighPriority);
+        grpReq.setTransferTimeout(45000);
+        QNetworkReply *grpReply = m_sendNam.post(grpReq, QJsonDocument(newGrpPayload).toJson(QJsonDocument::Compact));
+        connect(grpReply, &QNetworkReply::finished, this, [this, grpReply, canonicalGuid, originalAbsLocalPath, cleanCaption, ownedVoiceRecording]() {
+            grpReply->deleteLater();
+            m_inFlightPendingGroupCreates.remove(canonicalGuid);
+            auto drainQueued = [this, canonicalGuid](const QString &resolvedGuid, bool ok) {
+                const auto queued = m_queuedPendingGroupActions.take(canonicalGuid);
+                for (const auto &fn : queued) {
+                    if (fn) fn(resolvedGuid, ok);
+                }
+            };
+            if (m_activeSendCount > 0) {
+                --m_activeSendCount;
+                emit sendingMessageChanged();
+            }
+            const QByteArray raw = grpReply->readAll();
+            const QJsonObject data = QJsonDocument::fromJson(raw).object().value(QStringLiteral("data")).toObject();
+            QString createdGuid = data.value(QStringLiteral("guid")).toString().trimmed();
+            if (createdGuid.isEmpty()) createdGuid = data.value(QStringLiteral("chatGuid")).toString().trimmed();
+            if (grpReply->error() != QNetworkReply::NoError || createdGuid.isEmpty()) {
+                const QString curCanon = resolveCanonicalChatGuid(canonicalGuid);
+                if (grpReply->error() == QNetworkReply::NoError && data.value(QStringLiteral("chatGuidPending")).toBool()) {
+                    const QJsonArray pMsgs = data.value(QStringLiteral("messages")).toArray();
+                    if (!pMsgs.isEmpty()) {
+                        cacheMessageForChat(curCanon, pMsgs.first().toObject());
+                        if (curCanon == m_selectedChatGuid) rebuildSelectedChatMessages();
+                    }
+                    if (ownedVoiceRecording) {
+                        QFile::remove(originalAbsLocalPath);
+                    } else {
+                        emit droppedAttachmentReady(originalAbsLocalPath, curCanon);
+                    }
+                    emit toastMessage(QStringLiteral("ℹ Group message sent; send attachment once group conversation syncs"));
+                    QTimer::singleShot(1500, this, [this]() { fetchChatsMetadata(); });
+                    drainQueued(QString(), false);
+                    return;
+                }
+                if (ownedVoiceRecording) {
+                    QFile::remove(originalAbsLocalPath);
+                } else {
+                    emit droppedAttachmentReady(originalAbsLocalPath, curCanon);
+                    emit attachmentSendRejected(curCanon, QStringList{originalAbsLocalPath}, cleanCaption);
+                }
+                emit toastMessage(QStringLiteral("⚠ Failed to create group chat before sending attachment"));
+                drainQueued(QString(), false);
+                return;
+            }
+            const QString promotedGuid = promotePendingGroupChatGuid(
+                canonicalGuid, createdGuid, data.value(QStringLiteral("chatIdentifier")).toString().trimmed());
+            const QJsonArray msgsArr = data.value(QStringLiteral("messages")).toArray();
+            int firstMsgErr = 0;
+            if (!msgsArr.isEmpty()) {
+                const QJsonObject firstMsgObj = msgsArr.first().toObject();
+                firstMsgErr = firstMsgObj.value(QStringLiteral("error")).toInt(0);
+                cacheMessageForChat(promotedGuid, firstMsgObj);
+                if (promotedGuid == m_selectedChatGuid) rebuildSelectedChatMessages();
+            }
+            fetchChatsMetadata();
+            if (firstMsgErr != 0) {
+                if (ownedVoiceRecording) {
+                    QFile::remove(originalAbsLocalPath);
+                } else {
+                    emit droppedAttachmentReady(originalAbsLocalPath, promotedGuid);
+                }
+                emit toastMessage(QStringLiteral("⚠ Initial group message failed; attachment kept in composer"));
+                drainQueued(promotedGuid, false);
+                return;
+            }
+            sendAttachmentInternal(promotedGuid, originalAbsLocalPath, QString(), ownedVoiceRecording);
+            drainQueued(promotedGuid, true);
+        });
+        return true;
     }
     const QString tempGuid = QStringLiteral("temp-att-") + QUuid::createUuid().toString(QUuid::WithoutBraces);
     const bool isImg = isImageMimeOrExt(QString(), fi.fileName());
@@ -16385,13 +16826,13 @@ QString Backend::canonicalizeAddress(const QString &raw) {
     for (const QChar &ch : s) {
         if (ch.isDigit()) digits.append(ch);
     }
+    if (!digits.isEmpty() && s.startsWith(QLatin1Char('+'))) {
+        return QLatin1Char('+') + digits;
+    }
     if (digits.size() == 10) {
         return QStringLiteral("+1") + digits;
     }
     if (digits.size() == 11 && digits.startsWith(QLatin1Char('1'))) {
-        return QLatin1Char('+') + digits;
-    }
-    if (!digits.isEmpty() && s.startsWith(QLatin1Char('+'))) {
         return QLatin1Char('+') + digits;
     }
     if (digits.size() >= 7) {
@@ -16840,15 +17281,30 @@ void Backend::createGroupChat(const QStringList &addresses, const QString &messa
         return;
     }
 
+    const bool explicitServiceRequested = !service.trimmed().isEmpty();
+    QString normSvc = normalizeServiceName(service.trimmed());
+    if (normSvc.isEmpty()) normSvc = QStringLiteral("iMessage");
+
     // Reuse an existing group chat matching the exact canonical participant set
     for (const ChatEntry &c : std::as_const(m_chats)) {
         if (!c.isGroup || c.participantHandles.size() < 2) continue;
+        if (explicitServiceRequested && !c.service.trimmed().isEmpty() &&
+            normalizeServiceName(c.service.trimmed()) != normSvc) {
+            continue;
+        }
         QSet<QString> existingSet;
         for (const QString &ph : c.participantHandles) {
             const QString canonPh = canonicalizeAddress(ph);
             existingSet.insert((canonPh.isEmpty() ? ph.trimmed() : canonPh).toLower());
         }
         if (existingSet == seenNorm) {
+            if (isPendingLocalGroupGuid(c.guid)) {
+                if (explicitServiceRequested) {
+                    m_pendingGroupAutoService.remove(c.guid);
+                } else {
+                    m_pendingGroupAutoService.insert(c.guid);
+                }
+            }
             selectChat(c.guid);
             if (!msg.isEmpty()) {
                 sendMessage(c.guid, msg);
@@ -16857,111 +17313,34 @@ void Backend::createGroupChat(const QStringList &addresses, const QString &messa
         }
     }
 
-    QString normSvc = normalizeServiceName(service.trimmed());
-    if (normSvc.isEmpty()) normSvc = QStringLiteral("iMessage");
-
-    if (m_demoMode || m_serverUrl.isEmpty() || m_password.isEmpty()) {
-        const QString newGroupGuid = QStringLiteral("%1;+;group-%2")
-                                         .arg(normSvc, QUuid::createUuid().toString(QUuid::Id128).left(12));
-        m_chatParticipants.insert(newGroupGuid, uniqueAddrs);
-
-        ChatEntry entry;
-        entry.guid = newGroupGuid;
-        entry.chatIdentifier = newGroupGuid.section(QStringLiteral(";+;"), 1);
-        entry.participantHandles = uniqueAddrs;
-        entry.isGroup = true;
-        entry.service = normSvc;
-        entry.lastMessageDate = QDateTime::currentMSecsSinceEpoch();
-        entry.lastMessagePreview = msg.isEmpty() ? QStringLiteral("New group conversation") : msg;
-        entry.relativeTime = QStringLiteral("now");
-        entry.unreadCount = 0;
-        rebuildChatPresentation(entry);
-
-        m_chats.prepend(entry);
-        sortChats();
-        selectChat(newGroupGuid);
-        if (!msg.isEmpty()) {
-            sendMessage(newGroupGuid, msg);
-        }
-        return;
+    const QString newGroupGuid =
+        (m_demoMode || m_serverUrl.isEmpty() || m_password.isEmpty())
+            ? QStringLiteral("%1;+;group-%2").arg(normSvc, QUuid::createUuid().toString(QUuid::Id128).left(12))
+            : QStringLiteral("%1;+;bp-pending-group-%2").arg(normSvc, QUuid::createUuid().toString(QUuid::Id128).left(12));
+    m_chatParticipants.insert(newGroupGuid, uniqueAddrs);
+    if (!explicitServiceRequested) {
+        m_pendingGroupAutoService.insert(newGroupGuid);
     }
 
-    QJsonArray addrArr;
-    for (const QString &a : uniqueAddrs) {
-        addrArr.append(a);
+    ChatEntry entry;
+    entry.guid = newGroupGuid;
+    entry.chatIdentifier = newGroupGuid.section(QStringLiteral(";+;"), 1);
+    entry.participantHandles = uniqueAddrs;
+    entry.isGroup = true;
+    entry.service = normSvc;
+    entry.lastMessageDate = QDateTime::currentMSecsSinceEpoch();
+    entry.lastMessagePreview = msg.isEmpty() ? QStringLiteral("New group conversation") : msg;
+    entry.relativeTime = QStringLiteral("now");
+    entry.unreadCount = 0;
+    rebuildChatPresentation(entry);
+
+    m_chats.prepend(entry);
+    sortChats();
+    emit chatsChanged();
+    selectChat(newGroupGuid);
+    if (!msg.isEmpty()) {
+        sendMessage(newGroupGuid, msg);
     }
-    QJsonObject payload;
-    payload.insert(QStringLiteral("addresses"), addrArr);
-    payload.insert(QStringLiteral("message"), msg);
-    payload.insert(QStringLiteral("service"), normSvc);
-    payload.insert(QStringLiteral("method"), QStringLiteral("private-api"));
-
-    ++m_activeSendCount;
-    emit sendingMessageChanged();
-
-    QNetworkRequest req = makeRequest(QStringLiteral("/api/v1/chat/new"));
-    req.setPriority(QNetworkRequest::HighPriority);
-    req.setTransferTimeout(45000);
-    QNetworkReply *reply = m_sendNam.post(req, QJsonDocument(payload).toJson(QJsonDocument::Compact));
-    connect(reply, &QNetworkReply::finished, this, [this, reply, uniqueAddrs, normSvc, msg]() {
-        reply->deleteLater();
-        --m_activeSendCount;
-        emit sendingMessageChanged();
-
-        const QByteArray raw = reply->readAll();
-        if (reply->error() != QNetworkReply::NoError) {
-            QString detail;
-            const QJsonObject errObj = QJsonDocument::fromJson(raw).object();
-            detail = errObj.value(QStringLiteral("message")).toString().trimmed();
-            if (detail.isEmpty()) detail = errObj.value(QStringLiteral("error")).toString().trimmed();
-            if (detail.isEmpty()) detail = sanitizeNetworkErrorString(reply->errorString(), m_password);
-            emit toastMessage(QStringLiteral("⚠ Failed to create group chat: ") + detail);
-            return;
-        }
-
-        const QJsonObject root = QJsonDocument::fromJson(raw).object();
-        const QJsonObject data = root.value(QStringLiteral("data")).toObject();
-        QString createdGuid = data.value(QStringLiteral("guid")).toString().trimmed();
-        if (createdGuid.isEmpty()) {
-            createdGuid = data.value(QStringLiteral("chatGuid")).toString().trimmed();
-        }
-        if (createdGuid.isEmpty()) {
-            emit toastMessage(QStringLiteral("⚠ Failed to create group chat: server did not return a chat GUID"));
-            return;
-        }
-
-        const QString canonicalGuid = resolveCanonicalChatGuid(createdGuid);
-        bool exists = false;
-        for (const ChatEntry &c : std::as_const(m_chats)) {
-            if (c.guid == canonicalGuid || c.guid == createdGuid) {
-                exists = true;
-                break;
-            }
-        }
-        if (!exists) {
-            m_chatParticipants.insert(canonicalGuid, uniqueAddrs);
-            ChatEntry entry;
-            entry.guid = canonicalGuid;
-            entry.chatIdentifier = data.value(QStringLiteral("chatIdentifier")).toString().trimmed();
-            if (entry.chatIdentifier.isEmpty()) {
-                entry.chatIdentifier = canonicalGuid.section(QStringLiteral(";+;"), 1);
-            }
-            entry.participantHandles = uniqueAddrs;
-            entry.isGroup = true;
-            entry.service = normSvc;
-            entry.lastMessageDate = QDateTime::currentMSecsSinceEpoch();
-            entry.lastMessagePreview = msg.isEmpty() ? QStringLiteral("New group conversation") : msg;
-            entry.relativeTime = QStringLiteral("now");
-            entry.unreadCount = 0;
-            rebuildChatPresentation(entry);
-            m_chats.prepend(entry);
-            sortChats();
-            emit chatsChanged();
-        }
-
-        selectChat(canonicalGuid);
-        fetchChatsMetadata();
-    });
 }
 
 void Backend::registerWindow(QObject *window) {
@@ -20510,6 +20889,11 @@ void Backend::sendRecordedVoiceMemo() {
         emit toastMessage(QStringLiteral("⚠ Relay server not ready; voice memo kept as draft"));
         return;
     }
+    const QString selCanon = resolveCanonicalChatGuid(m_selectedChatGuid);
+    if (!m_demoMode && isPendingLocalGroupGuid(selCanon)) {
+        emit toastMessage(QStringLiteral("⚠ Send a text message first to start the group chat, then send your voice memo"));
+        return;
+    }
     clearStagedVoiceMemo(false);
     emit voiceRecordingChanged();
     sendAttachmentInternal(m_selectedChatGuid, recPath, QString(), true);
@@ -20596,6 +20980,11 @@ void Backend::scheduleMessage(const QString &text, qint64 sendAtMs, const QStrin
         if (previous.isEmpty()) id.clear();
     }
     if (chatGuid.isEmpty()) return;
+    if (!m_demoMode && isPendingLocalGroupGuid(resolveCanonicalChatGuid(chatGuid))) {
+        emit toastMessage(QStringLiteral("⚠ Send an initial message to start the group chat before scheduling messages"));
+        emit scheduledMessageFailed(chatGuid, trimmed);
+        return;
+    }
     if (id.isEmpty()) id = QStringLiteral("sched-") + QUuid::createUuid().toString(QUuid::WithoutBraces);
     QVariantMap raw;
     raw.insert(QStringLiteral("id"), id);
@@ -23019,6 +23408,20 @@ bool Backend::sendAttachments(const QString &chatGuid, const QStringList &filePa
     if (validPaths.isEmpty()) {
         emit attachmentSendRejected(canonicalGuid, rejectedPaths.isEmpty() ? filePaths : rejectedPaths, cleanCaption);
         return false;
+    }
+    if (!m_demoMode && isPendingLocalGroupGuid(canonicalGuid) && !m_inFlightPendingGroupCreates.contains(canonicalGuid)) {
+        if (cleanCaption.isEmpty()) {
+            emit toastMessage(QStringLiteral("⚠ Add a message or send text first to start a new group chat"));
+            emit attachmentSendRejected(canonicalGuid, validPaths, cleanCaption);
+            return false;
+        }
+        if (!sendAttachment(canonicalGuid, validPaths.first(), cleanCaption)) {
+            return false;
+        }
+        for (int i = 1; i < validPaths.size(); ++i) {
+            sendAttachment(canonicalGuid, validPaths.at(i), QString());
+        }
+        return true;
     }
     for (int i = 0; i < validPaths.size(); ++i) {
         const bool isLast = (i == validPaths.size() - 1);
