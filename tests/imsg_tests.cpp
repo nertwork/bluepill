@@ -4907,7 +4907,9 @@ private slots:
         });
 
         const QByteArray brokenChat = "iMessage;-;+15555550130";
+        const QByteArray overloadedChat = "iMessage;-;+15555550131";
         int chatLoads = 0;
+        int getFallbackLoads = 0;
         QHash<QTcpSocket *, QByteArray> pending;
         QTcpServer server;
         QVERIFY(server.listen(QHostAddress::LocalHost, 0));
@@ -4928,14 +4930,21 @@ private slots:
                     const QByteArray reqLine = req.split('\n').value(0).trimmed();
                     QByteArray status = "200 OK";
                     QByteArray body = "{\"status\":200,\"message\":\"Success\",\"data\":[]}";
+                    const bool isGetFallback = reqLine.contains("/api/v1/chat/") && reqLine.contains("/message");
                     const bool chatLoad = (reqLine.contains("/api/v1/message/query") && req.contains(brokenChat)) ||
-                                          (reqLine.contains("/api/v1/chat/") && reqLine.contains("/message"));
+                                          (isGetFallback && reqLine.contains("15555550130"));
+                    const bool overloadedLoad = (reqLine.contains("/api/v1/message/query") && req.contains(overloadedChat)) ||
+                                                (isGetFallback && reqLine.contains("15555550131"));
                     if (reqLine.contains("/api/v1/server/info")) {
                         body = "{\"status\":200,\"message\":\"Success\",\"data\":{\"server_version\":\"1.3.1\",\"os_version\":\"14.8\",\"private_api\":false,\"chat_db_readable\":true}}";
                     } else if (chatLoad) {
                         ++chatLoads;
+                        if (isGetFallback) ++getFallbackLoads;
                         status = "507 Insufficient Storage";
                         body = "{\"status\":507,\"message\":\"The Mac running bluepill-server is out of disk space\",\"data\":null,\"error\":\"mac_disk_full\"}";
+                    } else if (overloadedLoad) {
+                        status = "503 Service Unavailable";
+                        body = "{\"status\":503,\"message\":\"Upstream proxy temporarily busy\",\"data\":null,\"error\":\"relay_upstream_overloaded\"}";
                     }
                     sock->write("HTTP/1.1 " + status + "\r\nContent-Type: application/json\r\nContent-Length: "
                                 + QByteArray::number(body.size()) + "\r\nConnection: close\r\n\r\n" + body);
@@ -4957,8 +4966,9 @@ private slots:
         bool everDisconnected = false;
         QObject::connect(&b, &Backend::statusChanged, &b, [&]() { if (!b.connected()) everDisconnected = true; });
         b.selectChat(QString::fromUtf8(brokenChat));
-        // POST, then the GET fallback, fail; the chat is retried with growing delays
+        // POST 507 fails directly without firing a redundant GET /chat/:guid/message query
         QTRY_VERIFY_WITH_TIMEOUT(b.chatLoadFailureCountForTest(QString::fromUtf8(brokenChat)) >= 2, 8000);
+        QCOMPARE(getFallbackLoads, 0);
         for (int i = 0; i < 4; ++i) {
             b.pollDeltaForTest();
             QTest::qWait(100);
@@ -4973,6 +4983,18 @@ private slots:
             if (args.value(0).toString().contains(QStringLiteral("out of disk space"))) ++diskToasts;
         }
         QCOMPARE(diskToasts, 1);
+
+        // Non-chat_db_unreadable 503 preserves its JSON body for handleChatLoadFailure logging
+        static QStringList loadWarnings;
+        loadWarnings.clear();
+        const QtMessageHandler prevWarn = qInstallMessageHandler([](QtMsgType, const QMessageLogContext &, const QString &msg) {
+            if (msg.contains(QStringLiteral("loadChatMessages"))) loadWarnings.append(msg);
+        });
+        auto restoreWarn = qScopeGuard([prevWarn]() { qInstallMessageHandler(prevWarn); });
+        b.selectChat(QString::fromUtf8(overloadedChat));
+        QTRY_VERIFY_WITH_TIMEOUT(b.chatLoadFailureCountForTest(QString::fromUtf8(overloadedChat)) >= 1, 5000);
+        QVERIFY2(loadWarnings.join('\n').contains(QStringLiteral("relay_upstream_overloaded")), qPrintable(loadWarnings.join('\n')));
+        QVERIFY(!b.macNeedsFullDiskAccess());
     }
 
     void testOneToOneIMessageAndSmsChatsShowAsOneConversation() {
@@ -4985,6 +5007,10 @@ private slots:
         b.setConfigFilePath(tempDir.filePath(QStringLiteral("config_dm.json")));
         const QString imsg = QStringLiteral("iMessage;-;+15555550140");
         const QString sms = QStringLiteral("SMS;-;+15555550140");
+        const QString fmtImsg = QStringLiteral("iMessage;-;+15555550145");
+        const QString fmtSms = QStringLiteral("SMS;-;55555550145");
+        const QString bizA = QStringLiteral("iMessage;-;urn:biz:9999999999-a");
+        const QString bizB = QStringLiteral("iMessage;-;urn:biz:9999999999-b");
         const QString other = QStringLiteral("iMessage;-;+15555550141");
         const QJsonObject smsChat{
             {QStringLiteral("guid"), sms},
@@ -4996,15 +5022,35 @@ private slots:
             QJsonObject{{QStringLiteral("guid"), imsg}, {QStringLiteral("chatIdentifier"), QStringLiteral("+15555550140")},
                         {QStringLiteral("style"), 45}, {QStringLiteral("lastMessageDate"), 1000LL}},
             smsChat,
+            QJsonObject{{QStringLiteral("guid"), fmtImsg}, {QStringLiteral("chatIdentifier"), QStringLiteral("+15555550145")},
+                        {QStringLiteral("style"), 45}, {QStringLiteral("lastMessageDate"), 1500LL}},
+            QJsonObject{{QStringLiteral("guid"), fmtSms}, {QStringLiteral("chatIdentifier"), QStringLiteral("55555550145")},
+                        {QStringLiteral("style"), 45}, {QStringLiteral("lastMessageDate"), 1600LL}},
+            QJsonObject{{QStringLiteral("guid"), bizA}, {QStringLiteral("chatIdentifier"), QStringLiteral("urn:biz:9999999999-a")},
+                        {QStringLiteral("style"), 45}, {QStringLiteral("lastMessageDate"), 800LL}},
+            QJsonObject{{QStringLiteral("guid"), bizB}, {QStringLiteral("chatIdentifier"), QStringLiteral("urn:biz:9999999999-b")},
+                        {QStringLiteral("style"), 45}, {QStringLiteral("lastMessageDate"), 700LL}},
             QJsonObject{{QStringLiteral("guid"), other}, {QStringLiteral("chatIdentifier"), QStringLiteral("+15555550141")},
                         {QStringLiteral("style"), 45}, {QStringLiteral("lastMessageDate"), 500LL}}
         });
-        QCOMPARE(b.totalChatCount(), 2);
+        QCOMPARE(b.totalChatCount(), 5);
         QCOMPARE(b.resolveCanonicalChatGuidForTest(sms), imsg);
+        QCOMPARE(b.resolveCanonicalChatGuidForTest(fmtSms), fmtImsg);
+        QCOMPARE(b.resolveCanonicalChatGuidForTest(bizA), bizA);
+        QCOMPARE(b.resolveCanonicalChatGuidForTest(bizB), bizB);
         QCOMPARE(b.resolveCanonicalChatGuidForTest(other), other);
         QStringList listed;
         for (const QVariant &v : b.chats()) listed << v.toMap().value(QStringLiteral("guid")).toString();
-        QVERIFY2(listed.contains(imsg) && !listed.contains(sms) && listed.contains(other), qPrintable(listed.join(',')));
+        QVERIFY2(listed.contains(imsg) && !listed.contains(sms) && listed.contains(fmtImsg) && !listed.contains(fmtSms) &&
+                 listed.contains(bizA) && listed.contains(bizB) && listed.contains(other), qPrintable(listed.join(',')));
+
+        // Muting the merged iMessage conversation also mutes its SMS sibling
+        b.toggleChatMute(imsg);
+        QVERIFY(b.isChatMuted(imsg));
+        QVERIFY(b.isChatMuted(sms));
+        b.toggleChatMute(imsg);
+        QVERIFY(!b.isChatMuted(imsg));
+        QVERIFY(!b.isChatMuted(sms));
 
         // A text sent as SMS lands in the merged conversation
         b.ingestMessagesForTest(QJsonArray{QJsonObject{

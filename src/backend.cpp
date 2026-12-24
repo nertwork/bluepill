@@ -2346,10 +2346,15 @@ void Backend::toggleNotifications() {
 }
 
 void Backend::toggleChatMute(const QString &chatGuid) {
-    const QString target = chatGuid.isEmpty() ? m_selectedChatGuid : chatGuid;
-    if (target.isEmpty()) return;
-    if (m_mutedChats.contains(target)) {
+    const QString rawTarget = chatGuid.isEmpty() ? m_selectedChatGuid : chatGuid;
+    if (rawTarget.isEmpty()) return;
+    const QString target = resolveCanonicalChatGuid(rawTarget);
+    if (isChatMuted(rawTarget)) {
+        m_mutedChats.remove(rawTarget);
         m_mutedChats.remove(target);
+        for (const QString &sib : m_chatSiblingGuids.value(target)) {
+            m_mutedChats.remove(sib);
+        }
         emit toastMessage(QStringLiteral("🔔 Conversation unmuted"));
     } else {
         m_mutedChats.insert(target);
@@ -2357,13 +2362,16 @@ void Backend::toggleChatMute(const QString &chatGuid) {
     }
     saveAppState();
     emit chatsChanged();
-    if (target == m_selectedChatGuid) {
+    if (rawTarget == m_selectedChatGuid || target == m_selectedChatGuid) {
         emit selectedChatChanged();
     }
 }
 
 bool Backend::isChatMuted(const QString &chatGuid) const {
-    return !chatGuid.isEmpty() && m_mutedChats.contains(chatGuid);
+    if (chatGuid.isEmpty()) return false;
+    if (m_mutedChats.contains(chatGuid)) return true;
+    const QString canon = resolveCanonicalChatGuid(chatGuid);
+    return !canon.isEmpty() && m_mutedChats.contains(canon);
 }
 
 void Backend::togglePinChat(const QString &chatGuid) {
@@ -6574,8 +6582,10 @@ void Backend::maybeResumeHistoryAfterDenial() {
 bool Backend::handleChatDbUnreadableReply(QNetworkReply *reply) {
     if (!reply) return false;
     if (reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt() != 503) return false;
-    const QJsonObject root = QJsonDocument::fromJson(reply->readAll()).object();
+    // Peek rather than readAll() so non-chat_db_unreadable 503 replies keep their body for handleChatLoadFailure().
+    const QJsonObject root = QJsonDocument::fromJson(reply->peek(65536)).object();
     if (root.value(QStringLiteral("error")).toString() != QStringLiteral("chat_db_unreadable")) return false;
+    reply->readAll();
     // The relay answered, so it isn't a network failure; it just can't read chat.db.
     handleNetworkSuccess();
     setMacNeedsFullDiskAccess(true);
@@ -8207,11 +8217,20 @@ QString Backend::computeGroupMergeKey(const ChatEntry &entry) const {
                        || entry.chatIdentifier.startsWith(QStringLiteral("chat"));
     if (!isGrp) {
         // Messages keeps one 1:1 chat per service (iMessage;-;X, SMS;-;X, RCS;-;X) and shows
-        // them as one conversation; an older relay sends them separately, so merge here too.
+        // them as one conversation; normalize phone identifiers so +1XXX and XXX merge too.
         QString ident = entry.chatIdentifier.trimmed();
         const int sep = g.indexOf(QStringLiteral(";-;"));
         if (ident.isEmpty() && sep >= 0) ident = g.mid(sep + 3).trimmed();
-        return (sep >= 0 && !ident.isEmpty()) ? QStringLiteral("dm:") + ident.toLower() : QString();
+        bool hasAlpha = false;
+        bool hasDigit = false;
+        for (QChar ch : ident) {
+            if (ch.isLetter()) hasAlpha = true;
+            else if (ch.isDigit()) hasDigit = true;
+        }
+        const QString norm = (!ident.contains(QLatin1Char('@')) && !hasAlpha && hasDigit)
+                                 ? normalizeHandle(ident)
+                                 : ident.toLower();
+        return (sep >= 0 && !norm.isEmpty()) ? QStringLiteral("dm:") + norm : QString();
     }
 
     QString origGrpId = entry.originalGroupId.trimmed();
@@ -11578,6 +11597,17 @@ void Backend::loadChatMessages(const QString &chatGuid) {
             return;
         }
         if (reply->error() != QNetworkReply::NoError) {
+            const int postStatus = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+            if (postStatus == 503 || postStatus == 507) {
+                const bool denied = handleChatDbUnreadableReply(reply);
+                const int retryMs = denied ? 10000 : handleChatLoadFailure(reply, chatGuid, QStringLiteral("loadChatMessages"));
+                QTimer::singleShot(retryMs, this, [this, chatGuid, reqSeq]() {
+                    if (reqSeq == m_messageRequestSeq && m_selectedChatGuid == chatGuid && !m_activeMessagesReply) {
+                        loadChatMessages(chatGuid);
+                    }
+                });
+                return;
+            }
             // Fallback to GET /api/v1/chat/:guid/message if POST query fails
             const QString encodedGuid = QString::fromUtf8(QUrl::toPercentEncoding(chatGuid));
             const QString path = QStringLiteral("/api/v1/chat/%1/message?limit=150&sort=DESC&with=attachment,handle,attributedbody").arg(encodedGuid);
@@ -12115,7 +12145,7 @@ void Backend::loadOlderMessages() {
         emit olderMessagesChanged();
 
         if (reply->error() != QNetworkReply::NoError) {
-            if (!handleChatDbUnreadableReply(reply)) handleChatLoadFailure(reply, QString(), QStringLiteral("loadOlderMessages"));
+            if (!handleChatDbUnreadableReply(reply)) handleChatLoadFailure(reply, chatGuid, QStringLiteral("loadOlderMessages"));
             return;
         }
         handleNetworkSuccess();
@@ -17478,12 +17508,14 @@ void Backend::sendTestNotification() {
 }
 
 void Backend::notifyIncomingMessage(const QString &chatGuid, const QString &sender, const QString &preview) {
-    if (!areOmarchyNotificationsEnabled() || m_mutedChats.contains(chatGuid)) return;
-    if (m_notificationMuteWhenActive && m_windowActive && !m_selectedChatGuid.isEmpty() && chatGuid == m_selectedChatGuid) {
+    const QString canonGuid = chatGuid.isEmpty() ? QString() : resolveCanonicalChatGuid(chatGuid);
+    if (!areOmarchyNotificationsEnabled() || isChatMuted(chatGuid)) return;
+    const QString selectedCanon = m_selectedChatGuid.isEmpty() ? QString() : resolveCanonicalChatGuid(m_selectedChatGuid);
+    if (m_notificationMuteWhenActive && m_windowActive && !selectedCanon.isEmpty() && canonGuid == selectedCanon) {
         return;
     }
     m_notificationCountForTest++;
-    showDesktopNotification(sender, preview, chatGuid);
+    showDesktopNotification(sender, preview, canonGuid);
     if (m_notificationSoundEnabled) {
         playNotificationSound();
     }

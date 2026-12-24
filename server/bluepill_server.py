@@ -3676,6 +3676,15 @@ end run
         return s.lower()
 
     @classmethod
+    def _norm_one_to_one_key(cls, ident: str) -> str:
+        s = (ident or "").strip()
+        if not s:
+            return ""
+        if "@" not in s and not any(ch.isalpha() for ch in s) and any(ch.isdigit() for ch in s):
+            return cls._norm_handle_key(s)
+        return s.lower()
+
+    @classmethod
     def _chat_merge_key(
         cls,
         chat_row: Any,
@@ -3686,9 +3695,9 @@ end run
         is_group = (style == 43) or (";+;" in guid)
         if not is_group:
             # Messages keeps one 1:1 chat per service (iMessage;-;X, SMS;-;X, RCS;-;X) but
-            # shows them as one conversation; key them on the shared chat identifier.
-            ident = cls._one_to_one_identifier(chat_row)
-            return f"dm:{ident.lower()}" if ident else ""
+            # shows them as one conversation; key them on the normalized chat identifier.
+            norm_dm = cls._norm_one_to_one_key(cls._one_to_one_identifier(chat_row))
+            return f"dm:{norm_dm}" if norm_dm else ""
         ogid = str(chat_row["original_group_id"] or "").strip() if "original_group_id" in chat_row.keys() else ""
         if ogid:
             return f"orig:{ogid}"
@@ -3738,15 +3747,26 @@ end run
         is_group = (style == 43) or (";+;" in cg)
         where_parts: List[str] = ["c.guid = ?"]
         params: List[Any] = [cg]
+        norm_dm = ""
         if not is_group:
-            # The same contact's iMessage/SMS/RCS 1:1 chats are one conversation.
+            # The same contact's iMessage/SMS/RCS 1:1 chats are one conversation, even when
+            # one row stores +1XXXXXXXXXX and another stores XXXXXXXXXX.
             ident = self._one_to_one_identifier(base)
-            if not ident:
+            norm_dm = self._norm_one_to_one_key(ident)
+            if not norm_dm:
                 return [base]
-            where_parts.append(
-                "(c.chat_identifier = ? COLLATE NOCASE AND COALESCE(c.style, 45) <> 43 AND c.guid NOT LIKE '%;+;%')"
-            )
-            params.append(ident)
+            if norm_dm.isdigit() and len(norm_dm) >= 7:
+                where_parts.append(
+                    "(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE("
+                    "COALESCE(NULLIF(TRIM(c.chat_identifier), ''), c.guid), '+', ''), '-', ''), '(', ''), ')', ''), ' ', ''), '.', '') LIKE ? "
+                    "AND COALESCE(c.style, 45) <> 43 AND c.guid NOT LIKE '%;+;%')"
+                )
+                params.append(f"%{norm_dm}")
+            else:
+                where_parts.append(
+                    "(c.chat_identifier = ? COLLATE NOCASE AND COALESCE(c.style, 45) <> 43 AND c.guid NOT LIKE '%;+;%')"
+                )
+                params.append(ident)
         else:
             ogid = str(base["original_group_id"] or "").strip()
             gid = str(base["group_id"] or "").strip()
@@ -3836,7 +3856,7 @@ end run
         rows = conn.execute(
             f"""
             SELECT c.ROWID AS rowid, c.guid AS guid, c.style AS style, c.service_name AS service_name,
-                   c.is_archived AS is_archived, {gid_expr}, {ogid_expr},
+                   c.chat_identifier AS chat_identifier, c.is_archived AS is_archived, {gid_expr}, {ogid_expr},
                    COALESCE(MAX(cmj.message_date), 0) AS last_message_date,
                    (SELECT m2.error FROM chat_message_join cmj2
                     JOIN message m2 ON m2.ROWID = cmj2.message_id
@@ -3854,6 +3874,13 @@ end run
             """,
             params,
         ).fetchall()
+        if not is_group and norm_dm:
+            rows = [
+                r
+                for r in rows
+                if str(r["guid"] or "") == cg
+                or self._norm_one_to_one_key(self._one_to_one_identifier(r)) == norm_dm
+            ]
         return rows or [base]
 
     def _resolve_active_send_chat_guid(self, chat_guid: str) -> str:
@@ -7385,8 +7412,9 @@ end run
         cg = (chat_guid or "").strip()
         if not cg:
             return {"chatGuid": "", "typing": False, "dispatched": False}
-        dispatched = self._send_helper_payload("start-typing" if typing else "stop-typing", {"chatGuid": cg})
-        return {"chatGuid": cg, "typing": bool(typing), "dispatched": bool(dispatched)}
+        target_cg = self._resolve_active_send_chat_guid(cg)
+        dispatched = self._send_helper_payload("start-typing" if typing else "stop-typing", {"chatGuid": target_cg})
+        return {"chatGuid": target_cg, "typing": bool(typing), "dispatched": bool(dispatched)}
 
     def delete_chat(self, chat_guid: str) -> Dict[str, Any]:
         cg = (chat_guid or "").strip()
@@ -7528,6 +7556,30 @@ end run
             }
 
     def update_chat_state(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        cg = str(body.get("chatGuid") or "").strip()
+        related_guids: set[str] = {cg} if cg else set()
+        if cg and os.path.exists(self.db_path):
+            try:
+                conn = self._open_chat_db()
+                try:
+                    expanded = self._expand_chat_guids_for_query(conn, cg)
+                    if expanded:
+                        related_guids.update(expanded)
+                finally:
+                    conn.close()
+            except Exception:
+                pass
+        if cg and ";-;" in cg:
+            dm_ident = cg.split(";-;", 1)[1].strip()
+            if dm_ident:
+                dm_variants = {dm_ident}
+                norm_dm = self._norm_one_to_one_key(dm_ident)
+                if norm_dm.isdigit() and len(norm_dm) == 10:
+                    dm_variants.update({norm_dm, f"+1{norm_dm}"})
+                for ident_v in dm_variants:
+                    for svc in ("iMessage", "SMS", "RCS"):
+                        related_guids.add(f"{svc};-;{ident_v}")
+
         with self._chat_state_lock:
             if isinstance(body.get("pinnedChatGuids"), list):
                 self.pinned_chat_guids = [
@@ -7547,26 +7599,25 @@ end run
                     if isinstance(k, str) and isinstance(v, str):
                         self.message_effects[k] = v
                 self.chat_state["messageEffects"] = self.message_effects
-            cg = str(body.get("chatGuid") or "").strip()
             if cg:
                 if "pin" in body:
                     if bool(body["pin"]):
-                        self.unpinned_chat_guids.discard(cg)
+                        self.unpinned_chat_guids.difference_update(related_guids)
                         if cg not in self.pinned_chat_guids:
                             self.pinned_chat_guids.append(cg)
                     else:
-                        self.pinned_chat_guids = [x for x in self.pinned_chat_guids if x != cg]
-                        self.unpinned_chat_guids.add(cg)
+                        self.pinned_chat_guids = [x for x in self.pinned_chat_guids if x not in related_guids]
+                        self.unpinned_chat_guids.update(related_guids)
                 if "mute" in body:
                     if bool(body["mute"]):
-                        self.muted_chat_guids.add(cg)
+                        self.muted_chat_guids.update(related_guids)
                     else:
-                        self.muted_chat_guids.discard(cg)
+                        self.muted_chat_guids.difference_update(related_guids)
                 if "archive" in body:
                     if bool(body["archive"]):
-                        self.archived_chat_guids.add(cg)
+                        self.archived_chat_guids.update(related_guids)
                     else:
-                        self.archived_chat_guids.discard(cg)
+                        self.archived_chat_guids.difference_update(related_guids)
                 if "displayName" in body and isinstance(body["displayName"], str):
                     self.chat_display_names_override[cg] = body["displayName"].strip()
             self._save_chat_state()
@@ -15294,7 +15345,7 @@ class BluePillHTTPHandler(BaseHTTPRequestHandler):
             self._send_json(
                 status,
                 None,
-                MAC_DISK_FULL_MESSAGE if disk_full else f"Internal server error: {type(exc).__name__}",
+                MAC_DISK_FULL_MESSAGE if disk_full else "Internal server error",
                 extra={"error": "mac_disk_full" if disk_full else "internal_error"},
                 head_only=(getattr(self, "command", "") == "HEAD"),
             )
@@ -19752,16 +19803,22 @@ const collectText = (el) => [el.textContent || '', ...(el.children || []).map(co
             CREATE TABLE chat_message_join (chat_id INTEGER, message_id INTEGER, message_date INTEGER);
             CREATE TABLE attachment (ROWID INTEGER PRIMARY KEY, guid TEXT, original_guid TEXT, created_date INTEGER, uti TEXT, mime_type TEXT, transfer_name TEXT, total_bytes INTEGER, transfer_state INTEGER, is_outgoing INTEGER, hide_attachment INTEGER, is_sticker INTEGER, filename TEXT);
             CREATE TABLE message_attachment_join (message_id INTEGER, attachment_id INTEGER);
-            INSERT INTO handle VALUES (1, '+15555550100', 'iMessage', 'us'), (2, '+15555550100', 'SMS', 'us'), (3, '+15555550111', 'iMessage', 'us');
+            INSERT INTO handle VALUES (1, '+15555550100', 'iMessage', 'us'), (2, '+15555550100', 'SMS', 'us'), (3, '+15555550111', 'iMessage', 'us'), (4, '+15555550120', 'iMessage', 'us'), (5, '55555550120', 'SMS', 'us');
             INSERT INTO chat VALUES (10, 'SMS;-;+15555550100', '+15555550100', 45, '', 'G-DM', 'OG-SMS', 'SMS', 0, 0, NULL);
             INSERT INTO chat VALUES (11, 'iMessage;-;+15555550100', '+15555550100', 45, '', 'G-DM', 'G-DM', 'iMessage', 0, 0, NULL);
             INSERT INTO chat VALUES (12, 'iMessage;-;+15555550111', '+15555550111', 45, '', '', '', 'iMessage', 0, 0, NULL);
-            INSERT INTO chat_handle_join VALUES (10, 2), (11, 1), (12, 3);
+            INSERT INTO chat VALUES (13, 'iMessage;-;+15555550120', '+15555550120', 45, '', '', '', 'iMessage', 0, 0, NULL);
+            INSERT INTO chat VALUES (14, 'SMS;-;55555550120', '55555550120', 45, '', '', '', 'SMS', 0, 0, NULL);
+            INSERT INTO chat VALUES (15, 'iMessage;-;urn:biz:9999999999-a', 'urn:biz:9999999999-a', 45, '', '', '', 'iMessage', 0, 0, NULL);
+            INSERT INTO chat VALUES (16, 'iMessage;-;urn:biz:9999999999-b', 'urn:biz:9999999999-b', 45, '', '', '', 'iMessage', 0, 0, NULL);
+            INSERT INTO chat_handle_join VALUES (10, 2), (11, 1), (12, 3), (13, 4), (14, 5);
             INSERT INTO message (ROWID, guid, text, handle_id, error, date, is_from_me, is_sent, service) VALUES
                 (100, 'dm-imsg', 'over iMessage', 1, 0, 700000000000000000, 1, 1, 'iMessage'),
                 (101, 'dm-sms', 'sent as text', 2, 0, 700000001000000000, 1, 1, 'SMS'),
-                (102, 'other', 'someone else', 3, 0, 700000002000000000, 0, 0, 'iMessage');
-            INSERT INTO chat_message_join VALUES (11, 100, 700000000000000000), (10, 101, 700000001000000000), (12, 102, 700000002000000000);
+                (102, 'other', 'someone else', 3, 0, 700000002000000000, 0, 0, 'iMessage'),
+                (103, 'fmt-imsg', 'plus1 format', 4, 0, 700000003000000000, 1, 1, 'iMessage'),
+                (104, 'fmt-sms', '10digit format', 5, 0, 700000004000000000, 1, 1, 'SMS');
+            INSERT INTO chat_message_join VALUES (11, 100, 700000000000000000), (10, 101, 700000001000000000), (12, 102, 700000002000000000), (13, 103, 700000003000000000), (14, 104, 700000004000000000);
             """
         )
         dconn.commit()
@@ -19782,17 +19839,45 @@ const collectText = (el) => [el.textContent || '', ...(el.children || []).map(co
 
         dm_chats = dm_eng.query_chats(limit=20)
         dm_by_guid = {c["guid"]: c for c in dm_chats}
-        assert len(dm_chats) == 2, dm_chats
+        assert len(dm_chats) == 5, dm_chats
         assert "SMS;-;+15555550100" not in dm_by_guid, "the SMS split must fold into the iMessage chat"
+        assert "SMS;-;55555550120" not in dm_by_guid, "+1 vs 10-digit SMS split must fold into the iMessage chat"
+        assert "iMessage;-;urn:biz:9999999999-a" in dm_by_guid and "iMessage;-;urn:biz:9999999999-b" in dm_by_guid, dm_by_guid
         merged_dm = dm_by_guid["iMessage;-;+15555550100"]
         assert set(merged_dm["siblingChatGuids"]) == {"iMessage;-;+15555550100", "SMS;-;+15555550100"}, merged_dm
         assert merged_dm["activeSendChatGuid"] == "iMessage;-;+15555550100", merged_dm
+        merged_fmt = dm_by_guid["iMessage;-;+15555550120"]
+        assert set(merged_fmt["siblingChatGuids"]) == {"iMessage;-;+15555550120", "SMS;-;55555550120"}, merged_fmt
+        for fmt_guid in ("iMessage;-;+15555550120", "SMS;-;55555550120"):
+            fmt_msgs = dm_eng.query_messages({"chatGuid": fmt_guid, "limit": 10})
+            assert {m["guid"] for m in fmt_msgs} == {"fmt-imsg", "fmt-sms"}, (fmt_guid, fmt_msgs)
         assert dm_by_guid["iMessage;-;+15555550111"]["siblingChatGuids"] == ["iMessage;-;+15555550111"], dm_by_guid
         for dm_guid in ("iMessage;-;+15555550100", "SMS;-;+15555550100"):
             dm_msgs = dm_eng.query_messages({"chatGuid": dm_guid, "limit": 10})
             assert {m["guid"] for m in dm_msgs} == {"dm-imsg", "dm-sms"}, (dm_guid, dm_msgs)
         assert dm_eng._resolve_active_send_chat_guid("SMS;-;+15555550100") == "iMessage;-;+15555550100"
+        assert dm_eng._resolve_active_send_chat_guid("SMS;-;55555550120") == "iMessage;-;+15555550120"
         assert dm_eng._resolve_active_send_chat_guid("iMessage;-;+15555550111") == "iMessage;-;+15555550111"
+
+        # Sibling state mutations (archive / mute / pin / typing) cover all merged 1:1 siblings
+        dm_eng.update_chat_state({"chatGuid": "iMessage;-;+15555550100", "archive": True})
+        after_arch = {c["guid"]: c for c in dm_eng.query_chats(limit=20)}
+        assert after_arch["iMessage;-;+15555550100"]["isArchived"] is True, after_arch
+        dm_eng.update_chat_state({"chatGuid": "iMessage;-;+15555550100", "archive": False})
+        assert {c["guid"]: c for c in dm_eng.query_chats(limit=20)}["iMessage;-;+15555550100"]["isArchived"] is False
+
+        dm_eng.update_chat_state({"chatGuid": "SMS;-;+15555550100", "mute": True})
+        assert {c["guid"]: c for c in dm_eng.query_chats(limit=20)}["iMessage;-;+15555550100"]["isMuted"] is True
+        dm_eng.update_chat_state({"chatGuid": "iMessage;-;+15555550100", "mute": False})
+        assert {c["guid"]: c for c in dm_eng.query_chats(limit=20)}["iMessage;-;+15555550100"]["isMuted"] is False
+
+        dm_eng.update_chat_state({"chatGuid": "SMS;-;+15555550100", "pin": True})
+        assert {c["guid"]: c for c in dm_eng.query_chats(limit=20)}["iMessage;-;+15555550100"]["isPinned"] is True
+        dm_eng.update_chat_state({"chatGuid": "iMessage;-;+15555550100", "pin": False})
+        assert {c["guid"]: c for c in dm_eng.query_chats(limit=20)}["iMessage;-;+15555550100"]["isPinned"] is False
+
+        typing_res = dm_eng.set_typing("SMS;-;+15555550100", True)
+        assert typing_res["chatGuid"] == "iMessage;-;+15555550100", typing_res
 
         prev_handler_engine = BluePillHTTPHandler.engine
         BluePillHTTPHandler.engine = dm_eng
@@ -19827,6 +19912,7 @@ const collectText = (el) => [el.textContent || '', ...(el.children || []).map(co
             dm_eng.query_messages = _boom  # type: ignore[method-assign]
             st_boom, body_boom = _dm_query()
             assert st_boom == 500 and body_boom.get("error") == "internal_error", (st_boom, body_boom)
+            assert body_boom.get("message") == "Internal server error", body_boom
             with _LOG_LOCK:
                 recent_logs = "\n".join(list(LOG_RING)[-20:])
             assert "selftest boom" in recent_logs and "Traceback" in recent_logs, recent_logs
