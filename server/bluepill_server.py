@@ -63,7 +63,7 @@ import math
 from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 from typing import Any, Deque, Dict, List, Optional, Tuple
 
-VERSION = "1.3.0"
+VERSION = "1.3.1"
 DEFAULT_CLOUD_RELAY_URL = "wss://api.bluepill.app/tunnel/connect"
 DEFAULT_UPDATES_FEED_URL = "https://api.bluepill.app/api/v1/updates/latest"
 UPDATE_CHECK_INTERVAL_SECONDS = 6 * 3600
@@ -740,17 +740,6 @@ class BluePillEngine:
         enable_background_daemons: bool = True,
         is_ephemeral: Optional[bool] = None,
     ) -> None:
-        self.db_path = os.path.expanduser(db_path or "~/Library/Messages/chat.db")
-        self.addressbook_glob = os.path.expanduser(
-            addressbook_glob
-            or "~/Library/Application Support/AddressBook/Sources/*/AddressBook-v22.abcddb"
-        )
-        self.pinning_plist_path = os.path.expanduser(
-            pinning_plist_path or "~/Library/Preferences/com.apple.messages.pinning.plist"
-        )
-        self.bb_config_db_path = os.path.expanduser(
-            bb_config_db_path or "~/Library/Application Support/bluebubbles-server/config.db"
-        )
         self.helper_port = helper_port
         resolved_ephemeral = (
             bool(is_ephemeral)
@@ -759,6 +748,49 @@ class BluePillEngine:
         )
         is_ephemeral = resolved_ephemeral
         self._is_ephemeral: bool = is_ephemeral
+        self._config_dir: str = (
+            tempfile.mkdtemp(prefix="bluepill_ephemeral_", dir=_SELFTEST_EPHEMERAL_ROOT)
+            if is_ephemeral
+            else os.path.expanduser("~/.config/bluepill")
+        )
+        self.db_path = (
+            os.path.expanduser(db_path)
+            if db_path
+            else (
+                os.path.join(self._config_dir, "chat.db")
+                if is_ephemeral
+                else os.path.expanduser("~/Library/Messages/chat.db")
+            )
+        )
+        self.addressbook_glob = (
+            os.path.expanduser(addressbook_glob)
+            if addressbook_glob
+            else (
+                os.path.join(self._config_dir, "AddressBook", "Sources", "*", "AddressBook-v22.abcddb")
+                if is_ephemeral
+                else os.path.expanduser("~/Library/Application Support/AddressBook/Sources/*/AddressBook-v22.abcddb")
+            )
+        )
+        self.pinning_plist_path = (
+            os.path.expanduser(pinning_plist_path)
+            if pinning_plist_path
+            else (
+                os.path.join(self._config_dir, "com.apple.messages.pinning.plist")
+                if is_ephemeral
+                else os.path.expanduser("~/Library/Preferences/com.apple.messages.pinning.plist")
+            )
+        )
+        self.bb_config_db_path = (
+            os.path.expanduser(bb_config_db_path)
+            if bb_config_db_path
+            else (
+                os.path.join(self._config_dir, "bluebubbles-config.db")
+                if is_ephemeral
+                else os.path.expanduser("~/Library/Application Support/bluebubbles-server/config.db")
+            )
+        )
+        self.notes_db_path: Optional[str] = None
+        self.calendar_db_path: Optional[str] = None
         self._server_cfg_lock = threading.Lock()
         self.server_config_path: Optional[str] = (
             None
@@ -824,11 +856,6 @@ class BluePillEngine:
         self._tx_local = threading.local()
         self.deleted_chat_guids: set[str] = set()
         self.deleted_message_guids: set[str] = set()
-        self._config_dir: str = (
-            tempfile.mkdtemp(prefix="bluepill_ephemeral_", dir=_SELFTEST_EPHEMERAL_ROOT)
-            if is_ephemeral
-            else os.path.expanduser("~/.config/bluepill")
-        )
         self._icloud_store_lock = _CrossProcessStoreLock(self._config_dir)
         self._photos_library_assets: Dict[str, Tuple[str, str]] = {}
         self.photos_library_path: str = (
@@ -1596,7 +1623,7 @@ class BluePillEngine:
         uid = os.getuid() if hasattr(os, "getuid") else 501
 
         # 1. Notes preflight
-        notes_db = os.path.expanduser("~/Library/Group Containers/group.com.apple.notes/NoteStore.sqlite")
+        notes_db = self._resolve_notes_db_path()
         notes_readable = False
         notes_count = 0
         if self.enable_notes:
@@ -1617,11 +1644,7 @@ class BluePillEngine:
                 warnings.append(f"NoteStore.sqlite not found at {notes_db}")
 
         # 2. Calendar preflight
-        cal_candidates = [
-            os.path.expanduser("~/Library/Group Containers/group.com.apple.calendar/Calendar.sqlitedb"),
-            os.path.expanduser("~/Library/Calendars/Calendar.sqlitedb"),
-        ]
-        cal_db = next((p for p in cal_candidates if os.path.exists(p)), cal_candidates[0])
+        cal_db = self._resolve_calendar_db_path()
         cal_readable = False
         cal_events_count = 0
         if self.enable_calendar:
@@ -6477,18 +6500,28 @@ end run
         try:
             with open(abs_file_path, "rb") as fh:
                 head = fh.read(4096)
+                if head.startswith((b"GIF87a", b"GIF89a")):
+                    return True
+                if len(head) >= 16 and head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+                    if len(head) >= 21 and head[12:16] == b"VP8X" and (head[20] & 0x02) != 0:
+                        return True
+                    if b"ANIM" in head[12:] or b"ANMF" in head[12:]:
+                        return True
+                if head.startswith(b"\x89PNG\r\n\x1a\n"):
+                    fh.seek(8)
+                    for _ in range(64):
+                        chdr = fh.read(8)
+                        if len(chdr) < 8:
+                            break
+                        clen = struct.unpack(">I", chdr[:4])[0]
+                        ctype = chdr[4:8]
+                        if ctype == b"acTL":
+                            return True
+                        if ctype in (b"IDAT", b"IEND"):
+                            return False
+                        fh.seek(clen + 4, os.SEEK_CUR)
         except OSError:
             return False
-        if head.startswith((b"GIF87a", b"GIF89a")):
-            return True
-        if len(head) >= 16 and head[:4] == b"RIFF" and head[8:12] == b"WEBP":
-            if b"ANIM" in head[12:] or b"ANMF" in head[12:]:
-                return True
-        if head.startswith(b"\x89PNG\r\n\x1a\n"):
-            actl = head.find(b"acTL")
-            idat = head.find(b"IDAT")
-            if actl != -1 and (idat == -1 or actl < idat):
-                return True
         return False
 
     def _resize_outbound_image_if_needed(
@@ -9756,7 +9789,7 @@ end run
                 except OSError as exc:
                     self.logger.debug("[notes] revision backfill write skipped: %s", exc)
 
-            macos_notes_db = os.path.expanduser("~/Library/Group Containers/group.com.apple.notes/NoteStore.sqlite")
+            macos_notes_db = self._resolve_notes_db_path()
             if os.path.exists(macos_notes_db):
                 try:
                     conn = sqlite3.connect(f"file:{urllib.parse.quote(os.path.abspath(macos_notes_db))}?mode=ro", uri=True)
@@ -10091,7 +10124,7 @@ end run
             found_local = any(isinstance(n, dict) and n.get("id") == clean_id for n in existing)
 
         notestore_info: Optional[Tuple[int, str, int]] = None
-        macos_notes_db = os.path.expanduser("~/Library/Group Containers/group.com.apple.notes/NoteStore.sqlite")
+        macos_notes_db = self._resolve_notes_db_path()
         if clean_id not in del_map and os.path.exists(macos_notes_db):
             try:
                 conn = sqlite3.connect(f"file:{urllib.parse.quote(os.path.abspath(macos_notes_db))}?mode=ro", uri=True)
@@ -10192,6 +10225,41 @@ end run
 
             return self.query_icloud_notes()
 
+    def _resolve_notes_db_path(self) -> str:
+        if self.notes_db_path:
+            return os.path.expanduser(self.notes_db_path)
+        rel = "~/Library/Group Containers/group.com.apple.notes/NoteStore.sqlite"
+        expanded = os.path.expanduser(rel)
+        if self._is_ephemeral:
+            home_dir = os.environ.get("HOME") or ""
+            default_host_path = os.path.join(home_dir, rel[2:]) if home_dir else expanded
+            if not home_dir or os.path.abspath(expanded) == os.path.abspath(default_host_path):
+                return os.path.join(self._config_dir, "NoteStore.sqlite")
+        return expanded
+
+    def _resolve_calendar_db_path(self) -> str:
+        if self.calendar_db_path:
+            return os.path.expanduser(self.calendar_db_path)
+        rels = (
+            "~/Library/Group Containers/group.com.apple.calendar/Calendar.sqlitedb",
+            "~/Library/Calendars/Calendar.sqlitedb",
+        )
+        home_dir = os.environ.get("HOME") or ""
+        default_host_paths = (
+            {os.path.abspath(os.path.join(home_dir, r[2:])) for r in rels}
+            if home_dir
+            else set()
+        )
+        cands: List[str] = []
+        for r in rels:
+            exp = os.path.expanduser(r)
+            if self._is_ephemeral and (not home_dir or os.path.abspath(exp) in default_host_paths):
+                continue
+            cands.append(exp)
+        if not cands:
+            return os.path.join(self._config_dir, "Calendar.sqlitedb")
+        return next((p for p in cands if os.path.exists(p)), cands[0])
+
     def _get_calendar_events_json_path(self) -> str:
         os.makedirs(self._config_dir, exist_ok=True)
         return os.path.join(self._config_dir, "calendar_events.json")
@@ -10207,9 +10275,7 @@ end run
             {"id": "family", "title": "Family", "color": "#FF9500"},
             {"id": "birthdays", "title": "Birthdays", "color": "#8295AF"},
         ]
-        cal_db = os.path.expanduser("~/Library/Group Containers/group.com.apple.calendar/Calendar.sqlitedb")
-        if not os.path.exists(cal_db):
-            cal_db = os.path.expanduser("~/Library/Calendars/Calendar.sqlitedb")
+        cal_db = self._resolve_calendar_db_path()
         if os.path.exists(cal_db):
             try:
                 conn = sqlite3.connect(f"file:{urllib.parse.quote(os.path.abspath(cal_db))}?mode=ro", uri=True)
@@ -10281,9 +10347,7 @@ end run
                 except (OSError, ValueError) as exc:
                     self.logger.warning("[calendar] calendar_events.json read error: %s", exc)
 
-            cal_db = os.path.expanduser("~/Library/Group Containers/group.com.apple.calendar/Calendar.sqlitedb")
-            if not os.path.exists(cal_db):
-                cal_db = os.path.expanduser("~/Library/Calendars/Calendar.sqlitedb")
+            cal_db = self._resolve_calendar_db_path()
             if os.path.exists(cal_db):
                 try:
                     conn = sqlite3.connect(f"file:{urllib.parse.quote(os.path.abspath(cal_db))}?mode=ro", uri=True)
@@ -10499,9 +10563,7 @@ end run
             found_local = any(isinstance(e, dict) and e.get("id") == clean_id for e in existing)
 
         caldb_info: Optional[Tuple[str, str]] = None
-        cal_db = os.path.expanduser("~/Library/Group Containers/group.com.apple.calendar/Calendar.sqlitedb")
-        if not os.path.exists(cal_db):
-            cal_db = os.path.expanduser("~/Library/Calendars/Calendar.sqlitedb")
+        cal_db = self._resolve_calendar_db_path()
         if clean_id not in del_map and os.path.exists(cal_db):
             try:
                 conn = sqlite3.connect(f"file:{urllib.parse.quote(os.path.abspath(cal_db))}?mode=ro", uri=True)
@@ -12145,7 +12207,7 @@ WEB_UI_HTML = r"""<!DOCTYPE html>
     <div class="brand">
       <span class="pill-icon">BP</span>
       <span>BluePill</span>
-      <span class="pill pill-blue">v1.3.0</span>
+      <span class="pill pill-blue">v1.3.1</span>
       <span class="status-dot" id="wcConnDot"></span>
       <span id="serverBadge" class="pill">Enter API Key to Connect</span>
     </div>
@@ -18908,7 +18970,12 @@ const collectText = (el) => [el.textContent || '', ...(el.children || []).map(co
                 assert rp == anim_webp and rm == "image/webp", f"Animated WebP must bypass resize: {rp}, {rm}"
                 apng_path = os.path.join(rdir, "anim.png")
                 with open(apng_path, "wb") as pf:
-                    pf.write(b"\x89PNG\r\n\x1a\n\x00\x00\x00\x08acTL\x00\x00\x00\x02IDAT" + b"\x00" * 4096)
+                    pf.write(
+                        b"\x89PNG\r\n\x1a\n"
+                        + struct.pack(">I", 6000) + b"iCCP" + (b"\x00" * 6004)
+                        + b"\x00\x00\x00\x08acTL\x00\x00\x00\x02\x00\x00\x00\x00\x00\x00\x00\x00"
+                        + b"\x00\x00\x00\x04IDAT" + (b"\x00" * 4096)
+                    )
                 assert engine._is_animated_image_file(apng_path, "image/png") is True
                 rp2, rm2 = engine._resize_outbound_image_if_needed(apng_path, rdir, "../apng.png", "image/png")
                 assert rp2 == apng_path and rm2 == "image/png"
@@ -19280,8 +19347,36 @@ const collectText = (el) => [el.textContent || '', ...(el.children || []).map(co
             }
         )
         test_eng._atomic_write_json(test_eng._get_calendar_events_json_path(), evts_260)
-        snap_with_far = test_eng.query_icloud_events(limit=250, include_event_id="evt-far-future-conflict")
+        with tempfile.TemporaryDirectory(prefix="bp-fake-home-cal-") as fake_home_cal:
+            host_cal_dir = os.path.join(fake_home_cal, "Library", "Calendars")
+            os.makedirs(host_cal_dir, exist_ok=True)
+            host_cal_db = os.path.join(host_cal_dir, "Calendar.sqlitedb")
+            hc = sqlite3.connect(host_cal_db)
+            try:
+                hc.executescript(
+                    "CREATE TABLE Calendar (ROWID INTEGER PRIMARY KEY, title TEXT, color TEXT);"
+                    "CREATE TABLE CalendarItem (ROWID INTEGER PRIMARY KEY, summary TEXT, description TEXT, start_date REAL, end_date REAL, all_day INTEGER, calendar_id INTEGER, unique_identifier TEXT);"
+                    "INSERT INTO Calendar VALUES (1, 'US Holidays', '#FF3B30');"
+                )
+                soon_apple = (time.time() - 978307200.0) + 1800.0
+                hc.execute(
+                    "INSERT INTO CalendarItem VALUES (1, 'Imminent Host Event', '', ?, ?, 1, 1, 'HOST-CAL-IMM-1');",
+                    (soon_apple, soon_apple + 3600.0),
+                )
+                hc.commit()
+            finally:
+                hc.close()
+            prev_home_env = os.environ.get("HOME")
+            os.environ["HOME"] = fake_home_cal
+            try:
+                snap_with_far = test_eng.query_icloud_events(limit=250, include_event_id="evt-far-future-conflict")
+            finally:
+                if prev_home_env is None:
+                    os.environ.pop("HOME", None)
+                else:
+                    os.environ["HOME"] = prev_home_env
         assert len(snap_with_far) == 251
+        assert not any(e.get("id") == "HOST-CAL-IMM-1" for e in snap_with_far), "Ephemeral engine leaked host Calendar.sqlitedb"
         assert any(e.get("id") == "evt-near-249" for e in snap_with_far), "250th in-window event must not be displaced"
         far_entry = next((e for e in snap_with_far if e.get("id") == "evt-far-future-conflict"), None)
         assert far_entry is not None and far_entry.get("outsideWindow") is True

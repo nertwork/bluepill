@@ -17354,6 +17354,22 @@ private slots:
         QTRY_COMPARE_WITH_TIMEOUT(attachmentReqCount, 5, 4000);
         QTRY_COMPARE_WITH_TIMEOUT(b.sendingMessage(), false, 4000);
         QCOMPARE(attachmentFilenames.last(), QStringLiteral("anim.webp"));
+
+        const QString apngPath = tempDir.filePath(QStringLiteral("icc_anim.png"));
+        {
+            QFile pf(apngPath);
+            QVERIFY(pf.open(QIODevice::WriteOnly));
+            pf.write(QByteArrayLiteral("\x89PNG\r\n\x1a\n\x00\x00\x17\x70iCCP"));
+            pf.write(QByteArray(6004, '\x00'));
+            pf.write(QByteArrayLiteral("\x00\x00\x00\x08" "acTL\x00\x00\x00\x02\x00\x00\x00\x00\x00\x00\x00\x00"));
+            pf.write(QByteArrayLiteral("\x00\x00\x20\x00IDAT"));
+            pf.write(QByteArray(16 * 1024, '\x00'));
+            pf.close();
+        }
+        QVERIFY(b.sendAttachment(chatGuid, apngPath, QString()));
+        QTRY_COMPARE_WITH_TIMEOUT(attachmentReqCount, 6, 4000);
+        QTRY_COMPARE_WITH_TIMEOUT(b.sendingMessage(), false, 4000);
+        QCOMPARE(attachmentFilenames.last(), QStringLiteral("icc_anim.png"));
     }
 
 };
