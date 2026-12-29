@@ -5552,17 +5552,29 @@ end run
         if len(clean_addrs) == 1:
             first_addr = clean_addrs[0]
             chat_guid = f"{service};-;{first_addr}"
+            resolved_svc = service
             sent_msgs: List[Dict[str, Any]] = []
             if msg_text:
-                send_payload: Dict[str, Any] = {"chatGuid": chat_guid, "message": msg_text}
+                send_payload: Dict[str, Any] = {
+                    "chatGuid": chat_guid,
+                    "message": msg_text,
+                    "autoService": auto_service,
+                }
                 for opt_k in ("tempGuid", "effectId", "expressiveSendStyleId", "subject", "selectedMessageGuid", "partIndex", "method"):
                     if opt_k in body and body.get(opt_k) is not None:
                         send_payload[opt_k] = body.get(opt_k)
-                sent_msgs.append(self.send_text(send_payload))
+                sent_msg = self.send_text(send_payload)
+                sent_msgs.append(sent_msg)
+                msg_chats = sent_msg.get("chats") if isinstance(sent_msg, dict) else None
+                if isinstance(msg_chats, list) and msg_chats:
+                    actual_guid = str((msg_chats[0] or {}).get("guid") or "").strip()
+                    if ";-;" in actual_guid:
+                        chat_guid = actual_guid
+                        resolved_svc = actual_guid.split(";")[0] or resolved_svc
             return {
                 "guid": chat_guid,
                 "chatIdentifier": first_addr,
-                "participants": [{"address": first_addr, "service": service}],
+                "participants": [{"address": first_addr, "service": resolved_svc}],
                 "messages": sent_msgs,
             }
 
@@ -6287,6 +6299,15 @@ end run
             return None
         clean_helper_guid = (helper_guid or "").strip()
         allowed_guids: set[str] = {chat_guid} if chat_guid else set()
+        if chat_guid and ";-;" in chat_guid:
+            handle_part = chat_guid.split(";-;", 1)[1].strip()
+            if handle_part:
+                allowed_guids.update({
+                    f"iMessage;-;{handle_part}",
+                    f"SMS;-;{handle_part}",
+                    f"RCS;-;{handle_part}",
+                    f"any;-;{handle_part}",
+                })
         if chat_guid and not clean_helper_guid:
             try:
                 conn_exp = self._open_chat_db()
@@ -6563,6 +6584,7 @@ end run
         except (TypeError, ValueError) as exc:
             raise ValueError("Invalid partIndex") from exc
         method_req = (body.get("method") or "private-api").strip().lower()
+        auto_service = bool(body.get("autoService")) if "autoService" in body else True
 
         effective_selected_guid = selected_guid
         effective_part_index = part_index
@@ -6616,6 +6638,7 @@ end run
 
         db_msg: Optional[Dict[str, Any]] = None
         helper_err_detail = ""
+        create_chat_timed_out = False
         try:
             if method_req != "apple-script":
                 try:
@@ -6636,7 +6659,95 @@ end run
                     },
                     wait_timeout=0.8,
                 )
+                helper_state = str(getattr(self._tx_local, "last_state", "") or "")
                 helper_err_detail = str(getattr(self._tx_local, "last_error", "") or "")
+
+                # Brand-new 1:1 chat: Private API "send-message" returns "Chat does not exist!"
+                # when no IMChat exists yet. Create the 1:1 chat + send atomically via Private API
+                # "create-chat" instead of falling straight through to AppleScript (which hangs or
+                # fails when macOS Automation TCC is not granted).
+                if (
+                    not sent
+                    and ";-;" in chat_guid
+                    and helper_state == "helper_error"
+                    and "chat does not exist" in helper_err_detail.lower()
+                    and message
+                ):
+                    recipient = chat_guid.split(";-;", 1)[1].strip()
+                    if recipient:
+                        create_svc = (
+                            "SMS"
+                            if chat_guid.startswith("SMS;")
+                            else ("RCS" if chat_guid.startswith("RCS;") else "iMessage")
+                        )
+                        create_payload: Dict[str, Any] = {
+                            "addresses": [recipient],
+                            "service": create_svc,
+                            "message": message,
+                            "ddScan": 1,
+                        }
+                        if subject:
+                            create_payload["subject"] = subject
+                        if effect_id:
+                            create_payload["effectId"] = effect_id
+                        try:
+                            self._tx_local.last_state = ""
+                            self._tx_local.last_error = ""
+                        except Exception:
+                            pass
+                        c_ok, c_ident = self._send_helper_payload_with_tx(
+                            "create-chat",
+                            create_payload,
+                            wait_timeout=3.0,
+                        )
+                        c_state = str(getattr(self._tx_local, "last_state", "") or "")
+                        c_err = str(getattr(self._tx_local, "last_error", "") or "")
+                        if (
+                            not c_ok
+                            and c_state == "helper_error"
+                            and "failed to find all handles" in c_err.lower()
+                            and auto_service
+                            and create_svc.lower() == "imessage"
+                            and not effect_id
+                        ):
+                            create_svc = "SMS"
+                            create_payload["service"] = "SMS"
+                            try:
+                                self._tx_local.last_state = ""
+                                self._tx_local.last_error = ""
+                            except Exception:
+                                pass
+                            c_ok, c_ident = self._send_helper_payload_with_tx(
+                                "create-chat",
+                                create_payload,
+                                wait_timeout=3.0,
+                            )
+                            c_state = str(getattr(self._tx_local, "last_state", "") or "")
+                            c_err = str(getattr(self._tx_local, "last_error", "") or "")
+                        if c_err:
+                            helper_err_detail = c_err
+                        if c_ok and c_state != "timeout":
+                            sent = True
+                            clean_ident = (c_ident or "").strip()
+                            if ";-;" in clean_ident:
+                                chat_guid = clean_ident
+                                helper_guid = ""
+                            else:
+                                helper_guid = clean_ident
+                                chat_guid = f"{create_svc};-;{recipient}"
+                            allowed_send_chats.update({
+                                chat_guid,
+                                f"iMessage;-;{recipient}",
+                                f"SMS;-;{recipient}",
+                                f"RCS;-;{recipient}",
+                                f"any;-;{recipient}",
+                            })
+                            with self._pending_caption_lock:
+                                text_send_meta["chatGuid"] = chat_guid
+                                text_send_meta["allowedChatGuids"] = set(allowed_send_chats)
+                        elif c_state == "timeout":
+                            create_chat_timed_out = True
+
                 if sent:
                     used_method = "private-api"
                     if helper_guid:
@@ -6650,7 +6761,7 @@ end run
                                 self.chat_state.setdefault("messageEffects", {})[helper_guid] = effect_id
                                 self.message_effects[helper_guid] = effect_id
 
-            if not sent and sys.platform == "darwin" and os.path.exists(self.db_path):
+            if not sent and not create_chat_timed_out and sys.platform == "darwin" and os.path.exists(self.db_path):
                 if effect_id:
                     raise RuntimeError(
                         "Expressive effects require the Private API helper (BlueBubblesHelper); "
@@ -6667,7 +6778,11 @@ end run
                 helper_guid=helper_guid,
                 expected_text=message,
                 require_attachment=False,
-                timeout_s=(0.6 if helper_guid else 1.2) if (sent and os.path.exists(self.db_path)) else 0.05,
+                timeout_s=(
+                    (0.6 if helper_guid else 1.2)
+                    if (sent and os.path.exists(self.db_path))
+                    else (1.5 if (create_chat_timed_out and os.path.exists(self.db_path)) else 0.05)
+                ),
                 text_send_key=text_key,
             )
             # Brief settle window if chat.db row just inserted with isSent=0,error=0 so immediate carrier rejections surface synchronously
@@ -6738,6 +6853,11 @@ end run
             return db_msg
 
         if not sent and sys.platform == "darwin" and os.path.exists(self.db_path):
+            if create_chat_timed_out:
+                raise RuntimeError(
+                    f"Message send failed for {chat_guid}: timed out waiting for Private API helper to create 1:1 chat; "
+                    "check Messages.app before retrying to avoid duplicate messages"
+                )
             as_state = str(getattr(self._tx_local, "last_applescript_state", "") or "")
             as_err = str(getattr(self._tx_local, "last_applescript_error", "") or "")
             self.logger.warning(
@@ -6754,13 +6874,23 @@ end run
                 or "not authorized" in as_err.lower()
             )
             if not is_tcc_denied and as_state == "timeout":
-                tcc_code = _check_macos_automation_permission(
-                    "com.apple.MobileSMS",
-                    ask_user_if_needed=False,
-                    raise_on_deny=False,
-                    helper_app="",
-                )
-                if tcc_code in (-1743, -1744):
+                tcc_result: List[Optional[int]] = [None]
+
+                def _run_tcc_probe() -> None:
+                    try:
+                        tcc_result[0] = _check_macos_automation_permission(
+                            "com.apple.MobileSMS",
+                            ask_user_if_needed=False,
+                            raise_on_deny=False,
+                            helper_app="",
+                        )
+                    except Exception:
+                        tcc_result[0] = None
+
+                probe_thread = threading.Thread(target=_run_tcc_probe, daemon=True)
+                probe_thread.start()
+                probe_thread.join(timeout=1.5)
+                if tcc_result[0] in (-1743, -1744):
                     is_tcc_denied = True
             if is_tcc_denied:
                 raise RuntimeError(
@@ -21531,6 +21661,125 @@ const collectText = (el) => [el.textContent || '', ...(el.children || []).map(co
                             assert "Automation permission" in str(r_tcc), r_tcc
                     finally:
                         globals()["_check_macos_automation_permission"] = orig_tcc_chk
+
+                    # #172 Brand-new 1:1 chat: send_text promotes "Chat does not exist!" to Private API create-chat (never AppleScript)
+                    one_to_one_calls: List[Tuple[str, Dict[str, Any]]] = []
+                    one_to_one_as_calls: List[Tuple[str, str]] = []
+
+                    def _fake_1on1_helper(act: str, data: Dict[str, Any], wait_timeout: float = 0.8) -> Tuple[bool, str]:
+                        one_to_one_calls.append((act, dict(data)))
+                        if act == "send-message":
+                            eng170._tx_local.last_state = "helper_error"
+                            eng170._tx_local.last_error = "Chat does not exist!"
+                            return False, ""
+                        if act == "create-chat":
+                            addrs = data.get("addresses") or []
+                            svc = str(data.get("service") or "iMessage")
+                            target_addr = addrs[0] if addrs else ""
+                            if target_addr in ("+15555550173", "+15555550174", "+15555550175") and svc == "iMessage":
+                                eng170._tx_local.last_state = "helper_error"
+                                eng170._tx_local.last_error = "Failed to find all handles for specified service!"
+                                return False, ""
+                            if target_addr == "+15555550176":
+                                eng170._tx_local.last_state = "timeout"
+                                eng170._tx_local.last_error = ""
+                                return False, ""
+                            msg_uuid = f"172-{svc}-{target_addr[-4:]}"
+                            c172 = sqlite3.connect(g170_db)
+                            try:
+                                next_cid = int(c172.execute("SELECT COALESCE(MAX(ROWID), 0) + 1 FROM chat").fetchone()[0])
+                                next_mid = int(c172.execute("SELECT COALESCE(MAX(ROWID), 0) + 1 FROM message").fetchone()[0])
+                                created_cg = f"{svc};-;{target_addr}"
+                                c172.execute(
+                                    "INSERT INTO chat (ROWID, guid, style, chat_identifier, service_name, room_name, display_name) "
+                                    "VALUES (?, ?, 45, ?, ?, '', '')",
+                                    (next_cid, created_cg, target_addr, svc),
+                                )
+                                c172.execute(
+                                    "INSERT INTO message (ROWID, guid, text, service, date, is_from_me, is_sent, is_delivered, error) "
+                                    "VALUES (?, ?, ?, ?, 700000010000000000, 1, 1, 1, 0)",
+                                    (next_mid, msg_uuid, data.get("message") or "", svc),
+                                )
+                                c172.execute(
+                                    "INSERT INTO chat_message_join (chat_id, message_id, message_date) VALUES (?, ?, 700000010000000000)",
+                                    (next_cid, next_mid),
+                                )
+                                c172.commit()
+                            finally:
+                                c172.close()
+                            eng170._tx_local.last_state = "confirmed"
+                            eng170._tx_local.last_error = ""
+                            return True, msg_uuid
+                        return False, ""
+
+                    eng170._send_helper_payload_with_tx = _fake_1on1_helper  # type: ignore[method-assign]
+                    eng170._send_via_applescript = lambda cg, m, fp=None: one_to_one_as_calls.append((cg, m)) or False  # type: ignore[method-assign]
+
+                    # 1:1 new iMessage number
+                    r172_im = eng170.send_text({
+                        "chatGuid": "iMessage;-;+15555550172",
+                        "message": "Hello new iMessage",
+                        "tempGuid": "temp-172-im",
+                    })
+                    assert r172_im["guid"] == "172-iMessage-0172", r172_im
+                    assert r172_im["tempGuid"] == "temp-172-im", r172_im
+                    assert [c[0] for c in one_to_one_calls] == ["send-message", "create-chat"], one_to_one_calls
+                    assert one_to_one_calls[1][1]["addresses"] == ["+15555550172"], one_to_one_calls
+                    assert one_to_one_calls[1][1]["service"] == "iMessage", one_to_one_calls
+                    assert one_to_one_as_calls == [], f"AppleScript must not run when 1:1 create-chat succeeds: {one_to_one_as_calls}"
+
+                    # 1:1 new SMS/Android number auto-falls back from iMessage to SMS via Private API create-chat
+                    one_to_one_calls.clear()
+                    r172_sms = eng170.send_text({
+                        "chatGuid": "iMessage;-;+15555550173",
+                        "message": "Hello new SMS",
+                        "tempGuid": "temp-172-sms",
+                    })
+                    assert r172_sms["guid"] == "172-SMS-0173", r172_sms
+                    assert r172_sms["chats"][0]["guid"] == "SMS;-;+15555550173", r172_sms
+                    assert [c[0] for c in one_to_one_calls] == ["send-message", "create-chat", "create-chat"], one_to_one_calls
+                    assert [c[1]["service"] for c in one_to_one_calls[1:]] == ["iMessage", "SMS"], one_to_one_calls
+                    assert one_to_one_as_calls == [], one_to_one_as_calls
+
+                    # Explicit autoService=False must NOT silently downgrade iMessage to SMS
+                    one_to_one_calls.clear()
+                    try:
+                        eng170.send_text({
+                            "chatGuid": "iMessage;-;+15555550174",
+                            "message": "Strict iMessage",
+                            "autoService": False,
+                        })
+                        raise AssertionError("Expected RuntimeError when autoService=False and handle not on iMessage")
+                    except RuntimeError as r_strict:
+                        assert "failed to find all handles" in str(r_strict).lower(), r_strict
+                    assert [c[1]["service"] for c in one_to_one_calls[1:]] == ["iMessage"], one_to_one_calls
+
+                    # /api/v1/chat/new for single recipient forwards autoService and reflects resolved SMS guid
+                    one_to_one_calls.clear()
+                    one_to_one_as_calls.clear()
+                    c172_res = eng170.create_chat({
+                        "addresses": ["+15555550175"],
+                        "message": "New 1:1 via chat/new",
+                        "tempGuid": "temp-172-new",
+                    })
+                    assert c172_res["guid"] == "SMS;-;+15555550175", c172_res
+                    assert c172_res["participants"][0]["service"] == "SMS", c172_res
+                    assert c172_res["messages"][0]["guid"] == "172-SMS-0175", c172_res
+                    assert c172_res["messages"][0]["tempGuid"] == "temp-172-new", c172_res
+                    assert one_to_one_as_calls == [], one_to_one_as_calls
+
+                    # Timeout during 1:1 create-chat must NOT fall back to AppleScript (avoid duplicate send)
+                    one_to_one_calls.clear()
+                    one_to_one_as_calls.clear()
+                    try:
+                        eng170.send_text({
+                            "chatGuid": "iMessage;-;+15555550176",
+                            "message": "Timeout test",
+                        })
+                        raise AssertionError("Expected RuntimeError on 1:1 create-chat timeout")
+                    except RuntimeError as r_1on1_to:
+                        assert "timed out" in str(r_1on1_to).lower(), r_1on1_to
+                    assert one_to_one_as_calls == [], f"AppleScript must not run after create-chat timeout: {one_to_one_as_calls}"
                 finally:
                     sys.platform = orig_plat_170  # type: ignore[misc]
 

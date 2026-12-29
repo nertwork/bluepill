@@ -13904,7 +13904,7 @@ void Backend::sendMessageInternal(const QString &chatGuid, const QString &text, 
         return QString();
     };
 
-    auto sendViaNewChat = [this, canonicalGuid, sendChatGuid, trimmed, cleanEffectId, finalizeSentMessage, markOptimisticFailed, finishSendTrack]() {
+    auto sendViaNewChat = [this, canonicalGuid, sendChatGuid, trimmed, tempGuid, cleanEffectId, finalizeSentMessage, markOptimisticFailed, extractSendError, finishSendTrack]() {
         const QString addr = sendChatGuid.section(QStringLiteral(";-;"), 1);
         if (addr.isEmpty()) {
             markOptimisticFailed();
@@ -13915,6 +13915,8 @@ void Backend::sendMessageInternal(const QString &chatGuid, const QString &text, 
         QJsonObject newChatPayload;
         newChatPayload.insert(QStringLiteral("addresses"), QJsonArray{addr});
         newChatPayload.insert(QStringLiteral("message"), trimmed);
+        newChatPayload.insert(QStringLiteral("tempGuid"), tempGuid);
+        newChatPayload.insert(QStringLiteral("autoService"), true);
         newChatPayload.insert(QStringLiteral("method"), QStringLiteral("private-api"));
         if (!cleanEffectId.isEmpty()) {
             newChatPayload.insert(QStringLiteral("effectId"), cleanEffectId);
@@ -13923,12 +13925,17 @@ void Backend::sendMessageInternal(const QString &chatGuid, const QString &text, 
         req3.setPriority(QNetworkRequest::HighPriority);
         req3.setTransferTimeout(45000);
         QNetworkReply *r3 = m_sendNam.post(req3, QJsonDocument(newChatPayload).toJson(QJsonDocument::Compact));
-        connect(r3, &QNetworkReply::finished, this, [this, r3, canonicalGuid, finalizeSentMessage, markOptimisticFailed, finishSendTrack]() {
+        connect(r3, &QNetworkReply::finished, this, [this, r3, canonicalGuid, finalizeSentMessage, markOptimisticFailed, extractSendError, finishSendTrack]() {
             r3->deleteLater();
-            const bool resolved = (r3->error() == QNetworkReply::NoError) && finalizeSentMessage(r3->readAll(), QString());
+            const QByteArray raw = r3->isOpen() ? r3->readAll() : QByteArray();
+            const bool resolved = (r3->error() == QNetworkReply::NoError) && finalizeSentMessage(raw, QString());
             fetchChatsMetadata();
             if (!resolved) {
+                const QString detail = extractSendError(raw);
                 markOptimisticFailed();
+                if (!detail.isEmpty()) {
+                    emit toastMessage(QStringLiteral("⚠ ") + detail);
+                }
                 loadChatMessages(canonicalGuid);
             }
             finishSendTrack();

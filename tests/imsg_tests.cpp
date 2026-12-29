@@ -17583,6 +17583,105 @@ private slots:
         QCOMPARE(chatNewPayloads.first().value(QStringLiteral("message")).toString(), QStringLiteral("Two files for the group"));
     }
 
+    void testNewOneToOneChatFallbackPayloads() {
+        QTemporaryDir tempDir;
+        QVERIFY(tempDir.isValid());
+
+        QTcpServer srv;
+        QVERIFY(srv.listen(QHostAddress::LocalHost, 0));
+        QList<QJsonObject> chatNewPayloads;
+        int textHits = 0;
+        QJsonObject createdMsgObj;
+
+        QObject::connect(&srv, &QTcpServer::newConnection, &srv, [&]() {
+            while (QTcpSocket *sock = srv.nextPendingConnection()) {
+                auto buf = std::make_shared<QByteArray>();
+                QObject::connect(sock, &QTcpSocket::readyRead, sock, [&, sock, buf]() {
+                    buf->append(sock->readAll());
+                    const int hdrEnd = buf->indexOf("\r\n\r\n");
+                    if (hdrEnd < 0) return;
+                    const QByteArray hdr = buf->left(hdrEnd);
+                    int contentLen = 0;
+                    for (const QByteArray &line : hdr.split('\n')) {
+                        if (line.toLower().startsWith("content-length:")) {
+                            contentLen = line.mid(15).trimmed().toInt();
+                        }
+                    }
+                    if (buf->size() < hdrEnd + 4 + contentLen) return;
+                    const QByteArray reqBody = buf->mid(hdrEnd + 4, contentLen);
+                    const QByteArray reqLine = hdr.split('\n').first();
+                    const QByteArray path = reqLine.split(' ').value(1);
+
+                    QByteArray statusLine = "HTTP/1.1 200 OK";
+                    QByteArray body = R"({"status":200,"data":[]})";
+                    if (path.startsWith("/api/v1/message/text")) {
+                        ++textHits;
+                        statusLine = "HTTP/1.1 404 Not Found";
+                        body = R"({"status":404,"message":"Chat does not exist!"})";
+                    } else if (path.startsWith("/api/v1/chat/new")) {
+                        const QJsonObject obj = QJsonDocument::fromJson(reqBody).object();
+                        chatNewPayloads.append(obj);
+                        const QString tg = obj.value(QStringLiteral("tempGuid")).toString();
+                        const QString msg = obj.value(QStringLiteral("message")).toString();
+                        createdMsgObj = QJsonObject{
+                            {QStringLiteral("guid"), QStringLiteral("msg-real-172")},
+                            {QStringLiteral("tempGuid"), tg},
+                            {QStringLiteral("text"), msg},
+                            {QStringLiteral("isFromMe"), true},
+                            {QStringLiteral("isSent"), true},
+                            {QStringLiteral("isDelivered"), true},
+                            {QStringLiteral("error"), 0},
+                            {QStringLiteral("dateCreated"), QDateTime::currentMSecsSinceEpoch()},
+                            {QStringLiteral("chats"), QJsonArray{QJsonObject{{QStringLiteral("guid"), QStringLiteral("SMS;-;+15555550172")}}}},
+                        };
+                        const QJsonObject resp{
+                            {QStringLiteral("status"), 200},
+                            {QStringLiteral("data"), QJsonObject{
+                                {QStringLiteral("guid"), QStringLiteral("SMS;-;+15555550172")},
+                                {QStringLiteral("chatIdentifier"), QStringLiteral("+15555550172")},
+                                {QStringLiteral("messages"), QJsonArray{createdMsgObj}},
+                            }},
+                        };
+                        body = QJsonDocument(resp).toJson(QJsonDocument::Compact);
+                    } else if (path.startsWith("/api/v1/message/query") && !createdMsgObj.isEmpty()) {
+                        body = QJsonDocument(QJsonObject{
+                            {QStringLiteral("status"), 200},
+                            {QStringLiteral("data"), QJsonArray{createdMsgObj}},
+                        }).toJson(QJsonDocument::Compact);
+                    }
+                    const QByteArray httpResp =
+                        statusLine + "\r\nContent-Type: application/json\r\nContent-Length: " +
+                        QByteArray::number(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+                    sock->write(httpResp);
+                    sock->flush();
+                    sock->disconnectFromHost();
+                });
+                QObject::connect(sock, &QTcpSocket::disconnected, sock, &QObject::deleteLater);
+            }
+        });
+
+        Backend b(false);
+        b.setStateFilePath(tempDir.filePath(QStringLiteral("state_172.json")));
+        b.setConfigFilePath(tempDir.filePath(QStringLiteral("config_172.json")));
+        b.saveServerConfig(QStringLiteral("http://127.0.0.1:%1").arg(srv.serverPort()), QString(), QStringLiteral("test-pw-172"));
+
+        b.startNewChat(QStringLiteral("555-555-0172"), QStringLiteral("Hello new number"));
+        QTRY_COMPARE_WITH_TIMEOUT(b.sendingMessage(), false, 4000);
+        QCOMPARE(textHits, 1);
+        QCOMPARE(chatNewPayloads.size(), 1);
+        const QJsonObject p = chatNewPayloads.first();
+        QCOMPARE(p.value(QStringLiteral("addresses")).toArray().size(), 1);
+        QCOMPARE(p.value(QStringLiteral("addresses")).toArray().first().toString(), QStringLiteral("+15555550172"));
+        QCOMPARE(p.value(QStringLiteral("message")).toString(), QStringLiteral("Hello new number"));
+        QCOMPARE(p.value(QStringLiteral("autoService")).toBool(), true);
+        QVERIFY(p.value(QStringLiteral("tempGuid")).toString().startsWith(QStringLiteral("temp-")));
+        QCOMPARE(b.messages().size(), 1);
+        const QVariantMap finalMsg = b.messages().first().toMap();
+        QCOMPARE(finalMsg.value(QStringLiteral("guid")).toString(), QStringLiteral("msg-real-172"));
+        QCOMPARE(finalMsg.value(QStringLiteral("isFailed")).toBool(), false);
+        QVERIFY(finalMsg.value(QStringLiteral("receiptText")).toString() != QStringLiteral("Sending..."));
+    }
+
 };
 
 QTEST_MAIN(ImsgTests)
