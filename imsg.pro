@@ -14,7 +14,7 @@ win32 {
 CONFIG += c++20
 
 TARGET = bluepill
-VERSION = 1.3.1
+VERSION = 1.3.2
 TEMPLATE = app
 
 DESTDIR = .
