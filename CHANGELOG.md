@@ -2,6 +2,12 @@
 
 All notable changes to **BluePill** (`bluepill` / `imsg`) are documented in this file.
 
+## [1.3.2] - 2026-12-29
+
+### Fixed
+- **New 1:1 Phone Number Sending via Private API `create-chat` (`#172` / `#173`, `server/bluepill_server.py`, `src/backend.cpp`):** When sending to a brand-new 1:1 phone number whose thread does not yet exist in Messages.app (`BlueBubblesHelper` returns `"Chat does not exist!"`), `send_text()` and single-recipient `/api/v1/chat/new` now automatically create the chat and send the initial message via Private API `create-chat` (with automatic `iMessage -> SMS` fallback when `autoService` is enabled and no expressive effect is set) instead of falling through to AppleScript. Also expands 1:1 service variants (`iMessage`/`SMS`/`RCS`/`any`) during `chat.db` polling, bounds the post-AppleScript-timeout TCC Automation probe to 1.5 s so stalled AppleEvents cannot hang HTTP requests, and passes `tempGuid` + `autoService: true` in the client `/api/v1/chat/new` fallback payload.
+- **Prevent `"TEMP"` Send & Bogus Automation Error on Group Chat Creation (`#170` / `#171`, `server/bluepill_server.py`, `src/backend.{h,cpp}`):** Deferred group chat creation until the first real message is sent (preventing `BlueBubblesHelper` from sending a literal `"TEMP"` message on empty group creation), added automatic `iMessage -> SMS` fallback for mixed groups when `autoService` is enabled, prevented duplicate group sends when multiple messages queue behind an in-flight `/api/v1/chat/new`, and fixed false macOS Automation permission errors on non-TCC timeouts.
+
 ## [1.3.1] - 2026-12-23
 
 ### Added
