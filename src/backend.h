@@ -666,6 +666,8 @@ public:
     static ClientUpdateStrategy detectClientUpdateStrategy(const ClientUpdateEnv &env);
     static QStringList archPacmanUpgradeArgs(const QString &pkgPath);
     static QString archPacmanUpgradeCommand(const QString &pkgPath);
+    static QStringList linuxRelaunchAfterExitArgs(qint64 oldPid, const QString &executablePath);
+    static bool startDetachedRelaunchAfterExit(qint64 oldPid, const QString &executablePath);
     static bool parseNoNewPrivsStatus(const QByteArray &statusContent);
     static bool hasNoNewPrivs();
     static bool hasSystemdUserBusEnv(const QString &xdgRuntimeDir, const QString &dbusSessionBusAddress);

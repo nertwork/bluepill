@@ -3901,6 +3901,30 @@ QString Backend::archPacmanUpgradeCommand(const QString &pkgPath) {
     return QStringLiteral("sudo pacman -U --noconfirm --ask 4 %1").arg(shellSingleQuote(pkgPath));
 }
 
+QStringList Backend::linuxRelaunchAfterExitArgs(qint64 oldPid, const QString &executablePath) {
+    // Wait up to ~5s for the exiting BluePill PID to release its single-instance QLocalServer
+    // socket before exec'ing the updated binary, avoiding the single-instance exit race (#175).
+    return {
+        QStringLiteral("-c"),
+        QStringLiteral("i=0; while [ \"$1\" -gt 0 ] && kill -0 \"$1\" 2>/dev/null && [ \"$i\" -lt 100 ]; do sleep 0.05; i=$((i+1)); done; exec \"$2\""),
+        QStringLiteral("bluepill-relaunch"),
+        QString::number(oldPid),
+        executablePath,
+    };
+}
+
+bool Backend::startDetachedRelaunchAfterExit(qint64 oldPid, const QString &executablePath) {
+    if (executablePath.trimmed().isEmpty()) {
+        return false;
+    }
+#ifdef Q_OS_LINUX
+    return QProcess::startDetached(QStringLiteral("/bin/sh"), linuxRelaunchAfterExitArgs(oldPid, executablePath));
+#else
+    Q_UNUSED(oldPid);
+    return QProcess::startDetached(executablePath, {});
+#endif
+}
+
 QString Backend::clientUpdateMethod() const {
     return detectClientUpdateStrategy(currentClientUpdateEnv()).methodLabel;
 }
@@ -4442,10 +4466,10 @@ void Backend::launchLinuxCommandInTerminal(const QString &shellCmd,
             cleanupTempDirs(doneDir, false);
             m_clientUpdateManualCommand.clear();
             m_clientUpdateAvailable = false;
-            if (!m_suppressRestartForTest && QProcess::startDetached(QCoreApplication::applicationFilePath(), {})) {
+            if (!m_suppressRestartForTest && Backend::startDetachedRelaunchAfterExit(QCoreApplication::applicationPid(), QCoreApplication::applicationFilePath())) {
                 m_updateStatusText = QStringLiteral("BluePill v%1 installed. Restarting...").arg(m_clientLatestVersion);
                 emit updateStateChanged();
-                QTimer::singleShot(300, qApp, &QCoreApplication::quit);
+                QTimer::singleShot(100, qApp, &QCoreApplication::quit);
             } else {
                 m_updateStatusText = QStringLiteral("BluePill v%1 installed. Please restart the app manually.").arg(m_clientLatestVersion);
                 emit updateStateChanged();
@@ -4590,10 +4614,10 @@ void Backend::installLinuxPackageWithPkexecOrTerminal(const QString &tmpPath,
             m_clientUpdateAvailable = false;
             m_clientUpdateApplying = false;
             m_clientUpdateManualCommand.clear();
-            if (!m_suppressRestartForTest && QProcess::startDetached(QCoreApplication::applicationFilePath(), {})) {
+            if (!m_suppressRestartForTest && Backend::startDetachedRelaunchAfterExit(QCoreApplication::applicationPid(), QCoreApplication::applicationFilePath())) {
                 m_updateStatusText = QStringLiteral("BluePill v%1 installed. Restarting...").arg(m_clientLatestVersion);
                 emit updateStateChanged();
-                QTimer::singleShot(300, qApp, &QCoreApplication::quit);
+                QTimer::singleShot(100, qApp, &QCoreApplication::quit);
             } else {
                 m_updateStatusText = QStringLiteral("BluePill v%1 installed. Please restart the app manually.").arg(m_clientLatestVersion);
                 emit updateStateChanged();

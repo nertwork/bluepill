@@ -17682,6 +17682,47 @@ private slots:
         QVERIFY(finalMsg.value(QStringLiteral("receiptText")).toString() != QStringLiteral("Sending..."));
     }
 
+    void testLinuxUpdaterRelaunchWaitsForOldPidExit() {
+        const QStringList args = Backend::linuxRelaunchAfterExitArgs(4242, QStringLiteral("/usr/bin/bluepill"));
+        QCOMPARE(args.size(), 5);
+        QCOMPARE(args.at(0), QStringLiteral("-c"));
+        QVERIFY(args.at(1).contains(QStringLiteral("kill -0 \"$1\"")));
+        QVERIFY(args.at(1).contains(QStringLiteral("exec \"$2\"")));
+        QCOMPARE(args.at(3), QStringLiteral("4242"));
+        QCOMPARE(args.at(4), QStringLiteral("/usr/bin/bluepill"));
+        QVERIFY(!Backend::startDetachedRelaunchAfterExit(4242, QString()));
+
+#ifdef Q_OS_LINUX
+        QTemporaryDir tempDir;
+        QVERIFY(tempDir.isValid());
+        const QString markerFile = tempDir.filePath(QStringLiteral("relaunched.txt"));
+        const QString scriptPath = tempDir.filePath(QStringLiteral("fake_bluepill.sh"));
+        {
+            QFile f(scriptPath);
+            QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Text));
+            f.write("#!/bin/sh\necho ok > ");
+            f.write(markerFile.toUtf8());
+            f.write("\n");
+            f.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+        }
+
+        QProcess oldProc;
+        oldProc.start(QStringLiteral("/bin/sh"), {QStringLiteral("-c"), QStringLiteral("sleep 0.25")});
+        QVERIFY(oldProc.waitForStarted(2000));
+        const qint64 oldPid = oldProc.processId();
+        QVERIFY(oldPid > 0);
+
+        QVERIFY(Backend::startDetachedRelaunchAfterExit(oldPid, scriptPath));
+        // While oldProc is still running, the relaunched script must NOT have executed yet
+        QTest::qWait(80);
+        QVERIFY(!QFile::exists(markerFile));
+
+        // Once oldProc exits, the relaunch wrapper must exec scriptPath cleanly
+        QVERIFY(oldProc.waitForFinished(3000));
+        QTRY_VERIFY_WITH_TIMEOUT(QFile::exists(markerFile), 3000);
+#endif
+    }
+
 };
 
 QTEST_MAIN(ImsgTests)
