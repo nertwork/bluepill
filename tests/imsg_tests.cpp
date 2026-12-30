@@ -17643,6 +17643,16 @@ private slots:
                             }},
                         };
                         body = QJsonDocument(resp).toJson(QJsonDocument::Compact);
+                    } else if (path.startsWith("/api/v1/chat/query") && !createdMsgObj.isEmpty()) {
+                        body = QJsonDocument(QJsonObject{
+                            {QStringLiteral("status"), 200},
+                            {QStringLiteral("data"), QJsonArray{QJsonObject{
+                                {QStringLiteral("guid"), QStringLiteral("SMS;-;+15555550172")},
+                                {QStringLiteral("chatIdentifier"), QStringLiteral("+15555550172")},
+                                {QStringLiteral("participants"), QJsonArray{QJsonObject{{QStringLiteral("address"), QStringLiteral("+15555550172")}}}},
+                                {QStringLiteral("lastMessage"), createdMsgObj},
+                            }}},
+                        }).toJson(QJsonDocument::Compact);
                     } else if (path.startsWith("/api/v1/message/query") && !createdMsgObj.isEmpty()) {
                         body = QJsonDocument(QJsonObject{
                             {QStringLiteral("status"), 200},
@@ -17675,7 +17685,7 @@ private slots:
         QCOMPARE(p.value(QStringLiteral("message")).toString(), QStringLiteral("Hello new number"));
         QCOMPARE(p.value(QStringLiteral("autoService")).toBool(), true);
         QVERIFY(p.value(QStringLiteral("tempGuid")).toString().startsWith(QStringLiteral("temp-")));
-        QCOMPARE(b.messages().size(), 1);
+        QTRY_COMPARE_WITH_TIMEOUT(b.messages().size(), 1, 3000);
         const QVariantMap finalMsg = b.messages().first().toMap();
         QCOMPARE(finalMsg.value(QStringLiteral("guid")).toString(), QStringLiteral("msg-real-172"));
         QCOMPARE(finalMsg.value(QStringLiteral("isFailed")).toBool(), false);
